@@ -1,0 +1,20 @@
+node_modules/
+dist/
+build/
+*.log
+.env
+.env.local
+data/
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+assets/
+.DS_Store
+*.tsbuildinfo
+scripts/output/
+
+# 历史副本/临时文件
+*- 副本.md
+*- 副本.*
+*.tmp
