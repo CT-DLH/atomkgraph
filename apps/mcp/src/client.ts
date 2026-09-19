@@ -68,6 +68,12 @@ export const api = {
     request<{ ok: boolean }>('POST', `/api/review/${encodeURIComponent(queueId)}/complete`),
 
   // 进度
+  search: (q: string, limit?: number) =>
+    request<{ results: unknown[] }>(
+      'GET',
+      `/api/search?q=${encodeURIComponent(q)}${limit ? `&limit=${limit}` : ''}`,
+    ),
+  reindex: () => request<{ indexed: number }>('POST', '/api/search/reindex'),
   progress: () => request<Record<string, number>>('GET', '/api/progress'),
   weakPoints: () => request<unknown[]>('GET', '/api/weak-points'),
 

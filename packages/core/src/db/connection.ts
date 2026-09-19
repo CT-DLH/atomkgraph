@@ -2,9 +2,13 @@
 // 架构原则：SQLite 只有 server 一个写入进程；本模块只负责打开/初始化，不做业务规则。
 
 import Database from 'better-sqlite3'
+import * as sqliteVec from 'sqlite-vec'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js'
+
+/** sqlite-vec 扩展是否成功加载（向量检索可用性）。 */
+export let vecAvailable = false
 
 export type DB = Database.Database
 
@@ -19,6 +23,14 @@ export function openDatabase(path: string): DB {
   // WAL 提升并发读性能；外键约束默认关闭，需显式开启
   if (path !== ':memory:') db.pragma('journal_mode = WAL')
   db.pragma('foreign_keys = ON')
+  // 加载 sqlite-vec 向量检索扩展（失败时降级：向量功能不可用，其余照常）
+  try {
+    sqliteVec.load(db)
+    vecAvailable = true
+  } catch (e) {
+    vecAvailable = false
+    console.warn('[db] sqlite-vec 加载失败，向量检索不可用:', (e as Error).message)
+  }
   db.exec(SCHEMA_SQL)
   db.prepare(
     'INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',

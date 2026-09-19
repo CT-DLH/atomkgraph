@@ -125,6 +125,8 @@ const HELP = `AtomKGraph CLI (akg)  —  经 HTTP API 操作知识库
   akg done <queueId>                    标记复习完成
   akg progress                          全部节点聚合掌握度
   akg weak                              薄弱知识点
+  akg search <query> [--limit N]        向量语义搜索（需 embedding key）
+  akg reindex                           重建向量索引（需 embedding key）
 
 标签 / 题目 / 关系：
   akg tag-add --name N [--parent P] [--desc D]
@@ -257,6 +259,18 @@ async function main(): Promise<void> {
 
     case 'weak':
       return out(await call('GET', '/api/weak-points'))
+
+    case 'search': {
+      const q = _[0]
+      if (!q) throw new Error('用法：akg search <query> [--limit N]')
+      const lim = num(flags, 'limit')
+      return out(
+        await call('GET', `/api/search?q=${encodeURIComponent(q)}${lim ? `&limit=${lim}` : ''}`),
+      )
+    }
+
+    case 'reindex':
+      return out(await call('POST', '/api/search/reindex'))
 
     // ---- 标签 / 题目 / 关系 ----
     case 'tag-add': {

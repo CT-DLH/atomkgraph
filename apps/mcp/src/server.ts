@@ -274,6 +274,25 @@ export const TOOLS: ToolDef[] = [
         maxDifficulty: a.max_difficulty as number | undefined,
       }),
   },
+  {
+    name: 'akg_search',
+    description: '向量语义搜索知识点（需配置 embedding API key；未配置时返回 503）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: str('自然语言查询（必填）'),
+        limit: { type: 'number', description: '返回条数，默认 10' },
+      },
+      required: ['query'],
+    },
+    handler: (a) => api.search(a.query as string, a.limit as number | undefined),
+  },
+  {
+    name: 'akg_reindex',
+    description: '重建全部知识点的向量索引（缓存重建，需 embedding API key）。',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: () => api.reindex(),
+  },
 ]
 
 /** 构建 MCP 服务器实例（可注入以便测试）。 */

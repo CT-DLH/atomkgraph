@@ -21,9 +21,12 @@ export * from './repositories/learning-repo.js'
 // LLM 交互（拆解 prompt + 客户端）
 export * from './llm/split-prompt.js'
 export * from './llm/client.js'
+export * from './llm/embedding.js'
 
 // 领域服务层（业务编排）
 export * from './services/knowledge-service.js'
 export * from './services/review-service.js'
 export * from './services/import-service.js'
 export * from './services/quiz-service.js'
+export * from './services/stats-service.js'
+export * from './services/search-service.js'

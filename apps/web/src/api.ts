@@ -65,6 +65,21 @@ export const api = {
     req<unknown>(`/api/questions/${encodeURIComponent(id)}`, json('PATCH', patch)),
   removeQuestion: (id: string) =>
     req<{ ok: boolean }>(`/api/questions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  dashboard: () =>
+    req<{
+      totalDurationSec: number
+      totalKnowledge: number
+      mastered: number
+      weak: number
+      learning: number
+      untouched: number
+      distribution: Array<{ label: string; count: number }>
+      chapters: Array<{ knowledge_id: string; title: string; score: number; childCount: number }>
+    }>('/api/dashboard'),
+  dueReviews: () =>
+    req<Array<{ queue_id: string; knowledge_id: string; due_at: string; priority: number }>>('/api/review/due'),
+  completeReview: (queueId: string) =>
+    req<{ ok: boolean }>(`/api/review/${encodeURIComponent(queueId)}/complete`, { method: 'POST' }),
   progress: () => req<Record<string, number>>('/api/progress'),
   weakPoints: () => req<Array<{ knowledge_id: string; title: string; score: number }>>('/api/weak-points'),
   remove: (id: string) => req<{ ok: boolean }>(`/api/knowledge/${encodeURIComponent(id)}`, { method: 'DELETE' }),

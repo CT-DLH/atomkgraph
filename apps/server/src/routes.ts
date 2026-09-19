@@ -6,6 +6,9 @@ import {
   ReviewService,
   ImportService,
   QuizService,
+  StatsService,
+  SearchService,
+  createEmbeddingFn,
   TagRepository,
   QuestionRepository,
   RelationRepository,
@@ -21,6 +24,8 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   const relations = new RelationRepository(db)
   const importer = new ImportService(db)
   const quiz = new QuizService(db, review)
+  const stats = new StatsService(db, review)
+  const search = new SearchService(db, createEmbeddingFn())
 
   // ---- 健康检查 ----
   app.get('/health', async () => ({ ok: true }))
@@ -137,6 +142,35 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   })
 
   app.get('/api/weak-points', async () => review.weakPoints())
+
+  // ---- 仪表盘统计（模块5） ----
+  app.get('/api/dashboard', async () => stats.dashboard())
+
+  // ---- 向量语义检索（模块6） ----
+  /** 语义搜索：需配置 embedding API key，否则返回空并提示。 */
+  app.get('/api/search', async (req, reply) => {
+    const q = req.query as { q?: string; limit?: string }
+    if (!q.q) return reply.code(400).send({ error: 'q 必填' })
+    if (!search.available) {
+      return reply.code(503).send({ error: 'sqlite-vec 扩展不可用', results: [] })
+    }
+    try {
+      const hits = await search.search(q.q, q.limit ? Number(q.limit) : 10)
+      return { results: hits }
+    } catch (e) {
+      return reply.code(503).send({ error: (e as Error).message, results: [] })
+    }
+  })
+
+  /** 重建全部向量索引（缓存重建，需 API key）。 */
+  app.post('/api/search/reindex', async (_req, reply) => {
+    try {
+      const n = await search.reindexAll()
+      return { indexed: n }
+    } catch (e) {
+      return reply.code(503).send({ error: (e as Error).message })
+    }
+  })
 
   // ---- 图谱数据（模块2）：节点(含固定坐标与掌握度) + 边 ----
   app.get('/api/graph', async () => {

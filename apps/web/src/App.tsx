@@ -7,6 +7,8 @@ import { ImportPanel } from './components/ImportPanel.js'
 import { GraphView } from './components/GraphView.js'
 import { QuestionPanel } from './components/QuestionPanel.js'
 import { KnowledgeEditor } from './components/KnowledgeEditor.js'
+import { Dashboard } from './components/Dashboard.js'
+import { ReviewPanel } from './components/ReviewPanel.js'
 import { applyTheme, getInitialTheme, type Theme } from './theme.js'
 import type { Knowledge } from '@atomkgraph/shared'
 
@@ -70,7 +72,7 @@ export function App() {
   const [newTitle, setNewTitle] = useState('')
   const [feedback, setFeedback] = useState<string | null>(null)
   const [showImport, setShowImport] = useState(false)
-  const [mode, setMode] = useState<'tree' | 'graph'>('tree')
+  const [mode, setMode] = useState<'tree' | 'graph' | 'dashboard' | 'review'>('tree')
   const [graph, setGraph] = useState<Awaited<ReturnType<typeof api.graph>> | null>(null)
   const [theme, setTheme] = useState<Theme>(() => getInitialTheme())
   const [editing, setEditing] = useState(false)
@@ -143,6 +145,12 @@ export function App() {
           <button onClick={() => setMode('graph')} disabled={mode === 'graph'}>
             图谱视图
           </button>
+          <button onClick={() => setMode('dashboard')} disabled={mode === 'dashboard'}>
+            仪表盘
+          </button>
+          <button onClick={() => setMode('review')} disabled={mode === 'review'}>
+            复习
+          </button>
         </div>
         <div className="create-row">
           <input
@@ -188,7 +196,22 @@ export function App() {
         </div>
       </aside>
 
-      {mode === 'graph' ? (
+      {mode === 'review' ? (
+        <main className="detail">
+          <ReviewPanel
+            onJump={(id) => {
+              void api.detail(id).then((d) => {
+                setSelected(d.knowledge)
+                setMode('tree')
+              })
+            }}
+          />
+        </main>
+      ) : mode === 'dashboard' ? (
+        <main className="detail">
+          <Dashboard />
+        </main>
+      ) : mode === 'graph' ? (
         <main className="detail graph-main">
           {graph ? (
             <GraphView

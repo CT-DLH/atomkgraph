@@ -57,7 +57,10 @@ Phase 0 结论：P1 渲染达标（2万节点 95.7fps，布局 O(n)）；P2 SM-2
    - 2C 图谱引擎：packages/graph-engine（types/viewport/lod/status/build，框架无关纯逻辑）
    - 2D Web：GraphView（Canvas + 视口/裁剪/LOD）+ /api/graph 端点 + 视图切换
    - 附加：暗黑主题（CSS 变量 + data-theme，localStorage 持久化，跟随系统偏好）；修复 Markdown 行内公式（nonStandard:true）
-3. Phase 3：sqlite-vec 向量检索 + 复习提醒 + 仪表盘
+3. Phase 3（进行中）：
+   - ✅ 3A 仪表盘：StatsService + /api/dashboard + Dashboard 组件（统计卡/掌握度分布/章节进度）
+   - ✅ 3B 复习提醒：ReviewPanel 组件（到期队列 + 完成标记 + 点击跳转）+ api.dueReviews/completeReview
+   - ✅ 3C 向量检索：sqlite-vec 扩展（connection.ts 加载）+ SearchService（索引/检索/重建，embedding 依赖注入）+ llm/embedding.ts（在线 API 客户端）+ HTTP /api/search、/api/search/reindex。mock embedding 测试 4/4 通过；真实语义质量待配 key 验证
 
 ## 三.5、Phase 1 完善（2026-09-19 第二轮）
 
