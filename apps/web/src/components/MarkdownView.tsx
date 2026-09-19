@@ -6,7 +6,9 @@ import { Marked } from 'marked'
 import markedKatex from 'marked-katex-extension'
 
 const marked = new Marked(
-  markedKatex({ throwOnError: false, output: 'html' }),
+  // nonStandard: true —— 让行内公式 $...$ 支持含 ^{} \pi 等复杂内容
+  // （默认模式对含花括号/反斜杠的行内公式匹配失败，会退化成字面文本）
+  markedKatex({ throwOnError: false, output: 'html', nonStandard: true }),
 )
 
 /** 把 Markdown 文本渲染为 HTML。 */

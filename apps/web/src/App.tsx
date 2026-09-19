@@ -4,6 +4,9 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, type TreeNode } from './api.js'
 import { MarkdownView } from './components/MarkdownView.js'
 import { ImportPanel } from './components/ImportPanel.js'
+import { GraphView } from './components/GraphView.js'
+import { QuestionPanel } from './components/QuestionPanel.js'
+import { applyTheme, getInitialTheme, type Theme } from './theme.js'
 import type { Knowledge } from '@atomkgraph/shared'
 
 /** 递归渲染树节点，可展开/收起。 */
@@ -66,6 +69,9 @@ export function App() {
   const [newTitle, setNewTitle] = useState('')
   const [feedback, setFeedback] = useState<string | null>(null)
   const [showImport, setShowImport] = useState(false)
+  const [mode, setMode] = useState<'tree' | 'graph'>('tree')
+  const [graph, setGraph] = useState<Awaited<ReturnType<typeof api.graph>> | null>(null)
+  const [theme, setTheme] = useState<Theme>(() => getInitialTheme())
 
   const reload = useCallback(async () => {
     try {
@@ -79,8 +85,18 @@ export function App() {
   }, [])
 
   useEffect(() => {
+    applyTheme(theme)
+  }, [theme])
+
+  useEffect(() => {
     void reload()
   }, [reload])
+
+  // 进入图谱视图时加载图谱数据
+  useEffect(() => {
+    if (mode !== 'graph') return
+    void api.graph().then(setGraph).catch((e) => setError((e as Error).message))
+  }, [mode])
 
   const onCreate = async () => {
     const title = newTitle.trim()
@@ -108,7 +124,24 @@ export function App() {
   return (
     <div className="app">
       <aside className="sidebar">
-        <h1>AtomKGraph</h1>
+        <div className="sidebar-header">
+          <h1>AtomKGraph</h1>
+          <button
+            className="theme-toggle"
+            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            title="切换主题"
+          >
+            {theme === 'dark' ? '☀ 浅色' : '🌙 暗黑'}
+          </button>
+        </div>
+        <div className="create-row">
+          <button onClick={() => setMode('tree')} disabled={mode === 'tree'}>
+            树视图
+          </button>
+          <button onClick={() => setMode('graph')} disabled={mode === 'graph'}>
+            图谱视图
+          </button>
+        </div>
         <div className="create-row">
           <input
             value={newTitle}
@@ -150,6 +183,23 @@ export function App() {
         </div>
       </aside>
 
+      {mode === 'graph' ? (
+        <main className="detail graph-main">
+          {graph ? (
+            <GraphView
+              data={graph}
+              onSelect={(id) => {
+                void api.detail(id).then((d) => {
+                  setSelected(d.knowledge)
+                  setMode('tree')
+                })
+              }}
+            />
+          ) : (
+            <div className="placeholder">加载图谱中…（后端是否已启动？）</div>
+          )}
+        </main>
+      ) : (
       <main className="detail">
         {!selected ? (
           <div className="placeholder">从左侧选择一个知识点查看详情</div>
@@ -176,9 +226,11 @@ export function App() {
               ))}
             </div>
             {feedback && <div className="feedback">{feedback}</div>}
+            <QuestionPanel knowledgeId={selected.knowledge_id} />
           </>
         )}
       </main>
+      )}
     </div>
   )
 }

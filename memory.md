@@ -51,7 +51,12 @@ Phase 0 结论：P1 渲染达标（2万节点 95.7fps，布局 O(n)）；P2 SM-2
 ## 三、待办
 
 1. **Phase 0 欠账（唯一阻塞项）**：配 API key 跑 2 章真实教材验证拆解质量（管线已就绪，代码可跑 mock）
-2. Phase 2：WebGL 图谱（sigma.js/PixiJS）+ LOD + 三层下钻；题库系统（两库分离多对多）+ 自动批改 + 掌握度计算
+2. ✅ Phase 2 完成（2A 题库 + 2B 掌握度 + 2C 图谱引擎 + 2D Web 集成）
+   - 2A 题库：quiz.ts + QuizService + /api/quiz/* + MCP 3 工具 + CLI 3 命令
+   - 2B 掌握度：难度加权正确率(50%) + SM-2(30%) + 学习投入(20%)；修复题库答题路径的掌握度统计
+   - 2C 图谱引擎：packages/graph-engine（types/viewport/lod/status/build，框架无关纯逻辑）
+   - 2D Web：GraphView（Canvas + 视口/裁剪/LOD）+ /api/graph 端点 + 视图切换
+   - 附加：暗黑主题（CSS 变量 + data-theme，localStorage 持久化，跟随系统偏好）；修复 Markdown 行内公式（nonStandard:true）
 3. Phase 3：sqlite-vec 向量检索 + 复习提醒 + 仪表盘
 
 ## 三.5、Phase 1 完善（2026-09-19 第二轮）

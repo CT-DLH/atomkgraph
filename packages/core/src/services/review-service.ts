@@ -9,8 +9,10 @@ import {
   ReviewQueueRepository,
   type ReviewQueueItem,
 } from '../repositories/learning-repo.js'
-import { sm2Update, INITIAL_SM2, type SM2State } from '../sm2.js'
-import { aggregateMastery } from '../mastery.js'
+import { QuestionRepository } from '../repositories/question-repo.js'
+import { sm2Update, type SM2State } from '../sm2.js'
+import { aggregateMastery, compositeMastery, weightedAccuracy } from '../mastery.js'
+
 
 /** 掌握度阈值（薄弱线 / 已掌握线），计划书要求可由设置覆盖，此处给默认值。 */
 export interface MasteryThresholds {
@@ -32,6 +34,7 @@ export class ReviewService {
   private knowledge: KnowledgeRepository
   private records: LearningRecordRepository
   private queue: ReviewQueueRepository
+  private questions: QuestionRepository
 
   constructor(
     db: DB,
@@ -40,9 +43,31 @@ export class ReviewService {
     this.knowledge = new KnowledgeRepository(db)
     this.records = new LearningRecordRepository(db)
     this.queue = new ReviewQueueRepository(db)
+    this.questions = new QuestionRepository(db)
   }
 
-  /** 由 SM-2 参数派生掌握度（0-100）与状态，不落库。 */
+  /**
+   * 收集某知识点的全部答题结果（含直接挂知识点 + 挂在关联题目上的）。
+   * 返回 {correct, difficulty} 供难度加权正确率使用。
+   */
+  private collectAnswers(knowledgeId: string, knowledgeDifficulty: number): Array<{ correct: boolean; difficulty: number }> {
+    const out: Array<{ correct: boolean; difficulty: number }> = []
+    // 直接挂在知识点上的答题
+    for (const r of this.records.findByTarget(knowledgeId)) {
+      if (r.type !== 'answer') continue
+      out.push({ correct: Number(r.result) >= 3, difficulty: knowledgeDifficulty })
+    }
+    // 挂在关联题目上的答题（用题目自身难度）
+    for (const q of this.questions.findByKnowledge(knowledgeId)) {
+      for (const r of this.records.findByTarget(q.question_id)) {
+        if (r.type !== 'answer') continue
+        out.push({ correct: Number(r.result) >= 3, difficulty: q.difficulty })
+      }
+    }
+    return out
+  }
+
+  /** 由 SM-2 参数派生掌握度（0-100）与状态，不落库（纯 SM-2 分，作为综合分的退化基准）。 */
   deriveMastery(state: SM2State): Mastery {
     // 以 interval_days 为主因子映射到 0-100：interval 0→0，约 60 天→100
     const intervalScore = Math.min(100, Math.round((state.interval_days / 60) * 100))
@@ -54,6 +79,31 @@ export class ReviewService {
     else if (score >= this.thresholds.mastered) status = 'mastered'
     else status = 'learning'
     return { score, status }
+  }
+
+  /**
+   * 综合掌握度（计划书模块4）：难度加权正确率 + SM-2 + 学习投入修正。
+   * 无任何答题记录时退化为纯 SM-2 派生分。
+   */
+  deriveMasteryForKnowledge(knowledgeId: string, state: SM2State, difficulty = 3): Mastery {
+    if (state.repetitions === 0 && !state.last_review_at) {
+      return { score: 0, status: 'new' }
+    }
+    const sm2Score = this.deriveMastery(state).score
+    const recs = this.records.findByTarget(knowledgeId)
+    const answers = this.collectAnswers(knowledgeId, difficulty)
+    const accuracy = weightedAccuracy(answers)
+    const studyMinutes =
+      recs.filter((r) => r.type === 'study').reduce((s, r) => s + (r.duration ?? 0), 0) / 60
+    const askCount = recs.filter((r) => r.type === 'ask').length
+    return compositeMastery({
+      sm2Score,
+      accuracy,
+      studyMinutes,
+      askCount,
+      weakThreshold: this.thresholds.weak,
+      masteredThreshold: this.thresholds.mastered,
+    })
   }
 
   /**
@@ -83,7 +133,7 @@ export class ReviewService {
       last_review_at: k.last_review_at,
     }
     const next = sm2Update(prev, grade, now)
-    const mastery = this.deriveMastery(next)
+    const mastery = this.deriveMasteryForKnowledge(knowledgeId, next, k.difficulty)
 
     // 写回 SM-2 参数（掌握度事实源）
     this.knowledge.updateSM2(knowledgeId, {
@@ -133,8 +183,13 @@ export class ReviewService {
         repetitions: k.repetitions,
         last_review_at: k.last_review_at,
       }
-      const hasOwnRecord = this.records.findByTarget(k.knowledge_id).length > 0
-      const selfScore = hasOwnRecord ? this.deriveMastery(selfState).score : null
+      // 「自身记录」含直接挂知识点的记录 + 挂在关联题目上的答题
+      const hasOwnRecord =
+        this.records.findByTarget(k.knowledge_id).length > 0 ||
+        this.questions.findByKnowledge(k.knowledge_id).length > 0
+      const selfScore = hasOwnRecord
+        ? this.deriveMasteryForKnowledge(k.knowledge_id, selfState, k.difficulty).score
+        : null
       const childScores = children.map((c) => ({
         score: compute(c),
         weight: c.weight,
@@ -163,5 +218,3 @@ export class ReviewService {
     return out.sort((a, b) => a.score - b.score)
   }
 }
-
-export { INITIAL_SM2 }

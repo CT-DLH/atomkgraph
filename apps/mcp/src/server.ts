@@ -234,6 +234,46 @@ export const TOOLS: ToolDef[] = [
     },
     handler: (a) => api.createRelation(a),
   },
+  {
+    name: 'akg_quiz_answer',
+    description:
+      '作答并批改（模块4）：客观题自动判分并更新掌握度；答错自动进错题集。简答题不可自动判分。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        question_id: str('题目 ID（必填）'),
+        answer: str('用户作答内容（必填）'),
+        duration: { type: 'number', description: '可选，作答耗时（秒）' },
+      },
+      required: ['question_id', 'answer'],
+    },
+    handler: (a) => api.quizAnswer(a),
+  },
+  {
+    name: 'akg_wrong_set',
+    description: '错题集：列出答错过的题目（按最近错误时间倒序，含错误次数）',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: () => api.wrongSet(),
+  },
+  {
+    name: 'akg_draw_questions',
+    description: '按知识点集合随机抽题（可选按难度上限过滤）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        knowledge_ids: { type: 'array', items: { type: 'string' }, description: '知识点 ID 数组（必填）' },
+        count: { type: 'number', description: '抽取数量，默认 10' },
+        max_difficulty: { type: 'number', description: '可选，难度上限 1-5' },
+      },
+      required: ['knowledge_ids'],
+    },
+    handler: (a) =>
+      api.drawQuestions({
+        knowledgeIds: a.knowledge_ids as string[],
+        count: a.count as number | undefined,
+        maxDifficulty: a.max_difficulty as number | undefined,
+      }),
+  },
 ]
 
 /** 构建 MCP 服务器实例（可注入以便测试）。 */

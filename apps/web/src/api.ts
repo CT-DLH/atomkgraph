@@ -44,6 +44,21 @@ export const api = {
     ),
   importKnowledge: (payload: { text: string; parent_id?: string | null; tag_ids?: string[] }) =>
     req<{ roots: Knowledge[]; created: number; totalNodes: number }>('/api/import', json('POST', payload)),
+  graph: () =>
+    req<{
+      nodes: Array<{ id: string; title: string; x: number; y: number; parentId: string | null; mastery: number; difficulty: number; type: string }>
+      edges: Array<{ sourceId: string; targetId: string; relationType: 'prerequisite' | 'related' | 'confusable' }>
+      stats: { nodes: number; edges: number; mastered: number; weak: number }
+    }>('/api/graph'),
+  questionsByKnowledge: (id: string) =>
+    req<Array<{ question_id: string; type: string; content: string; answer: string; analysis: string; difficulty: number; relate_knowledge_ids: string[]; source: string }>>(
+      `/api/knowledge/${encodeURIComponent(id)}/questions`,
+    ),
+  quizAnswer: (questionId: string, answer: string) =>
+    req<{ autoGradable: boolean; correct: boolean | null; expected: string; got: string; question_id: string; feedback: { mastery: { score: number; status: string } } | null }>(
+      '/api/quiz/answer',
+      json('POST', { question_id: questionId, answer }),
+    ),
   progress: () => req<Record<string, number>>('/api/progress'),
   weakPoints: () => req<Array<{ knowledge_id: string; title: string; score: number }>>('/api/weak-points'),
   remove: (id: string) => req<{ ok: boolean }>(`/api/knowledge/${encodeURIComponent(id)}`, { method: 'DELETE' }),

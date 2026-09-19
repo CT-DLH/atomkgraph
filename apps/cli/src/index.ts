@@ -132,6 +132,11 @@ const HELP = `AtomKGraph CLI (akg)  —  经 HTTP API 操作知识库
   akg q-add --content C [--relate id1,id2] [--answer A] [--type single]
   akg rel-add --from A --to B [--type prerequisite|related|confusable]
 
+题库练习：
+  akg quiz-answer <questionId> --answer A [--duration 秒]   作答批改（自动更新掌握度）
+  akg wrong-set                          错题集
+  akg draw --knowledge id1,id2 [--count N] [--max-difficulty N]  随机抽题
+
 示例：
   akg add --title "操作系统" --type mechanism
   akg answer kn_abc --grade 5
@@ -287,6 +292,30 @@ async function main(): Promise<void> {
       const t = opt(flags, 'type')
       if (t) body.relation_type = t
       return out(await call('POST', '/api/relations', body))
+    }
+
+    // ---- 题库练习 ----
+    case 'quiz-answer': {
+      const id = _[0]
+      if (!id) throw new Error('用法：akg quiz-answer <questionId> --answer A [--duration 秒]')
+      const body: Record<string, unknown> = { question_id: id, answer: need(flags, 'answer') }
+      const dur = num(flags, 'duration')
+      if (dur !== undefined) body.duration = dur
+      return out(await call('POST', '/api/quiz/answer', body))
+    }
+
+    case 'wrong-set':
+      return out(await call('GET', '/api/quiz/wrong-set'))
+
+    case 'draw': {
+      const ids = need(flags, 'knowledge')
+      const body = new URLSearchParams()
+      body.set('knowledgeIds', ids)
+      const c = num(flags, 'count')
+      if (c !== undefined) body.set('count', String(c))
+      const md = num(flags, 'max-difficulty')
+      if (md !== undefined) body.set('maxDifficulty', String(md))
+      return out(await call('GET', `/api/quiz/draw?${body.toString()}`))
     }
 
     default:

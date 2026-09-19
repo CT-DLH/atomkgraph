@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@atomkgraph/core": "workspace:*",
+    "@atomkgraph/graph-engine": "workspace:*",
     "@atomkgraph/shared": "workspace:*",
     "fastify": "^5.2.0"
   }

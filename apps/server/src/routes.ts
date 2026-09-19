@@ -5,11 +5,13 @@ import {
   KnowledgeService,
   ReviewService,
   ImportService,
+  QuizService,
   TagRepository,
   QuestionRepository,
   RelationRepository,
   type DB,
 } from '@atomkgraph/core'
+import { buildGraphData, graphStats } from '@atomkgraph/graph-engine'
 
 export function registerRoutes(app: FastifyInstance, db: DB): void {
   const knowledge = new KnowledgeService(db)
@@ -18,6 +20,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   const questions = new QuestionRepository(db)
   const relations = new RelationRepository(db)
   const importer = new ImportService(db)
+  const quiz = new QuizService(db, review)
 
   // ---- 健康检查 ----
   app.get('/health', async () => ({ ok: true }))
@@ -135,6 +138,17 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
 
   app.get('/api/weak-points', async () => review.weakPoints())
 
+  // ---- 图谱数据（模块2）：节点(含固定坐标与掌握度) + 边 ----
+  app.get('/api/graph', async () => {
+    const progress = review.aggregateProgress()
+    const data = buildGraphData(
+      knowledge.list(),
+      relations.findAll(),
+      (id) => progress.get(id) ?? 0,
+    )
+    return { ...data, stats: graphStats(data) }
+  })
+
   // ---- 标签 ----
   app.post('/api/tags', async (req, reply) => {
     const body = req.body as { name?: string; parent_tag_id?: string | null; description?: string }
@@ -181,6 +195,30 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   app.get('/api/knowledge/:id/questions', async (req) => {
     const { id } = req.params as { id: string }
     return questions.findByKnowledge(id)
+  })
+
+  // ---- 题库练习（模块4）：作答批改 + 错题集 + 抽题 ----
+  /** 作答并批改：可判分时自动更新掌握度。 */
+  app.post('/api/quiz/answer', async (req, reply) => {
+    const body = req.body as { question_id?: string; answer?: string; duration?: number }
+    if (!body?.question_id || typeof body.answer !== 'string') {
+      return reply.code(400).send({ error: 'question_id 与 answer 必填' })
+    }
+    const r = quiz.submitAnswer(body.question_id, body.answer, { duration: body.duration })
+    if (!r) return reply.code(404).send({ error: '题目不存在' })
+    return r
+  })
+
+  /** 错题集（按最近错误时间倒序）。 */
+  app.get('/api/quiz/wrong-set', async () => quiz.wrongSet())
+
+  /** 按知识点集合随机抽题。 */
+  app.get('/api/quiz/draw', async (req) => {
+    const q = req.query as { knowledgeIds?: string; count?: string; maxDifficulty?: string }
+    const ids = (q.knowledgeIds ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+    return quiz.drawQuestions(ids, q.count ? Number(q.count) : 10, {
+      maxDifficulty: q.maxDifficulty ? Number(q.maxDifficulty) : undefined,
+    })
   })
 
   // ---- 关联关系 ----

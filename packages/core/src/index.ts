@@ -4,6 +4,7 @@
 export * from './sm2.js'
 export * from './mastery.js'
 export * from './layout.js'
+export * from './quiz.js'
 
 // 数据层
 export * from './db/schema.js'
@@ -25,3 +26,4 @@ export * from './llm/client.js'
 export * from './services/knowledge-service.js'
 export * from './services/review-service.js'
 export * from './services/import-service.js'
+export * from './services/quiz-service.js'

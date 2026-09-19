@@ -91,6 +91,18 @@ export const api = {
     request<Record<string, unknown>>('POST', '/api/relations', payload),
   relationsByKnowledge: (id: string) =>
     request<unknown[]>('GET', `/api/knowledge/${encodeURIComponent(id)}/relations`),
+
+  // 题库练习（模块4）
+  quizAnswer: (payload: Record<string, unknown>) =>
+    request<Record<string, unknown>>('POST', '/api/quiz/answer', payload),
+  wrongSet: () => request<unknown[]>('GET', '/api/quiz/wrong-set'),
+  drawQuestions: (payload: { knowledgeIds: string[]; count?: number; maxDifficulty?: number }) => {
+    const params = new URLSearchParams()
+    params.set('knowledgeIds', payload.knowledgeIds.join(','))
+    if (payload.count != null) params.set('count', String(payload.count))
+    if (payload.maxDifficulty != null) params.set('maxDifficulty', String(payload.maxDifficulty))
+    return request<unknown[]>('GET', `/api/quiz/draw?${params.toString()}`)
+  },
 }
 
 export type Api = typeof api

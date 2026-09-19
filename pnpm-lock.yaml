@@ -41,6 +41,9 @@ importers:
       '@atomkgraph/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@atomkgraph/graph-engine':
+        specifier: workspace:*
+        version: link:../../packages/graph-engine
       '@atomkgraph/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -50,6 +53,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@atomkgraph/graph-engine':
+        specifier: workspace:*
+        version: link:../../packages/graph-engine
       '@atomkgraph/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -97,6 +103,12 @@ importers:
       '@types/better-sqlite3':
         specifier: ^9.6.0
         version: 9.6.0
+
+  packages/graph-engine:
+    dependencies:
+      '@atomkgraph/shared':
+        specifier: workspace:*
+        version: link:../shared
 
   packages/shared: {}
 
