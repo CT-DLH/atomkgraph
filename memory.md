@@ -12,8 +12,9 @@
 |------|------|------|
 | Phase 0 验证 | ✅ 完成 | 见 `Phase0-验证报告.md`，git `b8f3230` |
 | **Phase 1 最小闭环** | ✅ **完成** | 数据层 + 服务层 + HTTP API + MCP + Web 全部落地并验证 |
-| Phase 2 图谱与题库 | ⬜ 未开始 | WebGL 图谱 + 题库 + 掌握度计算 |
-| Phase 3–4 | ⬜ 未开始 | — |
+| Phase 2 图谱与题库 | ✅ 完成 | 图谱引擎 + 题库 + 掌握度 + Web 集成 |
+| Phase 3 复习/仪表盘/向量 | ✅ 完成 | 复习提醒 + 仪表盘 + sqlite-vec 向量检索 |
+| Phase 4 进阶 | 🔶 部分 | ✅ 导入导出 + i18n；⬜ PDF/Word/飞书解析、多人协作预留 |
 
 Phase 0 结论：P1 渲染达标（2万节点 95.7fps，布局 O(n)）；P2 SM-2 6/6；P0 AI 拆解质量因未配 API key **押后**（Phase 1 唯一欠账）。
 
@@ -105,3 +106,15 @@ Phase 0 结论：P1 渲染达标（2万节点 95.7fps，布局 O(n)）；P2 SM-2
 - 2026-09-19：Phase 1 — apps/server Fastify HTTP API（14/14）
 - 2026-09-19：Phase 1 — apps/mcp MCP Server（17 工具，11/11）
 - 2026-09-19：Phase 1 完成 — apps/web React+Vite 知识树视图（tsc + vite build 通过）
+- 2026-09-19：Phase 2 — 题库（quiz/QuizService）、掌握度增强、graph-engine、GraphView
+- 2026-09-19：Phase 2 — 暗黑主题、题目卡片、手动编辑、Markdown 公式修复
+- 2026-09-19：Phase 3 — StatsService/Dashboard、ReviewPanel、sqlite-vec + SearchService
+- 2026-09-19：Phase 4 — ExportService（导入导出）、i18n（zh/en）
+
+## 七、工具链教训
+
+- **Vite dev server 缓存**：改代码后页面不更新（本会话遇到 3 次：theme-toggle 按钮、复习面板、i18n）。解决：`pnpm dev --force` 重启清缓存。
+- **file_edit 偶发静默失败**：StatsService 导出、路由端点、memory 更新曾静默不生效。编辑后务必验证。
+- **验证写后读须串行**：并行发 DB 读取和浏览器保存会造成竞态假阴性。
+- **导入含大量 $ / \ 的内容**：走脚本直调 API，避开 shell 转义。
+- **git 提交信息含路径**：用 `git commit -F <file>`，避开 MSYS 路径转换。
