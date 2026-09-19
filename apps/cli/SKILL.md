@@ -1,6 +1,6 @@
 ---
 name: atomkgraph
-description: 通过 akg CLI 操作 AtomKGraph 原子知识图谱学习系统——建知识点、看树、答题、查复习队列与掌握度。当用户提到「知识图谱」「知识点」「AtomKGraph」「复习」「掌握度」「SM-2」或要求构建/查询本地知识库时使用。
+description: 通过 akg CLI 操作 AtomKGraph 原子知识图谱学习系统——建知识点、看树、导入拆解、题库练习、答题、查复习队列与掌握度。当用户提到「知识图谱」「知识点」「AtomKGraph」「复习」「掌握度」「SM-2」「题库」「错题」或要求构建/查询本地知识库时使用。
 ---
 
 # AtomKGraph（akg CLI）
@@ -43,6 +43,7 @@ npx tsx apps/cli/src/index.ts tree --human
 | `akg add --title T [--parent P] [--content C] [--type mechanism\|derivation\|fact\|argument\|skill] [--difficulty 1-5] [--weight N] [--tags id1,id2]` | 新建（**自动分配图谱固定坐标**） |
 | `akg update <id> [--title T] [--content C] [--difficulty N] [--weight N]` | 更新（自动累加 edit_count） |
 | `akg rm <id>` | 软删除（可追溯） |
+| `akg import <file.md> [--parent P] [--tags id1,id2]` | 导入 Markdown，AI 拆解为原子知识点树入库（依赖在线 LLM） |
 
 ### 学习 / 复习
 | 命令 | 说明 |
@@ -60,6 +61,15 @@ npx tsx apps/cli/src/index.ts tree --human
 | `akg tag-tree` | 标签树 |
 | `akg q-add --content C [--relate id1,id2] [--answer A] [--type single] [--analysis 解析]` | 建题目并关联知识点 |
 | `akg rel-add --from A --to B [--type prerequisite\|related\|confusable]` | 建关联（**幂等**） |
+
+### 题库练习（模块4）
+| 命令 | 说明 |
+|------|------|
+| `akg quiz-answer <questionId> --answer A [--duration 秒]` | 作答并批改；客观题自动判分并更新掌握度，答错进错题集 |
+| `akg wrong-set` | 错题集（按最近错误时间倒序，含错误次数） |
+| `akg draw --knowledge id1,id2 [--count N] [--max-difficulty N]` | 按知识点集合随机抽题 |
+
+> `quiz-answer` 与 `answer` 的区别：`answer` 直接对知识点打 SM-2 分（0-5）；`quiz-answer` 是对**题目**作答，由题型自动判分再换算成 grade，适合客观题练习。简答题（short）不可自动判分。
 
 ## 典型工作流
 
@@ -83,6 +93,19 @@ akg progress                     # 看掌握度
 ### 3. 找薄弱点
 ```bash
 akg weak | jq -r '.[] | "\(.score)\t\(.title)"'
+```
+
+### 4. 题库练习闭环
+```bash
+akg draw --knowledge $ROOT --count 5      # 按知识点抽 5 题
+akg quiz-answer q_abc --answer A           # 作答（客观题自动批改）
+akg wrong-set                              # 看错题集
+```
+
+### 5. 导入 Markdown 构建
+```bash
+akg import chapter1.md --parent $ROOT      # AI 拆解为原子知识点树入库
+akg tree --human
 ```
 
 ## 关键约定（务必遵守）
