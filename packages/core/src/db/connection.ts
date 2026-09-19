@@ -1,0 +1,43 @@
+// 数据库连接与初始化（better-sqlite3）
+// 架构原则：SQLite 只有 server 一个写入进程；本模块只负责打开/初始化，不做业务规则。
+
+import Database from 'better-sqlite3'
+import { mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.js'
+
+export type DB = Database.Database
+
+let instance: DB | null = null
+
+/** 打开（或创建）数据库文件并执行幂等建表。path 为 ':memory:' 时用于测试。 */
+export function openDatabase(path: string): DB {
+  if (path !== ':memory:') {
+    mkdirSync(dirname(path), { recursive: true })
+  }
+  const db = new Database(path)
+  // WAL 提升并发读性能；外键约束默认关闭，需显式开启
+  if (path !== ':memory:') db.pragma('journal_mode = WAL')
+  db.pragma('foreign_keys = ON')
+  db.exec(SCHEMA_SQL)
+  db.prepare(
+    'INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+  ).run('schema_version', String(SCHEMA_VERSION))
+  return db
+}
+
+/** 进程级单例，供 server / MCP 薄客户端共享同一连接。 */
+export function getDatabase(path?: string): DB {
+  if (!instance) {
+    if (!path) throw new Error('数据库尚未初始化，请先调用 openDatabase(path)')
+    instance = openDatabase(path)
+  }
+  return instance
+}
+
+export function closeDatabase(): void {
+  if (instance) {
+    instance.close()
+    instance = null
+  }
+}

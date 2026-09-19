@@ -1,0 +1,203 @@
+// HTTP 路由层（薄客户端）：只做参数校验与转发，业务规则全在 packages/core
+
+import type { FastifyInstance } from 'fastify'
+import {
+  KnowledgeService,
+  ReviewService,
+  ImportService,
+  TagRepository,
+  QuestionRepository,
+  RelationRepository,
+  type DB,
+} from '@atomkgraph/core'
+
+export function registerRoutes(app: FastifyInstance, db: DB): void {
+  const knowledge = new KnowledgeService(db)
+  const review = new ReviewService(db)
+  const tags = new TagRepository(db)
+  const questions = new QuestionRepository(db)
+  const relations = new RelationRepository(db)
+  const importer = new ImportService(db)
+
+  // ---- 健康检查 ----
+  app.get('/health', async () => ({ ok: true }))
+
+  // ---- 知识库 ----
+  app.post('/api/knowledge', async (req, reply) => {
+    const body = req.body as Record<string, unknown>
+    if (!body || typeof body.title !== 'string' || body.title.length === 0) {
+      return reply.code(400).send({ error: 'title 必填' })
+    }
+    return knowledge.create({
+      title: body.title,
+      content: body.content as string | undefined,
+      parent_id: (body.parent_id as string | null | undefined) ?? null,
+      tag_ids: body.tag_ids as string[] | undefined,
+      knowledge_type: body.knowledge_type as never,
+      weight: body.weight as number | undefined,
+      difficulty: body.difficulty as number | undefined,
+      source: body.source as never,
+    })
+  })
+
+  app.get('/api/knowledge', async () => knowledge.list())
+
+  /** 树视图（列表/树视图接口，Phase 1 核心）。 */
+  app.get('/api/knowledge/tree', async (req) => {
+    const q = req.query as { rootId?: string }
+    return knowledge.tree(q.rootId ?? null)
+  })
+
+  app.get('/api/knowledge/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const detail = knowledge.detail(id)
+    if (!detail) return reply.code(404).send({ error: '知识点不存在' })
+    return detail
+  })
+
+  app.get('/api/knowledge/:id/path', async (req) => {
+    const { id } = req.params as { id: string }
+    return knowledge.pathToRoot(id)
+  })
+
+  app.patch('/api/knowledge/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const updated = knowledge.update(id, req.body as never)
+    if (!updated) return reply.code(404).send({ error: '知识点不存在' })
+    return updated
+  })
+
+  app.delete('/api/knowledge/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const ok = knowledge.remove(id)
+    if (!ok) return reply.code(404).send({ error: '知识点不存在或已删除' })
+    return { ok: true }
+  })
+
+  /** 导入拆解（模块1）：把 Markdown/文本交给 AI 拆解为原子知识点树并入库。
+   *  单次导入上限 200 个原子点（计划书 8B「单次导入限 200 个原子点」）。 */
+  app.post('/api/import', async (req, reply) => {
+    const body = req.body as {
+      text?: string
+      parent_id?: string | null
+      tag_ids?: string[]
+      source?: 'import' | 'dialog'
+    }
+    if (!body || typeof body.text !== 'string' || body.text.trim().length === 0) {
+      return reply.code(400).send({ error: 'text 必填' })
+    }
+    const result = await importer.importText(body.text, {
+      parentId: body.parent_id ?? null,
+      tagIds: body.tag_ids,
+      source: body.source,
+    })
+    if (result.created > 200) {
+      return reply.code(413).send({
+        error: `单次导入超过 200 个原子点（实际 ${result.created}），请拆分后再导入`,
+        created: result.created,
+      })
+    }
+    return result
+  })
+
+  // ---- 答题 / 复习 ----
+  app.post('/api/knowledge/:id/answer', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = req.body as { grade?: number; questionId?: string; duration?: number }
+    if (typeof body?.grade !== 'number') {
+      return reply.code(400).send({ error: 'grade 必填且为 0-5 数字' })
+    }
+    const fb = review.recordAnswer(id, body.grade, {
+      questionId: body.questionId,
+      duration: body.duration,
+    })
+    if (!fb) return reply.code(404).send({ error: '知识点不存在' })
+    return fb
+  })
+
+  app.get('/api/review/due', async (req) => {
+    const q = req.query as { limit?: string }
+    return review.dueReviews(q.limit ? Number(q.limit) : 50)
+  })
+
+  app.post('/api/review/:queueId/complete', async (req, reply) => {
+    const { queueId } = req.params as { queueId: string }
+    const ok = review.completeReview(queueId)
+    if (!ok) return reply.code(404).send({ error: '复习项不存在' })
+    return { ok: true }
+  })
+
+  // ---- 进度 ----
+  app.get('/api/progress', async () => {
+    const map = review.aggregateProgress()
+    return Object.fromEntries(map)
+  })
+
+  app.get('/api/weak-points', async () => review.weakPoints())
+
+  // ---- 标签 ----
+  app.post('/api/tags', async (req, reply) => {
+    const body = req.body as { name?: string; parent_tag_id?: string | null; description?: string }
+    if (!body?.name) return reply.code(400).send({ error: 'name 必填' })
+    return tags.create({
+      name: body.name,
+      parent_tag_id: body.parent_tag_id ?? null,
+      description: body.description,
+    })
+  })
+
+  app.get('/api/tags', async () => tags.findAll())
+
+  app.get('/api/tags/tree', async () => {
+    const build = (parentId: string | null): unknown[] =>
+      tags.findChildren(parentId).map((t) => ({ ...t, children: build(t.tag_id) }))
+    return build(null)
+  })
+
+  app.get('/api/tags/:id/path', async (req) => {
+    const { id } = req.params as { id: string }
+    return tags.findAncestors(id)
+  })
+
+  // ---- 题目 ----
+  app.post('/api/questions', async (req, reply) => {
+    const body = req.body as Record<string, unknown>
+    if (!body || typeof body.content !== 'string') {
+      return reply.code(400).send({ error: 'content 必填' })
+    }
+    return questions.create({
+      content: body.content as string,
+      type: body.type as never,
+      answer: body.answer as string | undefined,
+      analysis: body.analysis as string | undefined,
+      difficulty: body.difficulty as number | undefined,
+      relate_knowledge_ids: body.relate_knowledge_ids as string[] | undefined,
+      source: body.source as never,
+    })
+  })
+
+  app.get('/api/questions', async () => questions.findAll())
+
+  app.get('/api/knowledge/:id/questions', async (req) => {
+    const { id } = req.params as { id: string }
+    return questions.findByKnowledge(id)
+  })
+
+  // ---- 关联关系 ----
+  app.post('/api/relations', async (req, reply) => {
+    const body = req.body as { source_id?: string; target_id?: string; relation_type?: string }
+    if (!body?.source_id || !body?.target_id) {
+      return reply.code(400).send({ error: 'source_id 与 target_id 必填' })
+    }
+    return relations.create({
+      source_id: body.source_id,
+      target_id: body.target_id,
+      relation_type: body.relation_type as never,
+    })
+  })
+
+  app.get('/api/knowledge/:id/relations', async (req) => {
+    const { id } = req.params as { id: string }
+    return relations.findByKnowledge(id)
+  })
+}

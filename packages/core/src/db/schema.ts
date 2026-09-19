@@ -1,0 +1,121 @@
+// AtomKGraph 数据层 Schema（依据计划书 5.1-5.7）
+// 采用 better-sqlite3 原生 SQL 建表，保持零 ORM 心智负担、便于向量扩展。
+
+export const SCHEMA_VERSION = 1
+
+/** 全部建表 DDL，按依赖顺序排列；使用 IF NOT EXISTS 保证幂等。 */
+export const SCHEMA_SQL = `
+-- 5.3 标签实体（分层标签树）
+CREATE TABLE IF NOT EXISTS tag (
+  tag_id        TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  parent_tag_id TEXT REFERENCES tag(tag_id),
+  description   TEXT NOT NULL DEFAULT '',
+  sort_order    INTEGER NOT NULL DEFAULT 0,
+  create_time   TEXT NOT NULL,
+  update_time   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tag_parent ON tag(parent_tag_id);
+
+-- 5.1 原子知识点实体（知识库）
+CREATE TABLE IF NOT EXISTS knowledge (
+  knowledge_id   TEXT PRIMARY KEY,
+  title          TEXT NOT NULL,
+  content        TEXT NOT NULL DEFAULT '',
+  parent_id      TEXT REFERENCES knowledge(knowledge_id),
+  tag_ids        TEXT NOT NULL DEFAULT '[]',   -- JSON 数组
+  knowledge_type TEXT NOT NULL DEFAULT 'fact', -- mechanism/derivation/fact/argument/skill
+  weight         REAL NOT NULL DEFAULT 1.0,
+  difficulty     INTEGER NOT NULL DEFAULT 3,
+  sort_order     INTEGER NOT NULL DEFAULT 0,
+  review_status  TEXT NOT NULL DEFAULT 'default', -- default/reviewed/rejected
+  edit_count     INTEGER NOT NULL DEFAULT 0,
+  content_hash   TEXT NOT NULL DEFAULT '',
+  deleted_at     TEXT,
+  pos_x          REAL NOT NULL DEFAULT 0,
+  pos_y          REAL NOT NULL DEFAULT 0,
+  pos_pinned     INTEGER NOT NULL DEFAULT 0,  -- 0/1 布尔
+  -- SM-2 遗忘曲线参数（掌握度的事实源）
+  ease_factor    REAL NOT NULL DEFAULT 2.5,
+  interval_days  INTEGER NOT NULL DEFAULT 0,
+  last_review_at TEXT,
+  repetitions    INTEGER NOT NULL DEFAULT 0,
+  source         TEXT NOT NULL DEFAULT 'manual', -- dialog/import/manual/inferred
+  create_time    TEXT NOT NULL,
+  update_time    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_parent ON knowledge(parent_id);
+CREATE INDEX IF NOT EXISTS idx_knowledge_hash   ON knowledge(content_hash);
+CREATE INDEX IF NOT EXISTS idx_knowledge_deleted ON knowledge(deleted_at);
+
+-- 5.2 习题实体（题库）
+CREATE TABLE IF NOT EXISTS question (
+  question_id         TEXT PRIMARY KEY,
+  type                TEXT NOT NULL DEFAULT 'single', -- judge/single/multiple/short
+  content             TEXT NOT NULL,
+  answer              TEXT NOT NULL DEFAULT '',
+  analysis            TEXT NOT NULL DEFAULT '',
+  difficulty          INTEGER NOT NULL DEFAULT 3,
+  relate_knowledge_ids TEXT NOT NULL DEFAULT '[]', -- JSON 数组（多对多）
+  review_status       TEXT NOT NULL DEFAULT 'default',
+  content_hash        TEXT NOT NULL DEFAULT '',
+  deleted_at          TEXT,
+  source              TEXT NOT NULL DEFAULT 'manual', -- ai/manual
+  create_time         TEXT NOT NULL,
+  update_time         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_question_hash ON question(content_hash);
+
+-- 5.6 关联关系实体（relation）：网状图的多对多边
+CREATE TABLE IF NOT EXISTS relation (
+  relation_id   TEXT PRIMARY KEY,
+  source_id     TEXT NOT NULL REFERENCES knowledge(knowledge_id),
+  target_id     TEXT NOT NULL REFERENCES knowledge(knowledge_id),
+  relation_type TEXT NOT NULL DEFAULT 'related', -- prerequisite/related/confusable
+  weight        REAL NOT NULL DEFAULT 1.0,
+  source        TEXT NOT NULL DEFAULT 'ai',      -- ai/manual
+  review_status TEXT NOT NULL DEFAULT 'default',
+  create_time   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_relation_source ON relation(source_id);
+CREATE INDEX IF NOT EXISTS idx_relation_target ON relation(target_id);
+
+-- 5.4 学习记录实体（学习记录库）
+CREATE TABLE IF NOT EXISTS learning_record (
+  record_id  TEXT PRIMARY KEY,
+  type       TEXT NOT NULL,            -- answer/study/ask/review
+  target_id  TEXT NOT NULL,            -- 关联知识点或题目 id
+  result     TEXT,                     -- 答题结果 / 评分等
+  duration   INTEGER NOT NULL DEFAULT 0, -- 秒
+  timestamp  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_record_target ON learning_record(target_id);
+CREATE INDEX IF NOT EXISTS idx_record_type   ON learning_record(type);
+
+-- 5.5 复习队列实体
+CREATE TABLE IF NOT EXISTS review_queue (
+  queue_id     TEXT PRIMARY KEY,
+  knowledge_id TEXT NOT NULL REFERENCES knowledge(knowledge_id),
+  due_at       TEXT NOT NULL,
+  priority     INTEGER NOT NULL DEFAULT 0,
+  status       TEXT NOT NULL DEFAULT 'pending', -- pending/done/skipped
+  create_time  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_queue_due ON review_queue(due_at, status);
+
+-- 5.7 知识点版本历史实体
+CREATE TABLE IF NOT EXISTS knowledge_revision (
+  revision_id  TEXT PRIMARY KEY,
+  knowledge_id TEXT NOT NULL REFERENCES knowledge(knowledge_id),
+  snapshot     TEXT NOT NULL,          -- JSON 快照
+  change_note  TEXT NOT NULL DEFAULT '',
+  create_time  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_revision_kid ON knowledge_revision(knowledge_id);
+
+-- 元信息表：记录 schema 版本，便于后续迁移
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+`

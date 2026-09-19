@@ -1,0 +1,96 @@
+// AtomKGraph HTTP API 薄客户端
+// 架构约定：MCP 不直连数据库，全部经 HTTP API 调 server，
+// 保证 SQLite 只有 server 一个写入进程。
+
+const BASE = process.env.AKG_API_BASE ?? 'http://127.0.0.1:3939'
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
+
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    method,
+    headers: body ? { 'content-type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  })
+  const text = await res.text()
+  const data = text ? JSON.parse(text) : null
+  if (!res.ok) {
+    throw new ApiError(res.status, (data && data.error) || `HTTP ${res.status}`)
+  }
+  return data as T
+}
+
+export const api = {
+  health: () => request<{ ok: boolean }>('GET', '/health'),
+
+  // 知识库
+  createKnowledge: (payload: Record<string, unknown>) =>
+    request<Record<string, unknown>>('POST', '/api/knowledge', payload),
+  listKnowledge: () => request<unknown[]>('GET', '/api/knowledge'),
+  importKnowledge: (payload: Record<string, unknown>) =>
+    request<Record<string, unknown>>('POST', '/api/import', payload),
+  knowledgeTree: (rootId?: string) =>
+    request<unknown[]>(
+      'GET',
+      `/api/knowledge/tree${rootId ? `?rootId=${encodeURIComponent(rootId)}` : ''}`,
+    ),
+  knowledgeDetail: (id: string) =>
+    request<Record<string, unknown>>('GET', `/api/knowledge/${encodeURIComponent(id)}`),
+  knowledgePath: (id: string) =>
+    request<unknown[]>('GET', `/api/knowledge/${encodeURIComponent(id)}/path`),
+  updateKnowledge: (id: string, patch: Record<string, unknown>) =>
+    request<Record<string, unknown>>('PATCH', `/api/knowledge/${encodeURIComponent(id)}`, patch),
+  deleteKnowledge: (id: string) =>
+    request<{ ok: boolean }>('DELETE', `/api/knowledge/${encodeURIComponent(id)}`),
+
+  // 答题 / 复习
+  answer: (id: string, payload: { grade: number; questionId?: string; duration?: number }) =>
+    request<Record<string, unknown>>(
+      'POST',
+      `/api/knowledge/${encodeURIComponent(id)}/answer`,
+      payload,
+    ),
+  dueReviews: (limit?: number) =>
+    request<unknown[]>('GET', `/api/review/due${limit ? `?limit=${limit}` : ''}`),
+  completeReview: (queueId: string) =>
+    request<{ ok: boolean }>('POST', `/api/review/${encodeURIComponent(queueId)}/complete`),
+
+  // 进度
+  progress: () => request<Record<string, number>>('GET', '/api/progress'),
+  weakPoints: () => request<unknown[]>('GET', '/api/weak-points'),
+
+  // 标签
+  createTag: (payload: Record<string, unknown>) =>
+    request<Record<string, unknown>>('POST', '/api/tags', payload),
+  listTags: () => request<unknown[]>('GET', '/api/tags'),
+  tagTree: () => request<unknown[]>('GET', '/api/tags/tree'),
+  tagPath: (id: string) =>
+    request<unknown[]>('GET', `/api/tags/${encodeURIComponent(id)}/path`),
+
+  // 题目
+  createQuestion: (payload: Record<string, unknown>) =>
+    request<Record<string, unknown>>('POST', '/api/questions', payload),
+  listQuestions: () => request<unknown[]>('GET', '/api/questions'),
+  questionsByKnowledge: (id: string) =>
+    request<unknown[]>('GET', `/api/knowledge/${encodeURIComponent(id)}/questions`),
+
+  // 关系
+  createRelation: (payload: Record<string, unknown>) =>
+    request<Record<string, unknown>>('POST', '/api/relations', payload),
+  relationsByKnowledge: (id: string) =>
+    request<unknown[]>('GET', `/api/knowledge/${encodeURIComponent(id)}/relations`),
+}
+
+export type Api = typeof api

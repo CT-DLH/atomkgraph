@@ -1,12 +1,7 @@
 // 掌握度聚合与工具（计划书 5.0 层级规则）
 
-import { createHash } from 'node:crypto'
-
-/** 内容指纹（计划书 5.1 content_hash） */
-export function contentHash(text: string): string {
-  const normalized = text.trim().replace(/\s+/g, ' ')
-  return createHash('sha256').update(normalized).digest('hex').slice(0, 16)
-}
+// 内容指纹统一由 db/util 提供（唯一事实源），此处 re-export 保持向后兼容。
+export { contentHash } from './db/util.js'
 
 /** 父节点掌握度聚合（计划书 5.0）：
  *  有自身答题记录时 = 0.3×自身 + 0.7×子节点加权聚合

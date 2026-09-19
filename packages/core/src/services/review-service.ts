@@ -1,0 +1,167 @@
+// 复习调度与掌握度服务（计划书模块4/5）
+// 编排 SM-2 算法 + 学习记录 + 复习队列，提供答题反馈、到期复习、进度聚合能力。
+
+import type { Mastery } from '@atomkgraph/shared'
+import type { DB } from '../db/connection.js'
+import { KnowledgeRepository } from '../repositories/knowledge-repo.js'
+import {
+  LearningRecordRepository,
+  ReviewQueueRepository,
+  type ReviewQueueItem,
+} from '../repositories/learning-repo.js'
+import { sm2Update, INITIAL_SM2, type SM2State } from '../sm2.js'
+import { aggregateMastery } from '../mastery.js'
+
+/** 掌握度阈值（薄弱线 / 已掌握线），计划书要求可由设置覆盖，此处给默认值。 */
+export interface MasteryThresholds {
+  weak: number
+  mastered: number
+}
+
+export const DEFAULT_THRESHOLDS: MasteryThresholds = { weak: 40, mastered: 80 }
+
+export interface AnswerFeedback {
+  knowledge_id: string
+  grade: number
+  sm2: SM2State
+  mastery: Mastery
+  nextReviewAt: string
+}
+
+export class ReviewService {
+  private knowledge: KnowledgeRepository
+  private records: LearningRecordRepository
+  private queue: ReviewQueueRepository
+
+  constructor(
+    db: DB,
+    private thresholds: MasteryThresholds = DEFAULT_THRESHOLDS,
+  ) {
+    this.knowledge = new KnowledgeRepository(db)
+    this.records = new LearningRecordRepository(db)
+    this.queue = new ReviewQueueRepository(db)
+  }
+
+  /** 由 SM-2 参数派生掌握度（0-100）与状态，不落库。 */
+  deriveMastery(state: SM2State): Mastery {
+    // 以 interval_days 为主因子映射到 0-100：interval 0→0，约 60 天→100
+    const intervalScore = Math.min(100, Math.round((state.interval_days / 60) * 100))
+    const repsBonus = Math.min(20, state.repetitions * 5)
+    const score = Math.min(100, Math.round(intervalScore * 0.8 + repsBonus))
+    let status: Mastery['status']
+    if (state.repetitions === 0 && state.interval_days === 0) status = 'new'
+    else if (score < this.thresholds.weak) status = 'weak'
+    else if (score >= this.thresholds.mastered) status = 'mastered'
+    else status = 'learning'
+    return { score, status }
+  }
+
+  /**
+   * 记录一次答题：写入学习记录 → 更新 SM-2 → 重算掌握度 → 排下一次复习。
+   * grade 采用 SM-2 的 0-5 分制（客观题可按正确/错误映射）。
+   */
+  recordAnswer(
+    knowledgeId: string,
+    grade: number,
+    opts: { questionId?: string; duration?: number; now?: Date } = {},
+  ): AnswerFeedback | null {
+    const k = this.knowledge.findById(knowledgeId)
+    if (!k) return null
+
+    const now = opts.now ?? new Date()
+    this.records.create({
+      type: 'answer',
+      target_id: opts.questionId ?? knowledgeId,
+      result: String(grade),
+      duration: opts.duration ?? 0,
+    })
+
+    const prev: SM2State = {
+      ease_factor: k.ease_factor,
+      interval_days: k.interval_days,
+      repetitions: k.repetitions,
+      last_review_at: k.last_review_at,
+    }
+    const next = sm2Update(prev, grade, now)
+    const mastery = this.deriveMastery(next)
+
+    // 写回 SM-2 参数（掌握度事实源）
+    this.knowledge.updateSM2(knowledgeId, {
+      ease_factor: next.ease_factor,
+      interval_days: next.interval_days,
+      repetitions: next.repetitions,
+      last_review_at: next.last_review_at,
+    })
+
+    const dueAt = new Date(now.getTime() + next.interval_days * 86400000).toISOString()
+    this.queue.enqueue(knowledgeId, dueAt, Math.round(100 - mastery.score))
+
+    return { knowledge_id: knowledgeId, grade, sm2: next, mastery, nextReviewAt: dueAt }
+  }
+
+  /** 取当前到期复习队列。 */
+  dueReviews(limit = 50): ReviewQueueItem[] {
+    return this.queue.findDue(new Date().toISOString(), limit)
+  }
+
+  /** 标记复习完成。 */
+  completeReview(queueId: string): boolean {
+    return this.queue.markStatus(queueId, 'done')
+  }
+
+  /**
+   * 自底向上进度聚合（计划书模块5）：
+   * 从叶子节点掌握度按「权重 × 难度」逐级汇总到父节点。
+   * 返回每个知识点的聚合掌握度（0-100）。
+   */
+  aggregateProgress(thresholds: MasteryThresholds = this.thresholds): Map<string, number> {
+    const all = this.knowledge.findAll()
+    const byParent = new Map<string | null, typeof all>()
+    for (const k of all) {
+      const arr = byParent.get(k.parent_id)
+      if (arr) arr.push(k)
+      else byParent.set(k.parent_id, [k])
+    }
+
+    const result = new Map<string, number>()
+
+    const compute = (k: (typeof all)[number]): number => {
+      const children = byParent.get(k.knowledge_id) ?? []
+      const selfState: SM2State = {
+        ease_factor: k.ease_factor,
+        interval_days: k.interval_days,
+        repetitions: k.repetitions,
+        last_review_at: k.last_review_at,
+      }
+      const hasOwnRecord = this.records.findByTarget(k.knowledge_id).length > 0
+      const selfScore = hasOwnRecord ? this.deriveMastery(selfState).score : null
+      const childScores = children.map((c) => ({
+        score: compute(c),
+        weight: c.weight,
+        difficulty: c.difficulty,
+      }))
+      const score = aggregateMastery(selfScore, childScores)
+      result.set(k.knowledge_id, score)
+      return score
+    }
+
+    for (const root of byParent.get(null) ?? []) compute(root)
+    void thresholds
+    return result
+  }
+
+  /** 薄弱点识别：聚合掌握度低于薄弱线的知识点。 */
+  weakPoints(): Array<{ knowledge_id: string; title: string; score: number }> {
+    const progress = this.aggregateProgress()
+    const out: Array<{ knowledge_id: string; title: string; score: number }> = []
+    for (const k of this.knowledge.findAll()) {
+      const score = progress.get(k.knowledge_id) ?? 0
+      if (score < this.thresholds.weak) {
+        out.push({ knowledge_id: k.knowledge_id, title: k.title, score })
+      }
+    }
+    return out.sort((a, b) => a.score - b.score)
+  }
+}
+
+export { INITIAL_SM2 }

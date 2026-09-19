@@ -1,0 +1,136 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  color: #1f2328;
+  background: #fff;
+}
+.app { display: flex; height: 100vh; }
+
+.sidebar {
+  width: 360px;
+  flex: 0 0 360px;
+  border-right: 1px solid #e5e7eb;
+  padding: 16px;
+  overflow-y: auto;
+}
+.sidebar h1 { font-size: 18px; margin: 0 0 12px; }
+
+.create-row { display: flex; gap: 8px; margin-bottom: 8px; }
+.create-row input {
+  flex: 1;
+  padding: 6px 8px;
+  border: 1px solid #d0d7de;
+  border-radius: 6px;
+  font-size: 13px;
+}
+button {
+  padding: 6px 10px;
+  border: 1px solid #d0d7de;
+  border-radius: 6px;
+  background: #f6f8fa;
+  cursor: pointer;
+  font-size: 13px;
+}
+button:hover { background: #eef1f4; }
+button:disabled { opacity: .4; cursor: default; }
+button.link {
+  border: none;
+  background: none;
+  color: #0969da;
+  padding: 0 0 8px;
+  text-decoration: underline;
+}
+
+.tree { margin-top: 12px; font-size: 14px; }
+.node-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.node-row:hover { background: #f3f4f6; }
+.node-row.selected { background: #dbeafe; }
+.caret {
+  border: none;
+  background: none;
+  width: 18px;
+  padding: 0;
+  font-size: 11px;
+  color: #6b7280;
+}
+.title { flex: 1; }
+.badge {
+  font-size: 10px;
+  color: #9a6700;
+  background: #fff8c5;
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
+.detail { flex: 1; padding: 24px 32px; overflow-y: auto; }
+.detail h2 { margin-top: 0; }
+.meta { display: flex; gap: 16px; color: #6b7280; font-size: 13px; margin-bottom: 16px; }
+.content { white-space: pre-wrap; line-height: 1.7; }
+.answer-row { display: flex; align-items: center; gap: 8px; margin-top: 24px; }
+.feedback { margin-top: 12px; color: #1a7f37; }
+.placeholder, .empty { color: #9ca3af; font-size: 13px; }
+.error {
+  margin: 8px 0;
+  padding: 8px 10px;
+  background: #fff1f0;
+  border: 1px solid #ffccc7;
+  border-radius: 6px;
+  color: #cf1322;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* ---- Markdown 渲染（模块3：公式/代码/表格/图片） ---- */
+.markdown { line-height: 1.75; }
+.markdown h1, .markdown h2, .markdown h3 { margin: 1.2em 0 .5em; line-height: 1.3; }
+.markdown h1 { font-size: 1.5em; }
+.markdown h2 { font-size: 1.3em; }
+.markdown h3 { font-size: 1.1em; }
+.markdown p { margin: .6em 0; }
+.markdown ul, .markdown ol { padding-left: 1.6em; margin: .6em 0; }
+.markdown li { margin: .25em 0; }
+.markdown blockquote {
+  margin: .8em 0;
+  padding: .2em 1em;
+  border-left: 3px solid #d0d7de;
+  color: #57606a;
+  background: #f6f8fa;
+}
+.markdown code {
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: .9em;
+  background: #f0f1f3;
+  border-radius: 4px;
+  padding: .15em .35em;
+}
+.markdown pre {
+  background: #1f2328;
+  color: #e6edf3;
+  padding: 12px 14px;
+  border-radius: 8px;
+  overflow-x: auto;
+}
+.markdown pre code { background: none; padding: 0; color: inherit; }
+.markdown table {
+  border-collapse: collapse;
+  margin: .8em 0;
+  font-size: .95em;
+}
+.markdown th, .markdown td {
+  border: 1px solid #d0d7de;
+  padding: 6px 10px;
+  text-align: left;
+}
+.markdown th { background: #f6f8fa; }
+.markdown img { max-width: 100%; border-radius: 6px; }
+.markdown a { color: #0969da; }
+.markdown .katex-display { overflow-x: auto; overflow-y: hidden; padding: .3em 0; }
+.markdown .md-error { color: #cf1322; font-size: 13px; }

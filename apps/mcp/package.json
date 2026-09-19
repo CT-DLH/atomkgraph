@@ -1,0 +1,14 @@
+{
+  "name": "@atomkgraph/mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": { "atomkgraph-mcp": "src/index.ts" },
+  "scripts": {
+    "start": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@atomkgraph/shared": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  }
+}

@@ -1,0 +1,283 @@
+// AtomKGraph MCP Server
+// 架构约定：不直连数据库，全部经 HTTP API 调 server（薄客户端）。
+// 使用 MCP SDK 低层 Server API（跨版本最稳）。
+
+import { Server } from '@modelcontextprotocol/sdk/server/index.js'
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js'
+import { api, ApiError } from './client.js'
+
+interface ToolDef {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+  handler: (args: Record<string, unknown>) => Promise<unknown>
+}
+
+const str = (desc: string) => ({ type: 'string', description: desc })
+
+/** 工具清单：每个工具就是对 HTTP API 的一层薄封装。 */
+export const TOOLS: ToolDef[] = [
+  {
+    name: 'akg_health',
+    description: '检查 AtomKGraph 后端服务是否可用',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: () => api.health(),
+  },
+  {
+    name: 'akg_create_knowledge',
+    description: '创建原子知识点（自动分配图谱固定坐标）。parent_id 为空表示顶级节点。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: str('知识点名称（必填）'),
+        content: str('详细讲解内容（Markdown）'),
+        parent_id: str('父节点 ID，省略则为顶级'),
+        tag_ids: { type: 'array', items: { type: 'string' }, description: '标签 ID 数组' },
+        knowledge_type: {
+          type: 'string',
+          enum: ['mechanism', 'derivation', 'fact', 'argument', 'skill'],
+          description: '知识形态',
+        },
+        difficulty: { type: 'number', description: '难度 1-5' },
+        weight: { type: 'number', description: '权重（参与进度聚合）' },
+      },
+      required: ['title'],
+    },
+    handler: (a) => api.createKnowledge(a),
+  },
+  {
+    name: 'akg_import_knowledge',
+    description:
+      '导入拆解（模块1）：把 Markdown/文本交给 AI 拆解为原子知识点树并入库。单次上限 200 个原子点。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: str('待拆解的教材/主题文本（必填）'),
+        parent_id: str('可选，挂到已有父节点下'),
+        tag_ids: { type: 'array', items: { type: 'string' }, description: '标签 ID 数组' },
+        source: { type: 'string', enum: ['import', 'dialog'], description: '来源标记，默认 import' },
+      },
+      required: ['text'],
+    },
+    handler: (a) => api.importKnowledge(a),
+  },
+  {
+    name: 'akg_list_knowledge',
+    description: '列出全部未删除的知识点（扁平数组）',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: () => api.listKnowledge(),
+  },
+  {
+    name: 'akg_knowledge_tree',
+    description: '以树形结构返回知识体系（列表/树视图）',
+    inputSchema: {
+      type: 'object',
+      properties: { rootId: str('可选，指定根节点 ID') },
+      required: [],
+    },
+    handler: (a) => api.knowledgeTree(a.rootId as string | undefined),
+  },
+  {
+    name: 'akg_knowledge_detail',
+    description: '获取单个知识点详情（含关联关系与标签）',
+    inputSchema: {
+      type: 'object',
+      properties: { knowledge_id: str('知识点 ID') },
+      required: ['knowledge_id'],
+    },
+    handler: (a) => api.knowledgeDetail(a.knowledge_id as string),
+  },
+  {
+    name: 'akg_knowledge_path',
+    description: '从指定知识点向上回溯到根的路径（面包屑）',
+    inputSchema: {
+      type: 'object',
+      properties: { knowledge_id: str('知识点 ID') },
+      required: ['knowledge_id'],
+    },
+    handler: (a) => api.knowledgePath(a.knowledge_id as string),
+  },
+  {
+    name: 'akg_update_knowledge',
+    description: '更新知识点字段（会自动累加 edit_count）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        knowledge_id: str('知识点 ID'),
+        title: str('新标题'),
+        content: str('新内容'),
+        difficulty: { type: 'number' },
+        weight: { type: 'number' },
+      },
+      required: ['knowledge_id'],
+    },
+    handler: ({ knowledge_id, ...patch }) => api.updateKnowledge(knowledge_id as string, patch),
+  },
+  {
+    name: 'akg_delete_knowledge',
+    description: '软删除知识点（可追溯、可恢复）',
+    inputSchema: {
+      type: 'object',
+      properties: { knowledge_id: str('知识点 ID') },
+      required: ['knowledge_id'],
+    },
+    handler: (a) => api.deleteKnowledge(a.knowledge_id as string),
+  },
+  {
+    name: 'akg_answer',
+    description: '记录一次答题（grade 0-5），返回新的 SM-2 状态、掌握度与下次复习时间',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        knowledge_id: str('知识点 ID'),
+        grade: { type: 'number', description: 'SM-2 评分 0-5（<3 视为答错）' },
+        question_id: str('可选，关联题目 ID'),
+        duration: { type: 'number', description: '可选，耗时（秒）' },
+      },
+      required: ['knowledge_id', 'grade'],
+    },
+    handler: (a) =>
+      api.answer(a.knowledge_id as string, {
+        grade: a.grade as number,
+        questionId: a.question_id as string | undefined,
+        duration: a.duration as number | undefined,
+      }),
+  },
+  {
+    name: 'akg_due_reviews',
+    description: '获取当前到期的复习队列',
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'number', description: '最大返回条数，默认 50' } },
+      required: [],
+    },
+    handler: (a) => api.dueReviews(a.limit as number | undefined),
+  },
+  {
+    name: 'akg_complete_review',
+    description: '将某条复习项标记为已完成',
+    inputSchema: {
+      type: 'object',
+      properties: { queue_id: str('复习队列项 ID') },
+      required: ['queue_id'],
+    },
+    handler: (a) => api.completeReview(a.queue_id as string),
+  },
+  {
+    name: 'akg_progress',
+    description: '获取全部知识点的聚合掌握度（自底向上加权，0-100）',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: () => api.progress(),
+  },
+  {
+    name: 'akg_weak_points',
+    description: '列出薄弱知识点（聚合掌握度低于阈值）',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: () => api.weakPoints(),
+  },
+  {
+    name: 'akg_create_tag',
+    description: '创建分层标签（parent_tag_id 省略则为顶级）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: str('标签名（必填）'),
+        parent_tag_id: str('父标签 ID'),
+        description: str('标签说明'),
+      },
+      required: ['name'],
+    },
+    handler: (a) => api.createTag(a),
+  },
+  {
+    name: 'akg_tag_tree',
+    description: '以树形结构返回标签体系',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: () => api.tagTree(),
+  },
+  {
+    name: 'akg_create_question',
+    description: '创建习题并关联一个或多个知识点（多对多）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        content: str('题干（必填）'),
+        type: { type: 'string', enum: ['judge', 'single', 'multiple', 'short'] },
+        answer: str('答案'),
+        analysis: str('解析'),
+        difficulty: { type: 'number' },
+        relate_knowledge_ids: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['content'],
+    },
+    handler: (a) => api.createQuestion(a),
+  },
+  {
+    name: 'akg_create_relation',
+    description: '建立知识点之间的关联（前置/相关/易混）。同向同类型幂等。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source_id: str('源知识点 ID'),
+        target_id: str('目标知识点 ID'),
+        relation_type: {
+          type: 'string',
+          enum: ['prerequisite', 'related', 'confusable'],
+          description: '默认 related',
+        },
+      },
+      required: ['source_id', 'target_id'],
+    },
+    handler: (a) => api.createRelation(a),
+  },
+]
+
+/** 构建 MCP 服务器实例（可注入以便测试）。 */
+export function createMcpServer(): Server {
+  const server = new Server(
+    { name: 'atomkgraph', version: '0.1.0' },
+    { capabilities: { tools: {} } },
+  )
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: TOOLS.map(({ name, description, inputSchema }) => ({
+      name,
+      description,
+      inputSchema,
+    })),
+  }))
+
+  server.setRequestHandler(CallToolRequestSchema, async (req) => {
+    const tool = TOOLS.find((t) => t.name === req.params.name)
+    if (!tool) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `未知工具: ${req.params.name}` }],
+      }
+    }
+    try {
+      const result = await tool.handler((req.params.arguments ?? {}) as Record<string, unknown>)
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] }
+    } catch (err) {
+      const msg =
+        err instanceof ApiError
+          ? `后端返回 ${err.status}: ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : String(err)
+      return { isError: true, content: [{ type: 'text', text: msg }] }
+    }
+  })
+
+  return server
+}
+
+/** 以 stdio 传输启动（供 MCP 客户端拉起）。 */
+export async function runStdio(): Promise<void> {
+  const server = createMcpServer()
+  await server.connect(new StdioServerTransport())
+}

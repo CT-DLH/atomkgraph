@@ -1,0 +1,170 @@
+// Phase 1 Web 视图：知识树 + 详情/答题侧栏（列表/树视图是 Phase 1 要求，图谱留 Phase 2）
+
+import { useCallback, useEffect, useState } from 'react'
+import { api, type TreeNode } from './api.js'
+import { MarkdownView } from './components/MarkdownView.js'
+import type { Knowledge } from '@atomkgraph/shared'
+
+/** 递归渲染树节点，可展开/收起。 */
+function TreeNodeView({
+  node,
+  selectedId,
+  onSelect,
+  depth,
+}: {
+  node: TreeNode
+  selectedId: string | null
+  onSelect: (k: Knowledge) => void
+  depth: number
+}) {
+  const [open, setOpen] = useState(depth < 2)
+  const hasChildren = node.children.length > 0
+  const isSelected = selectedId === node.knowledge.knowledge_id
+
+  return (
+    <div className="node">
+      <div
+        className={`node-row${isSelected ? ' selected' : ''}`}
+        style={{ paddingLeft: depth * 16 + 8 }}
+      >
+        <button
+          className="caret"
+          onClick={(e) => {
+            e.stopPropagation()
+            setOpen((v) => !v)
+          }}
+          disabled={!hasChildren}
+          aria-label={open ? '收起' : '展开'}
+        >
+          {hasChildren ? (open ? '▾' : '▸') : '·'}
+        </button>
+        <span className="title" onClick={() => onSelect(node.knowledge)}>
+          {node.knowledge.title}
+        </span>
+        {node.knowledge.edit_count === 0 && <span className="badge">未审</span>}
+      </div>
+      {open &&
+        node.children.map((c) => (
+          <TreeNodeView
+            key={c.knowledge.knowledge_id}
+            node={c}
+            selectedId={selectedId}
+            onSelect={onSelect}
+            depth={depth + 1}
+          />
+        ))}
+    </div>
+  )
+}
+
+export function App() {
+  const [tree, setTree] = useState<TreeNode[]>([])
+  const [error, setError] = useState<string | null>(null)
+  const [selected, setSelected] = useState<Knowledge | null>(null)
+  const [progress, setProgress] = useState<Record<string, number>>({})
+  const [newTitle, setNewTitle] = useState('')
+  const [feedback, setFeedback] = useState<string | null>(null)
+
+  const reload = useCallback(async () => {
+    try {
+      const [t, p] = await Promise.all([api.tree(), api.progress()])
+      setTree(t)
+      setProgress(p)
+      setError(null)
+    } catch (e) {
+      setError((e as Error).message + '（后端是否已启动？pnpm --filter @atomkgraph/server dev）')
+    }
+  }, [])
+
+  useEffect(() => {
+    void reload()
+  }, [reload])
+
+  const onCreate = async () => {
+    const title = newTitle.trim()
+    if (!title) return
+    try {
+      await api.create({ title, parent_id: selected?.knowledge_id ?? null })
+      setNewTitle('')
+      await reload()
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+
+  const onAnswer = async (grade: number) => {
+    if (!selected) return
+    try {
+      const fb = await api.answer(selected.knowledge_id, grade)
+      setFeedback(`掌握度 ${fb.mastery.score}（${fb.mastery.status}），下次复习 ${fb.sm2.interval_days} 天后`)
+      await reload()
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+
+  return (
+    <div className="app">
+      <aside className="sidebar">
+        <h1>AtomKGraph</h1>
+        <div className="create-row">
+          <input
+            value={newTitle}
+            placeholder={selected ? `在「${selected.title}」下新建` : '新建顶级知识点'}
+            onChange={(e) => setNewTitle(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && void onCreate()}
+          />
+          <button onClick={() => void onCreate()}>新建</button>
+        </div>
+        {selected && (
+          <button className="link" onClick={() => setSelected(null)}>
+            取消选中（回到顶级）
+          </button>
+        )}
+        {error && <div className="error">{error}</div>}
+        <div className="tree">
+          {tree.length === 0 && !error && <div className="empty">暂无知识点，先在上方新建一个</div>}
+          {tree.map((n) => (
+            <TreeNodeView
+              key={n.knowledge.knowledge_id}
+              node={n}
+              selectedId={selected?.knowledge_id ?? null}
+              onSelect={setSelected}
+              depth={0}
+            />
+          ))}
+        </div>
+      </aside>
+
+      <main className="detail">
+        {!selected ? (
+          <div className="placeholder">从左侧选择一个知识点查看详情</div>
+        ) : (
+          <>
+            <h2>{selected.title}</h2>
+            <div className="meta">
+              <span>类型：{selected.knowledge_type}</span>
+              <span>难度：{selected.difficulty}</span>
+              <span>编辑次数：{selected.edit_count}</span>
+              <span>聚合掌握度：{progress[selected.knowledge_id] ?? 0}</span>
+            </div>
+            {selected.content ? (
+              <MarkdownView content={selected.content} />
+            ) : (
+              <div className="content">（暂无讲解内容）</div>
+            )}
+            <div className="answer-row">
+              <span>记录一次答题：</span>
+              {[0, 3, 4, 5].map((g) => (
+                <button key={g} onClick={() => void onAnswer(g)}>
+                  {g < 3 ? '答错' : `答对(${g})`}
+                </button>
+              ))}
+            </div>
+            {feedback && <div className="feedback">{feedback}</div>}
+          </>
+        )}
+      </main>
+    </div>
+  )
+}

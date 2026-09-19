@@ -1,0 +1,13 @@
+{
+  "name": "@atomkgraph/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": { "akg": "src/index.ts" },
+  "scripts": {
+    "akg": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@atomkgraph/shared": "workspace:*"
+  }
+}
