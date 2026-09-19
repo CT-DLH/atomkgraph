@@ -1,0 +1,12 @@
+{
+  "_comment": "把下面的 atomkgraph 条目合并进你的 MCP 客户端配置（如 Claude Desktop 的 claude_desktop_config.json、Cursor 的 mcp.json）。路径按实际修改。",
+  "mcpServers": {
+    "atomkgraph": {
+      "command": "npx",
+      "args": ["tsx", "D:/work/project/knowledge_map/atomkgraph/apps/mcp/src/index.ts"],
+      "env": {
+        "AKG_API_BASE": "http://127.0.0.1:3939"
+      }
+    }
+  }
+}
