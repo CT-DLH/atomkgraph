@@ -134,3 +134,31 @@ button.link {
 .markdown a { color: #0969da; }
 .markdown .katex-display { overflow-x: auto; overflow-y: hidden; padding: .3em 0; }
 .markdown .md-error { color: #cf1322; font-size: 13px; }
+
+/* ---- 导入/对话构建面板（模块1） ---- */
+.import-panel {
+  margin: 8px 0;
+  padding: 10px;
+  border: 1px solid #d0d7de;
+  border-radius: 8px;
+  background: #f6f8fa;
+}
+.import-hint { font-size: 12px; color: #57606a; margin-bottom: 6px; }
+.import-textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 8px;
+  border: 1px solid #d0d7de;
+  border-radius: 6px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.import-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.import-note { font-size: 11px; color: #9ca3af; }

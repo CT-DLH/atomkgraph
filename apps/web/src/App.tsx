@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, type TreeNode } from './api.js'
 import { MarkdownView } from './components/MarkdownView.js'
+import { ImportPanel } from './components/ImportPanel.js'
 import type { Knowledge } from '@atomkgraph/shared'
 
 /** 递归渲染树节点，可展开/收起。 */
@@ -64,6 +65,7 @@ export function App() {
   const [progress, setProgress] = useState<Record<string, number>>({})
   const [newTitle, setNewTitle] = useState('')
   const [feedback, setFeedback] = useState<string | null>(null)
+  const [showImport, setShowImport] = useState(false)
 
   const reload = useCallback(async () => {
     try {
@@ -120,6 +122,18 @@ export function App() {
           <button className="link" onClick={() => setSelected(null)}>
             取消选中（回到顶级）
           </button>
+        )}
+        <div className="create-row">
+          <button onClick={() => setShowImport((v) => !v)}>
+            {showImport ? '收起导入面板' : '导入 / 对话构建'}
+          </button>
+        </div>
+        {showImport && (
+          <ImportPanel
+            parentId={selected?.knowledge_id ?? null}
+            parentTitle={selected?.title}
+            onDone={() => void reload()}
+          />
         )}
         {error && <div className="error">{error}</div>}
         <div className="tree">

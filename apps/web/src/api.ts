@@ -42,6 +42,8 @@ export const api = {
       `/api/knowledge/${encodeURIComponent(id)}/answer`,
       json('POST', { grade }),
     ),
+  importKnowledge: (payload: { text: string; parent_id?: string | null; tag_ids?: string[] }) =>
+    req<{ roots: Knowledge[]; created: number; totalNodes: number }>('/api/import', json('POST', payload)),
   progress: () => req<Record<string, number>>('/api/progress'),
   weakPoints: () => req<Array<{ knowledge_id: string; title: string; score: number }>>('/api/weak-points'),
   remove: (id: string) => req<{ ok: boolean }>(`/api/knowledge/${encodeURIComponent(id)}`, { method: 'DELETE' }),
