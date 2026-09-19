@@ -192,6 +192,22 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
 
   app.get('/api/questions', async () => questions.findAll())
 
+  /** 编辑题目（题目内容/答案/解析/难度等）。 */
+  app.patch('/api/questions/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const updated = questions.update(id, req.body as never)
+    if (!updated) return reply.code(404).send({ error: '题目不存在' })
+    return updated
+  })
+
+  /** 软删除题目。 */
+  app.delete('/api/questions/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const ok = questions.softDelete(id)
+    if (!ok) return reply.code(404).send({ error: '题目不存在或已删除' })
+    return { ok: true }
+  })
+
   app.get('/api/knowledge/:id/questions', async (req) => {
     const { id } = req.params as { id: string }
     return questions.findByKnowledge(id)

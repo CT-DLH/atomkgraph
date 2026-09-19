@@ -6,6 +6,7 @@ import { MarkdownView } from './components/MarkdownView.js'
 import { ImportPanel } from './components/ImportPanel.js'
 import { GraphView } from './components/GraphView.js'
 import { QuestionPanel } from './components/QuestionPanel.js'
+import { KnowledgeEditor } from './components/KnowledgeEditor.js'
 import { applyTheme, getInitialTheme, type Theme } from './theme.js'
 import type { Knowledge } from '@atomkgraph/shared'
 
@@ -72,6 +73,7 @@ export function App() {
   const [mode, setMode] = useState<'tree' | 'graph'>('tree')
   const [graph, setGraph] = useState<Awaited<ReturnType<typeof api.graph>> | null>(null)
   const [theme, setTheme] = useState<Theme>(() => getInitialTheme())
+  const [editing, setEditing] = useState(false)
 
   const reload = useCallback(async () => {
     try {
@@ -176,7 +178,10 @@ export function App() {
               key={n.knowledge.knowledge_id}
               node={n}
               selectedId={selected?.knowledge_id ?? null}
-              onSelect={setSelected}
+              onSelect={(k) => {
+                setSelected(k)
+                setEditing(false)
+              }}
               depth={0}
             />
           ))}
@@ -205,14 +210,31 @@ export function App() {
           <div className="placeholder">从左侧选择一个知识点查看详情</div>
         ) : (
           <>
-            <h2>{selected.title}</h2>
+            <div className="detail-header">
+              <h2>{selected.title}</h2>
+              {!editing && (
+                <button className="edit-btn" onClick={() => setEditing(true)}>
+                  编辑
+                </button>
+              )}
+            </div>
             <div className="meta">
               <span>类型：{selected.knowledge_type}</span>
               <span>难度：{selected.difficulty}</span>
               <span>编辑次数：{selected.edit_count}</span>
               <span>聚合掌握度：{progress[selected.knowledge_id] ?? 0}</span>
             </div>
-            {selected.content ? (
+            {editing ? (
+              <KnowledgeEditor
+                knowledge={selected}
+                onSaved={(k) => {
+                  setSelected(k)
+                  setEditing(false)
+                  void reload()
+                }}
+                onCancel={() => setEditing(false)}
+              />
+            ) : selected.content ? (
               <MarkdownView content={selected.content} />
             ) : (
               <div className="content">（暂无讲解内容）</div>

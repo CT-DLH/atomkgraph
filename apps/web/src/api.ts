@@ -59,6 +59,12 @@ export const api = {
       '/api/quiz/answer',
       json('POST', { question_id: questionId, answer }),
     ),
+  updateKnowledge: (id: string, patch: { title?: string; content?: string; difficulty?: number; weight?: number }) =>
+    req<Knowledge>(`/api/knowledge/${encodeURIComponent(id)}`, json('PATCH', patch)),
+  updateQuestion: (id: string, patch: { content?: string; answer?: string; analysis?: string; difficulty?: number }) =>
+    req<unknown>(`/api/questions/${encodeURIComponent(id)}`, json('PATCH', patch)),
+  removeQuestion: (id: string) =>
+    req<{ ok: boolean }>(`/api/questions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   progress: () => req<Record<string, number>>('/api/progress'),
   weakPoints: () => req<Array<{ knowledge_id: string; title: string; score: number }>>('/api/weak-points'),
   remove: (id: string) => req<{ ok: boolean }>(`/api/knowledge/${encodeURIComponent(id)}`, { method: 'DELETE' }),

@@ -22,12 +22,52 @@ const TYPE_LABEL: Record<string, string> = {
   short: '简答/计算',
 }
 
-function QuestionCard({ q }: { q: Q }) {
+function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
   const [open, setOpen] = useState(false)
   const [answer, setAnswer] = useState('')
   const [result, setResult] = useState<string | null>(null)
   const [graded, setGraded] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [eContent, setEContent] = useState(q.content)
+  const [eAnswer, setEAnswer] = useState(q.answer)
+  const [eAnalysis, setEAnalysis] = useState(q.analysis)
+  const [eDiff, setEDiff] = useState(q.difficulty)
+  const [busy, setBusy] = useState(false)
+  const [eErr, setEErr] = useState<string | null>(null)
   const autoGradable = q.type !== 'short'
+
+  const saveEdit = async () => {
+    if (!eContent.trim()) {
+      setEErr('题干不能为空')
+      return
+    }
+    setBusy(true)
+    setEErr(null)
+    try {
+      await api.updateQuestion(q.question_id, {
+        content: eContent,
+        answer: eAnswer,
+        analysis: eAnalysis,
+        difficulty: eDiff,
+      })
+      setEditing(false)
+      onChanged()
+    } catch (e) {
+      setEErr((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const del = async () => {
+    if (!window.confirm('确定删除这道题？（软删除，可恢复）')) return
+    try {
+      await api.removeQuestion(q.question_id)
+      onChanged()
+    } catch (e) {
+      setEErr((e as Error).message)
+    }
+  }
 
   const submit = async () => {
     try {
@@ -46,13 +86,34 @@ function QuestionCard({ q }: { q: Q }) {
 
   return (
     <div className="q-card">
-      <div className="q-head" onClick={() => setOpen((v) => !v)}>
-        <span className="q-type">{TYPE_LABEL[q.type] ?? q.type}</span>
-        <span className="q-diff">难度 {q.difficulty}</span>
-        <span className="q-preview">{q.content.replace(/[$\\]/g, '').slice(0, 40)}</span>
-        <span className="q-caret">{open ? '▾' : '▸'}</span>
+      <div className="q-head">
+        <span onClick={() => setOpen((v) => !v)} style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, cursor: 'pointer' }}>
+          <span className="q-type">{TYPE_LABEL[q.type] ?? q.type}</span>
+          <span className="q-diff">难度 {q.difficulty}</span>
+          <span className="q-preview">{q.content.replace(/[$\\]/g, '').slice(0, 40)}</span>
+          <span className="q-caret">{open ? '▾' : '▸'}</span>
+        </span>
+        <button className="q-mini-btn" onClick={() => { setEditing((v) => !v); setOpen(true) }}>
+          {editing ? '取消' : '编辑'}
+        </button>
+        <button className="q-mini-btn" onClick={() => void del()}>删除</button>
       </div>
-      {open && (
+      {editing ? (
+        <div className="q-body">
+          <label className="editor-label">题干（Markdown，支持公式）</label>
+          <textarea className="editor-textarea" value={eContent} onChange={(e) => setEContent(e.target.value)} rows={4} disabled={busy} />
+          <label className="editor-label">答案</label>
+          <textarea className="editor-textarea" value={eAnswer} onChange={(e) => setEAnswer(e.target.value)} rows={2} disabled={busy} />
+          <label className="editor-label">解析</label>
+          <textarea className="editor-textarea" value={eAnalysis} onChange={(e) => setEAnalysis(e.target.value)} rows={4} disabled={busy} />
+          <label className="editor-label">难度</label>
+          <input type="number" min={1} max={5} value={eDiff} onChange={(e) => setEDiff(Number(e.target.value))} disabled={busy} />
+          {eErr && <div className="error">{eErr}</div>}
+          <div className="editor-actions">
+            <button onClick={() => void saveEdit()} disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+          </div>
+        </div>
+      ) : open && (
         <div className="q-body">
           <MarkdownView content={q.content} />
           {autoGradable && (
@@ -94,6 +155,7 @@ function QuestionCard({ q }: { q: Q }) {
 export function QuestionPanel({ knowledgeId }: { knowledgeId: string }) {
   const [qs, setQs] = useState<Q[]>([])
   const [loaded, setLoaded] = useState(false)
+  const [reloadKey, setReloadKey] = useState(0)
 
   useEffect(() => {
     setLoaded(false)
@@ -104,7 +166,7 @@ export function QuestionPanel({ knowledgeId }: { knowledgeId: string }) {
         setLoaded(true)
       })
       .catch(() => setLoaded(true))
-  }, [knowledgeId])
+  }, [knowledgeId, reloadKey])
 
   if (!loaded) return null
   return (
@@ -113,7 +175,7 @@ export function QuestionPanel({ knowledgeId }: { knowledgeId: string }) {
       {qs.length === 0 ? (
         <div className="placeholder">该知识点暂无配套题目</div>
       ) : (
-        qs.map((q) => <QuestionCard key={q.question_id} q={q} />)
+        qs.map((q) => <QuestionCard key={q.question_id} q={q} onChanged={() => setReloadKey((k) => k + 1)} />)
       )}
     </div>
   )
