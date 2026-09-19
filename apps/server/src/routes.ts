@@ -8,6 +8,7 @@ import {
   QuizService,
   StatsService,
   SearchService,
+  ExportService,
   createEmbeddingFn,
   TagRepository,
   QuestionRepository,
@@ -26,6 +27,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   const quiz = new QuizService(db, review)
   const stats = new StatsService(db, review)
   const search = new SearchService(db, createEmbeddingFn())
+  const exporter = new ExportService(db)
 
   // ---- 健康检查 ----
   app.get('/health', async () => ({ ok: true }))
@@ -269,6 +271,26 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     return quiz.drawQuestions(ids, q.count ? Number(q.count) : 10, {
       maxDifficulty: q.maxDifficulty ? Number(q.maxDifficulty) : undefined,
     })
+  })
+
+  // ---- 导入导出（Phase 4） ----
+  /** 导出全库为 JSON bundle。 */
+  app.get('/api/export/json', async () => exporter.exportJson())
+
+  /** 导出知识点树为 Markdown。 */
+  app.get('/api/export/markdown', async (req, reply) => {
+    const q = req.query as { rootId?: string }
+    const md = exporter.exportTreeMarkdown(q.rootId)
+    return reply.type('text/markdown').send(md)
+  })
+
+  /** 从 JSON bundle 导入（幂等，已存在跳过）。 */
+  app.post('/api/import/json', async (req, reply) => {
+    const body = req.body as { knowledge?: unknown[] }
+    if (!body || !Array.isArray(body.knowledge)) {
+      return reply.code(400).send({ error: '无效的 bundle（缺 knowledge 数组）' })
+    }
+    return exporter.importJson(body as never)
   })
 
   // ---- 关联关系 ----

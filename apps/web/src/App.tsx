@@ -10,6 +10,7 @@ import { KnowledgeEditor } from './components/KnowledgeEditor.js'
 import { Dashboard } from './components/Dashboard.js'
 import { ReviewPanel } from './components/ReviewPanel.js'
 import { applyTheme, getInitialTheme, type Theme } from './theme.js'
+import { getLang, setLang, translate, type Lang } from './i18n.js'
 import type { Knowledge } from '@atomkgraph/shared'
 
 /** 递归渲染树节点，可展开/收起。 */
@@ -75,7 +76,15 @@ export function App() {
   const [mode, setMode] = useState<'tree' | 'graph' | 'dashboard' | 'review'>('tree')
   const [graph, setGraph] = useState<Awaited<ReturnType<typeof api.graph>> | null>(null)
   const [theme, setTheme] = useState<Theme>(() => getInitialTheme())
+  const [lang, setLangState] = useState<Lang>(() => getLang())
   const [editing, setEditing] = useState(false)
+  const t = (key: string, params?: Record<string, string>) => translate(lang, key, params)
+
+  const toggleLang = () => {
+    const next: Lang = lang === 'zh' ? 'en' : 'zh'
+    setLang(next)
+    setLangState(next)
+  }
 
   const reload = useCallback(async () => {
     try {
@@ -129,27 +138,32 @@ export function App() {
     <div className="app">
       <aside className="sidebar">
         <div className="sidebar-header">
-          <h1>AtomKGraph</h1>
-          <button
-            className="theme-toggle"
-            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-            title="切换主题"
-          >
-            {theme === 'dark' ? '☀ 浅色' : '🌙 暗黑'}
-          </button>
+          <h1>{t('app.title')}</h1>
+          <div className="header-btns">
+            <button className="theme-toggle" onClick={toggleLang} title="Language">
+              {lang === 'zh' ? 'EN' : '中'}
+            </button>
+            <button
+              className="theme-toggle"
+              onClick={() => setTheme((tt) => (tt === 'dark' ? 'light' : 'dark'))}
+              title={t('theme.toggle')}
+            >
+              {theme === 'dark' ? t('theme.toLight') : t('theme.toDark')}
+            </button>
+          </div>
         </div>
         <div className="create-row">
           <button onClick={() => setMode('tree')} disabled={mode === 'tree'}>
-            树视图
+            {t('view.tree')}
           </button>
           <button onClick={() => setMode('graph')} disabled={mode === 'graph'}>
-            图谱视图
+            {t('view.graph')}
           </button>
           <button onClick={() => setMode('dashboard')} disabled={mode === 'dashboard'}>
-            仪表盘
+            {t('view.dashboard')}
           </button>
           <button onClick={() => setMode('review')} disabled={mode === 'review'}>
-            复习
+            {t('view.review')}
           </button>
         </div>
         <div className="create-row">

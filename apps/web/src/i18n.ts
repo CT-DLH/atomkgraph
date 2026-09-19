@@ -1,0 +1,85 @@
+// i18n 国际化（计划书：先中文，预留英文 en）。
+// 极简实现：消息字典 + t() 函数；语言存 localStorage。
+
+export type Lang = 'zh' | 'en'
+
+const STORAGE_KEY = 'akg-lang'
+
+const MESSAGES: Record<Lang, Record<string, string>> = {
+  zh: {
+    'app.title': 'AtomKGraph',
+    'view.tree': '树视图',
+    'view.graph': '图谱视图',
+    'view.dashboard': '仪表盘',
+    'view.review': '复习',
+    'theme.toLight': '☀ 浅色',
+    'theme.toDark': '🌙 暗黑',
+    'theme.toggle': '切换主题',
+    'new.placeholderTop': '新建顶级知识点',
+    'new.placeholderChild': '在「{title}」下新建',
+    'new.button': '新建',
+    'deselect': '取消选中（回到顶级）',
+    'import.toggle': '导入 / 对话构建',
+    'import.collapse': '收起导入面板',
+    'detail.selectHint': '从左侧选择一个知识点查看详情',
+    'detail.edit': '编辑',
+    'common.loading': '加载中…',
+    'common.save': '保存',
+    'common.cancel': '取消',
+    'common.delete': '删除',
+    'review.title': '待复习',
+    'review.none': '暂无到期复习内容 🎉',
+  },
+  en: {
+    'app.title': 'AtomKGraph',
+    'view.tree': 'Tree',
+    'view.graph': 'Graph',
+    'view.dashboard': 'Dashboard',
+    'view.review': 'Review',
+    'theme.toLight': '☀ Light',
+    'theme.toDark': '🌙 Dark',
+    'theme.toggle': 'Toggle theme',
+    'new.placeholderTop': 'New top-level knowledge',
+    'new.placeholderChild': 'New under "{title}"',
+    'new.button': 'New',
+    'deselect': 'Deselect (back to top)',
+    'import.toggle': 'Import / Dialog build',
+    'import.collapse': 'Collapse import panel',
+    'detail.selectHint': 'Select a knowledge node on the left',
+    'detail.edit': 'Edit',
+    'common.loading': 'Loading…',
+    'common.save': 'Save',
+    'common.cancel': 'Cancel',
+    'common.delete': 'Delete',
+    'review.title': 'Due review',
+    'review.none': 'Nothing due 🎉',
+  },
+}
+
+export function getLang(): Lang {
+  try {
+    const v = localStorage.getItem(STORAGE_KEY)
+    if (v === 'zh' || v === 'en') return v
+  } catch {
+    /* ignore */
+  }
+  return 'zh'
+}
+
+export function setLang(lang: Lang): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, lang)
+  } catch {
+    /* ignore */
+  }
+  document.documentElement.setAttribute('lang', lang === 'zh' ? 'zh-CN' : 'en')
+}
+
+/** 翻译函数：按当前语言取消息，支持 {key} 占位替换。 */
+export function translate(lang: Lang, key: string, params?: Record<string, string>): string {
+  let msg = MESSAGES[lang][key] ?? key
+  if (params) {
+    for (const [k, v] of Object.entries(params)) msg = msg.replace(`{${k}}`, v)
+  }
+  return msg
+}
