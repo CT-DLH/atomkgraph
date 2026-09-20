@@ -31,15 +31,25 @@ export function loadEmbeddingConfig(): EmbeddingConfig {
   return { provider, model, apiKey, baseUrl: DEFAULT_BASE[provider] }
 }
 
-/** 调在线 API 取单条文本的 embedding 向量（OpenAI 兼容 /embeddings）。 */
-export async function embedText(cfg: EmbeddingConfig, text: string): Promise<number[]> {
+/**
+ * 调在线 API 取单条文本的 embedding 向量（OpenAI 兼容 /embeddings）。
+ * role 区分查询/文档：部分模型（如 NVIDIA nemotron-embed）需要 input_type 才能正确区分，
+ * 否则查询与文档向量区分度极低（实测距离差仅 0.07 vs 0.33）。
+ */
+export async function embedText(
+  cfg: EmbeddingConfig,
+  text: string,
+  role: 'query' | 'passage' = 'passage',
+): Promise<number[]> {
   if (cfg.provider === 'mock' || !cfg.apiKey) {
     throw new Error('未配置 embedding API key（EMBEDDING_PROVIDER / *_API_KEY）')
   }
+  const body: Record<string, unknown> = { model: cfg.model, input: text }
+  if (cfg.provider === 'nvidia') body.input_type = role
   const res = await fetch(`${cfg.baseUrl}/embeddings`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.apiKey}` },
-    body: JSON.stringify({ model: cfg.model, input: text }),
+    body: JSON.stringify(body),
   })
   if (!res.ok) throw new Error(`Embedding ${res.status}: ${await res.text()}`)
   const data = (await res.json()) as { data: Array<{ embedding: number[] }> }
@@ -48,8 +58,8 @@ export async function embedText(cfg: EmbeddingConfig, text: string): Promise<num
   return vec
 }
 
-/** 构造可用于 SearchService 的 EmbeddingFn。 */
+/** 构造可用于 SearchService 的 EmbeddingFn（保留 role 透传）。 */
 export function createEmbeddingFn(cfg?: EmbeddingConfig): EmbeddingFn {
   const conf = cfg ?? loadEmbeddingConfig()
-  return (text: string) => embedText(conf, text)
+  return (text: string, role?: 'query' | 'passage') => embedText(conf, text, role)
 }

@@ -7,8 +7,8 @@ import { vecAvailable } from '../db/connection.js'
 import { KnowledgeRepository } from '../repositories/knowledge-repo.js'
 import { chunkContent } from '../chunking.js'
 
-/** embedding 函数：文本 → 向量。生产用在线 API，测试可传 mock。 */
-export type EmbeddingFn = (text: string) => Promise<number[]>
+/** embedding 函数：文本 → 向量。role 区分 query/passage（部分模型需要）。生产用在线 API，测试可传 mock。 */
+export type EmbeddingFn = (text: string, role?: 'query' | 'passage') => Promise<number[]>
 
 export interface SearchHit {
   knowledge_id: string
@@ -105,7 +105,7 @@ export class SearchService {
 
     const vectors: Array<{ text: string; vec: number[] }> = []
     for (const c of chunks) {
-      vectors.push({ text: c, vec: await this.embed(c) })
+      vectors.push({ text: c, vec: await this.embed(c, 'passage') })
     }
     if (vectors.length === 0) return 0
     const dim = vectors[0]!.vec.length
@@ -139,7 +139,7 @@ export class SearchService {
     if (!vecAvailable) return []
     const dim = this.getDim()
     if (dim === null) return []
-    const qv = await this.embed(query)
+    const qv = await this.embed(query, 'query')
     if (qv.length !== dim) return []
     // 多取一些块，去重后仍能凑够 limit 个知识点
     const raw = this.db
