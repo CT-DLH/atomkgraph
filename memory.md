@@ -10,20 +10,20 @@
 
 | 阶段 | 状态 | 说明 |
 |------|------|------|
-| Phase 0 验证 | ✅ 完成 | 见 `Phase0-验证报告.md`，git `b8f3230` |
-| **Phase 1 最小闭环** | ✅ **完成** | 数据层 + 服务层 + HTTP API + MCP + Web 全部落地并验证 |
+| Phase 0 验证 | ✅ 完成 | 见 `Phase0-验证报告.md`，git `b8f3230`。P1 渲染 95.7fps、P2 SM-2 6/6 达标；**P0 AI 拆解质量仍未用真实 LLM 验证**（见下方待办）|
+| **Phase 1 最小闭环** | ✅ **完成** | 数据层 + 服务层 + HTTP API + MCP + CLI + Web 全部落地并验证 |
 | Phase 2 图谱与题库 | ✅ 完成 | 图谱引擎 + 题库 + 掌握度 + Web 集成 |
-| Phase 3 复习/仪表盘/向量 | ✅ 完成 | 复习提醒 + 仪表盘 + sqlite-vec 向量检索 |
-| Phase 4 进阶 | 🔶 部分 | ✅ 导入导出 + i18n；⬜ PDF/Word/飞书解析、多人协作预留 |
+| Phase 3 复习/仪表盘/向量 | ✅ 完成 | 复习提醒 + 仪表盘 + sqlite-vec 向量检索（**已用 NVIDIA embedding 真实验证**）|
+| Phase 4 进阶 | 🔶 部分 | ✅ 导入导出 + i18n；⬜ PDF/Word/飞书解析（长期重活）、多人协作预留 |
 
-Phase 0 结论：P1 渲染达标（2万节点 95.7fps，布局 O(n)）；P2 SM-2 6/6；P0 AI 拆解质量因未配 API key **押后**（Phase 1 唯一欠账）。
+**唯一遗留阻塞**：Phase 0 的 P0（AI 拆解质量）需配 **LLM key** 才能验证——这是当前唯一未验证项。其余（含 Phase 3 语义检索）均已用真实 API 验证通过。
 
 ---
 
 ## 二、Phase 1 已完成（2026-09-19）
 
 ### 1. 数据层 `packages/core/src/db/`
-`schema.ts`（7 张实体表 + meta，`SCHEMA_VERSION=1`）、`connection.ts`（WAL + 外键）、`util.ts`
+`schema.ts`（`SCHEMA_VERSION=2`：8 张实体表 + meta，含 Phase 4 新增 `review_history` 复习轨迹表）、`connection.ts`（WAL + 外键 + **加载 sqlite-vec 扩展**）、`util.ts`
 
 ### 2. Repository 层 `packages/core/src/repositories/`（6 个）
 `knowledge-repo`（含 `updateSM2`）、`tag-repo`（`findAncestors`、删除上提）、`question-repo`（`findByKnowledge`）、`relation-repo`（**幂等** create）、`learning-repo`（LearningRecord + ReviewQueue）
@@ -45,7 +45,9 @@ Phase 0 结论：P1 渲染达标（2万节点 95.7fps，布局 O(n)）；P2 SM-2
 | `scripts/test-services.ts` | 9/9 |
 | `scripts/test-server.ts` | 14/14（app.inject 免端口） |
 | `apps/mcp/test-mcp.ts` | 11/11（真实 HTTP + InMemoryTransport） |
-| `apps/web` | `tsc --noEmit` 通过；`vite build` 通过（227KB / gzip 71KB） |
+| `apps/web` | `tsc --noEmit` 通过；`vite build` 通过 |
+
+> 后续阶段新增测试脚本：`test-import`(6/6)、`test-quiz`(10/10)、`test-mastery`(7/7)、`test-graph-engine`(8/8)、`test-search`(mock 4/4)、`test-chunking`、`test-export`(5/5)、`test-cli`(11/11)。根级 `tsc -b` 全通过。
 
 ---
 
@@ -58,10 +60,36 @@ Phase 0 结论：P1 渲染达标（2万节点 95.7fps，布局 O(n)）；P2 SM-2
    - 2C 图谱引擎：packages/graph-engine（types/viewport/lod/status/build，框架无关纯逻辑）
    - 2D Web：GraphView（Canvas + 视口/裁剪/LOD）+ /api/graph 端点 + 视图切换
    - 附加：暗黑主题（CSS 变量 + data-theme，localStorage 持久化，跟随系统偏好）；修复 Markdown 行内公式（nonStandard:true）
-3. Phase 3（进行中）：
-   - ✅ 3A 仪表盘：StatsService + /api/dashboard + Dashboard 组件（统计卡/掌握度分布/章节进度）
-   - ✅ 3B 复习提醒：ReviewPanel 组件（到期队列 + 完成标记 + 点击跳转）+ api.dueReviews/completeReview
-   - ✅ 3C 向量检索：sqlite-vec 扩展（connection.ts 加载）+ SearchService（索引/检索/重建，embedding 依赖注入）+ llm/embedding.ts（在线 API 客户端）+ HTTP /api/search、/api/search/reindex。mock embedding 测试 4/4 通过；真实语义质量待配 key 验证
+3. ✅ Phase 3 完成：
+   - 3A 仪表盘：StatsService + /api/dashboard + Dashboard 组件（统计卡/掌握度分布/章节进度）
+   - 3B 复习提醒：ReviewPanel 组件（到期队列 + 完成标记 + 点击跳转）+ api.dueReviews/completeReview
+   - 3C 向量检索：sqlite-vec + SearchService + llm/embedding.ts + HTTP /api/search、/api/search/reindex + MCP `akg_search`/`akg_reindex` + CLI `search`/`reindex`。**已配 NVIDIA embedding 真实验证**（见 Phase 3 专节）
+
+## 三.1、Phase 3 完成（2026-09-19/20）
+
+- **3A 仪表盘**：`StatsService.dashboard()`（总时长/知识点计数/掌握度分布直方图/各顶层节点进度）+ `GET /api/dashboard` + Web `Dashboard` 组件 + 「仪表盘」视图
+- **3B 复习提醒**：Web `ReviewPanel`（到期队列 + 完成标记 + 点击跳转知识点）+ `api.dueReviews/completeReview`。系统级通知待 Electron 打包后做
+- **3C 向量检索**：
+  - `connection.ts` 加载 sqlite-vec 扩展（v0.1.9，失败降级）
+  - `SearchService`（索引/检索/重建；embedding 依赖注入便于 mock 测试）
+  - `llm/embedding.ts`（在线 API 客户端，支持 dashscope/openai/**nvidia**）
+  - HTTP `/api/search`、`/api/search/reindex`；MCP `akg_search`/`akg_reindex`；CLI `search`/`reindex`
+  - **NVIDIA embedding 已配置并验证**：`nvidia/nemotron-3-embed-1b`（2048 维），`/api/search/reindex` 成功索引、语义检索排序正确
+  - **关键修复**：embedding 需区分 query/passage 输入类型（NVIDIA 传 `input_type`）——修复前查询/文档区分度仅 0.07，修复后 0.33，检索命中首位
+
+## 三.2、Phase 4 完成（轻量项，2026-09-20）
+
+- **导入导出**：`ExportService`（`exportJson` 全库 bundle / `exportTreeMarkdown` 含题目 / `importJson` 幂等恢复）+ HTTP `/api/export/json`、`/api/export/markdown`、`/api/import/json`。测试 test-export 5/5（往返一致 + 幂等）
+- **i18n**：`apps/web/src/i18n.ts`（zh/en 字典 + `t()` 占位替换 + localStorage 持久化 + `html lang`）；App 加语言切换按钮
+- **标签多学科**：Phase 1 的 `tag-repo`（分层标签树 + `findAncestors`）已具备，多学科组织直接可用
+- **未做**：PDF/Word/飞书解析（计划书列为 2-4 周长期维护负担，待实际需求时做）；多人协作接口预留
+
+## 三.3、参考开源项目优化（2026-09-20）
+
+对照克隆的参考项目做的两项增强：
+
+- **#1 向量分块（参考 atomic chunking.rs）**：新增 `core/chunking.ts`（Markdown 感知分块：代码块完整、标题作边界、句子级切分、块间重叠）；`SearchService` 改为 **chunk 级索引**（一个知识点 → 多向量，检索时按知识点去重取最近距离）。避免长文整体 embed 语义被平均化
+- **#2 review_history（参考 knowledge-graph-mcp）**：schema 升 v2 新增 `review_history` 表（quality + mastery_before/after + misconception_detected + notes）；`ReviewHistoryRepository`；`ReviewService.recordAnswer` 记录每次复习的掌握度前后值
 
 ## 三.5、Phase 1 完善（2026-09-19 第二轮）
 
@@ -83,6 +111,11 @@ Phase 0 结论：P1 渲染达标（2万节点 95.7fps，布局 O(n)）；P2 SM-2
 - 掌握度聚合：有自身答题记录 = 0.3×自身 + 0.7×子节点加权；无 = 1.0×子节点加权。
 - AI 功能依赖在线 API，不做本地降级。
 - 技术栈：React+Vite+TS / Node+TS / better-sqlite3+sqlite-vec / WebGL / @modelcontextprotocol/sdk。
+- **.env 加载**：`apps/server/src/index.ts` 用 Node 内置 `process.loadEnvFile` 加载项目根 `.env`（无 key 时向量检索优雅降级）。
+- **DB 路径基于文件位置**：`index.ts` 用 `import.meta.url` 解析到 `apps/server/data/atomkgraph.db`，不依赖 cwd（曾出现从根目录启动误连空库）。
+- **embedding query/passage**：`EmbeddingFn(text, role?)`；索引用 passage、检索用 query。NVIDIA 需 `input_type` 参数才能正确区分。
+- **MCP 现 23 个工具**（原 17，Phase 2/3 陆续加题库/图谱/导入/搜索）。
+- **MCP 接入**：`apps/mcp/mcp_config.json`（客户端配置）+ `apps/mcp/SKILL.md`（工具速查 + 对话式构建工作流）。CLI 侧 `apps/cli/SKILL.md` 已同步至实际命令。
 
 ---
 
@@ -110,6 +143,10 @@ Phase 0 结论：P1 渲染达标（2万节点 95.7fps，布局 O(n)）；P2 SM-2
 - 2026-09-19：Phase 2 — 暗黑主题、题目卡片、手动编辑、Markdown 公式修复
 - 2026-09-19：Phase 3 — StatsService/Dashboard、ReviewPanel、sqlite-vec + SearchService
 - 2026-09-19：Phase 4 — ExportService（导入导出）、i18n（zh/en）
+- 2026-09-19：Web 知识点 + 题目手动编辑；CLI SKILL.md 同步；MCP skill + 接入配置
+- 2026-09-20：向量分块检索 + review_history 复习轨迹（参考开源项目）
+- 2026-09-20：修复 DB 路径（基于文件位置，防 cwd 连错库）
+- 2026-09-20：NVIDIA embedding 接入 + server 加载 .env；修复 query/passage 输入类型（检索质量关键修复）
 
 ## 七、工具链教训
 
@@ -118,3 +155,6 @@ Phase 0 结论：P1 渲染达标（2万节点 95.7fps，布局 O(n)）；P2 SM-2
 - **验证写后读须串行**：并行发 DB 读取和浏览器保存会造成竞态假阴性。
 - **导入含大量 $ / \ 的内容**：走脚本直调 API，避开 shell 转义。
 - **git 提交信息含路径**：用 `git commit -F <file>`，避开 MSYS 路径转换。
+- **tsx watch 可能卡住**：`pnpm --filter @atomkgraph/server dev` 的 tsx watch 偶发不监听，改用 `npx tsx <绝对路径>/src/index.ts` 异步启动更稳。
+- **两个数据库文件隐患**：项目根曾有误生成的空 `data/atomkgraph.db`；已修复 DB 路径为基于文件位置，并删除根目录空库。
+- **embedding 模型需看输入类型约定**：NVIDIA/E5/BGE 等常需 `query:`/`passage:` 前缀或 `input_type` 参数，否则检索区分度极低。
