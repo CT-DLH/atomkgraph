@@ -7,6 +7,7 @@ import { KnowledgeRepository } from '../repositories/knowledge-repo.js'
 import {
   LearningRecordRepository,
   ReviewQueueRepository,
+  ReviewHistoryRepository,
   type ReviewQueueItem,
 } from '../repositories/learning-repo.js'
 import { QuestionRepository } from '../repositories/question-repo.js'
@@ -35,6 +36,7 @@ export class ReviewService {
   private records: LearningRecordRepository
   private queue: ReviewQueueRepository
   private questions: QuestionRepository
+  private history: ReviewHistoryRepository
 
   constructor(
     db: DB,
@@ -44,6 +46,7 @@ export class ReviewService {
     this.records = new LearningRecordRepository(db)
     this.queue = new ReviewQueueRepository(db)
     this.questions = new QuestionRepository(db)
+    this.history = new ReviewHistoryRepository(db)
   }
 
   /**
@@ -133,7 +136,17 @@ export class ReviewService {
       last_review_at: k.last_review_at,
     }
     const next = sm2Update(prev, grade, now)
+    // 掌握度「复习前」值（用旧 SM-2 状态派生）
+    const masteryBefore = this.deriveMasteryForKnowledge(knowledgeId, prev, k.difficulty).score
     const mastery = this.deriveMasteryForKnowledge(knowledgeId, next, k.difficulty)
+
+    // 记录复习轨迹（掌握度前后 + 评分），供掌握度曲线/错因分析
+    this.history.create({
+      knowledge_id: knowledgeId,
+      quality: grade,
+      mastery_before: masteryBefore,
+      mastery_after: mastery.score,
+    })
 
     // 写回 SM-2 参数（掌握度事实源）
     this.knowledge.updateSM2(knowledgeId, {

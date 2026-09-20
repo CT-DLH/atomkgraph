@@ -1,7 +1,7 @@
 // AtomKGraph 数据层 Schema（依据计划书 5.1-5.7）
 // 采用 better-sqlite3 原生 SQL 建表，保持零 ORM 心智负担、便于向量扩展。
 
-export const SCHEMA_VERSION = 1
+export const SCHEMA_VERSION = 2
 
 /** 全部建表 DDL，按依赖顺序排列；使用 IF NOT EXISTS 保证幂等。 */
 export const SCHEMA_SQL = `
@@ -112,6 +112,21 @@ CREATE TABLE IF NOT EXISTS knowledge_revision (
   create_time  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_revision_kid ON knowledge_revision(knowledge_id);
+
+-- 复习历史轨迹（Phase 4 增强）：记录每次复习前后掌握度变化与发现的易错点
+-- 参考 knowledge-graph-mcp 的 review_history；支持学习轨迹/掌握度曲线/错因分析
+CREATE TABLE IF NOT EXISTS review_history (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  knowledge_id          TEXT NOT NULL REFERENCES knowledge(knowledge_id),
+  reviewed_at           TEXT NOT NULL,
+  quality               INTEGER,              -- SM-2 grade 0-5
+  mastery_before        REAL,                 -- 复习前掌握度
+  mastery_after         REAL,                 -- 复习后掌握度
+  misconception_detected TEXT,                -- 本次暴露的易错点（可选）
+  notes                 TEXT                  -- 备注（可选）
+);
+CREATE INDEX IF NOT EXISTS idx_revhist_kid  ON review_history(knowledge_id);
+CREATE INDEX IF NOT EXISTS idx_revhist_date ON review_history(reviewed_at);
 
 -- 元信息表：记录 schema 版本，便于后续迁移
 CREATE TABLE IF NOT EXISTS meta (

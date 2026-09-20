@@ -5,6 +5,7 @@ export * from './sm2.js'
 export * from './mastery.js'
 export * from './layout.js'
 export * from './quiz.js'
+export * from './chunking.js'
 
 // 数据层
 export * from './db/schema.js'

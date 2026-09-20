@@ -174,3 +174,73 @@ export class ReviewQueueRepository {
     return rows.map(rowToQueue)
   }
 }
+
+// ---- 复习历史轨迹（Phase 4） ----
+
+export interface ReviewHistoryItem {
+  id: number
+  knowledge_id: string
+  reviewed_at: string
+  quality: number | null
+  mastery_before: number | null
+  mastery_after: number | null
+  misconception_detected: string | null
+  notes: string | null
+}
+
+export interface CreateReviewHistoryInput {
+  knowledge_id: string
+  quality?: number
+  mastery_before?: number
+  mastery_after?: number
+  misconception_detected?: string
+  notes?: string
+}
+
+interface RevHistRow {
+  id: number
+  knowledge_id: string
+  reviewed_at: string
+  quality: number | null
+  mastery_before: number | null
+  mastery_after: number | null
+  misconception_detected: string | null
+  notes: string | null
+}
+
+function rowToRevHist(r: RevHistRow): ReviewHistoryItem {
+  return { ...r }
+}
+
+export class ReviewHistoryRepository {
+  constructor(private db: DB) {}
+
+  create(input: CreateReviewHistoryInput): ReviewHistoryItem {
+    const r = this.db
+      .prepare(
+        `INSERT INTO review_history (knowledge_id, reviewed_at, quality, mastery_before, mastery_after, misconception_detected, notes)
+         VALUES (@knowledge_id, @reviewed_at, @quality, @mastery_before, @mastery_after, @misconception_detected, @notes)`,
+      )
+      .run({
+        knowledge_id: input.knowledge_id,
+        reviewed_at: nowIso(),
+        quality: input.quality ?? null,
+        mastery_before: input.mastery_before ?? null,
+        mastery_after: input.mastery_after ?? null,
+        misconception_detected: input.misconception_detected ?? null,
+        notes: input.notes ?? null,
+      })
+    const row = this.db
+      .prepare('SELECT * FROM review_history WHERE id = ?')
+      .get(r.lastInsertRowid) as RevHistRow
+    return rowToRevHist(row)
+  }
+
+  /** 某知识点的复习轨迹（时间倒序），用于掌握度曲线。 */
+  findByKnowledge(knowledgeId: string, limit = 100): ReviewHistoryItem[] {
+    const rows = this.db
+      .prepare('SELECT * FROM review_history WHERE knowledge_id = ? ORDER BY reviewed_at DESC LIMIT ?')
+      .all(knowledgeId, limit) as RevHistRow[]
+    return rows.map(rowToRevHist)
+  }
+}
