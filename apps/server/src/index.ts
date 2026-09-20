@@ -3,7 +3,19 @@
 
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { existsSync } from 'node:fs'
 import { createApp } from './app.js'
+
+// 加载项目根目录的 .env（在读取任何配置之前）。Node 20.12+ 内置 loadEnvFile，零依赖。
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const ROOT_ENV = join(__dirname, '..', '..', '..', '.env')
+if (existsSync(ROOT_ENV)) {
+  try {
+    process.loadEnvFile(ROOT_ENV)
+  } catch (e) {
+    console.warn('[env] 加载 .env 失败:', (e as Error).message)
+  }
+}
 
 const PORT = Number(process.env.PORT ?? 3939)
 const HOST = process.env.HOST ?? '127.0.0.1'

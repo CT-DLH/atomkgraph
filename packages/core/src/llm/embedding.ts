@@ -1,10 +1,10 @@
 // Embedding 客户端（计划书 8A-②）：在线 API 提供向量。
-// 无 API key 时抛错——向量检索优雅降级（返回空，不影响其他功能）。
+// 支持 dashscope / openai / nvidia（均 OpenAI 兼容接口）。无 key 时抛错——向量检索优雅降级。
 
 import type { EmbeddingFn } from '../services/search-service.js'
 
 export interface EmbeddingConfig {
-  provider: 'dashscope' | 'openai' | 'mock'
+  provider: 'dashscope' | 'openai' | 'nvidia' | 'mock'
   model: string
   apiKey: string
   baseUrl?: string
@@ -13,11 +13,13 @@ export interface EmbeddingConfig {
 const DEFAULT_BASE: Record<string, string> = {
   dashscope: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
   openai: 'https://api.openai.com/v1',
+  nvidia: 'https://integrate.api.nvidia.com/v1',
 }
 
 const KEY_MAP: Record<string, string> = {
   dashscope: 'DASHSCOPE_API_KEY',
   openai: 'OPENAI_API_KEY',
+  nvidia: 'NVIDIA_API_KEY',
   mock: '',
 }
 
@@ -29,7 +31,7 @@ export function loadEmbeddingConfig(): EmbeddingConfig {
   return { provider, model, apiKey, baseUrl: DEFAULT_BASE[provider] }
 }
 
-/** 调在线 API 取单条文本的 embedding 向量。 */
+/** 调在线 API 取单条文本的 embedding 向量（OpenAI 兼容 /embeddings）。 */
 export async function embedText(cfg: EmbeddingConfig, text: string): Promise<number[]> {
   if (cfg.provider === 'mock' || !cfg.apiKey) {
     throw new Error('未配置 embedding API key（EMBEDDING_PROVIDER / *_API_KEY）')
