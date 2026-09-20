@@ -1,12 +1,17 @@
 // AtomKGraph HTTP 服务入口（架构约定：SQLite 只有 server 这一个写入进程）
 // 启动：pnpm --filter @atomkgraph/server dev
 
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createApp } from './app.js'
 
 const PORT = Number(process.env.PORT ?? 3939)
 const HOST = process.env.HOST ?? '127.0.0.1'
-const DB_PATH = process.env.AKG_DB_PATH ?? join(process.cwd(), 'data', 'atomkgraph.db')
+// 数据库路径基于「文件位置」而非 process.cwd()：
+// 避免从不同目录启动时连到不同的库（曾出现根目录误连空库）。
+// 本文件 src/index.ts 或 dist/index.js → 上一级即包根 apps/server → data/atomkgraph.db
+const PKG_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const DB_PATH = process.env.AKG_DB_PATH ?? join(PKG_ROOT, 'data', 'atomkgraph.db')
 
 const { app, close } = createApp({ dbPath: DB_PATH, logger: true })
 
