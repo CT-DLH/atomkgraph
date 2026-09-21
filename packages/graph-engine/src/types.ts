@@ -13,12 +13,17 @@ export interface GraphNode {
   difficulty: number
   /** 知识形态 */
   type: string
+  /** 节点种类：knowledge=实体知识点（默认）；tag=标签虚拟节点（跨分支概念） */
+  kind?: 'knowledge' | 'tag'
 }
+
+export type RelationKind = 'prerequisite' | 'related' | 'confusable' | 'dual'
+export type EdgeKind = RelationKind | 'tagged' | 'parent'
 
 export interface GraphEdge {
   sourceId: string
   targetId: string
-  relationType: 'prerequisite' | 'related' | 'confusable'
+  relationType: EdgeKind
 }
 
 export interface GraphData {

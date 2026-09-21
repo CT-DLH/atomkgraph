@@ -98,6 +98,15 @@ export const api = {
   relationsByKnowledge: (id: string) =>
     request<unknown[]>('GET', `/api/knowledge/${encodeURIComponent(id)}/relations`),
 
+  // 历史版本
+  knowledgeRevisions: (id: string) =>
+    request<unknown[]>('GET', `/api/knowledge/${encodeURIComponent(id)}/revisions`),
+  rollbackKnowledge: (id: string, revisionId: string) =>
+    request<Record<string, unknown>>(
+      'POST',
+      `/api/knowledge/${encodeURIComponent(id)}/rollback/${encodeURIComponent(revisionId)}`,
+    ),
+
   // 题库练习（模块4）
   quizAnswer: (payload: Record<string, unknown>) =>
     request<Record<string, unknown>>('POST', '/api/quiz/answer', payload),

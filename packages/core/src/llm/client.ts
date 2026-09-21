@@ -7,7 +7,7 @@ export interface ChatMessage {
 }
 
 export interface LLMConfig {
-  provider: 'anthropic' | 'deepseek' | 'dashscope' | 'openai' | 'mock'
+  provider: 'anthropic' | 'deepseek' | 'dashscope' | 'openai' | 'nvidia' | 'mock'
   model: string
   apiKey: string
   baseUrl?: string
@@ -18,6 +18,7 @@ const DEFAULT_BASE: Record<string, string> = {
   dashscope: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
   openai: 'https://api.openai.com/v1',
   anthropic: 'https://api.anthropic.com/v1',
+  nvidia: 'https://integrate.api.nvidia.com/v1',
 }
 
 const KEY_MAP: Record<string, string> = {
@@ -25,6 +26,7 @@ const KEY_MAP: Record<string, string> = {
   deepseek: 'DEEPSEEK_API_KEY',
   dashscope: 'DASHSCOPE_API_KEY',
   openai: 'OPENAI_API_KEY',
+  nvidia: 'NVIDIA_API_KEY',
   mock: '',
 }
 

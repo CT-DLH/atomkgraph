@@ -9,10 +9,13 @@ interface QuestionRow {
   question_id: string
   type: string
   content: string
+  options: string
   answer: string
   analysis: string
   difficulty: number
   relate_knowledge_ids: string
+  diagnosis_hint: string
+  pitfall: string
   review_status: string
   content_hash: string
   deleted_at: string | null
@@ -26,10 +29,13 @@ function rowToQuestion(r: QuestionRow): Question {
     question_id: r.question_id,
     type: r.type as QuestionType,
     content: r.content,
+    options: parseJsonArray(r.options),
     answer: r.answer,
     analysis: r.analysis,
     difficulty: r.difficulty,
     relate_knowledge_ids: parseJsonArray(r.relate_knowledge_ids),
+    diagnosis_hint: r.diagnosis_hint ?? '',
+    pitfall: r.pitfall ?? '',
     review_status: r.review_status as ReviewStatus,
     content_hash: r.content_hash,
     deleted_at: r.deleted_at,
@@ -40,15 +46,18 @@ function rowToQuestion(r: QuestionRow): Question {
 export interface CreateQuestionInput {
   content: string
   type?: QuestionType
+  options?: string[]
   answer?: string
   analysis?: string
   difficulty?: number
   relate_knowledge_ids?: string[]
+  diagnosis_hint?: string
+  pitfall?: string
   source?: 'ai' | 'manual'
 }
 
 export type UpdateQuestionInput = Partial<
-  Pick<Question, 'content' | 'type' | 'answer' | 'analysis' | 'difficulty' | 'relate_knowledge_ids' | 'review_status'>
+  Pick<Question, 'content' | 'type' | 'options' | 'answer' | 'analysis' | 'difficulty' | 'relate_knowledge_ids' | 'diagnosis_hint' | 'pitfall' | 'review_status'>
 >
 
 export class QuestionRepository {
@@ -60,10 +69,13 @@ export class QuestionRepository {
       question_id: newId('q'),
       type: input.type ?? 'single',
       content: input.content,
+      options: input.options ?? [],
       answer: input.answer ?? '',
       analysis: input.analysis ?? '',
       difficulty: input.difficulty ?? 3,
       relate_knowledge_ids: input.relate_knowledge_ids ?? [],
+      diagnosis_hint: input.diagnosis_hint ?? '',
+      pitfall: input.pitfall ?? '',
       review_status: 'default',
       content_hash: contentHash(input.content),
       deleted_at: null,
@@ -71,13 +83,14 @@ export class QuestionRepository {
     }
     this.db
       .prepare(
-        `INSERT INTO question (question_id, type, content, answer, analysis, difficulty,
-          relate_knowledge_ids, review_status, content_hash, deleted_at, source, create_time, update_time)
-         VALUES (@question_id, @type, @content, @answer, @analysis, @difficulty,
-          @relate_knowledge_ids, @review_status, @content_hash, @deleted_at, @source, @create_time, @update_time)`,
+        `INSERT INTO question (question_id, type, content, options, answer, analysis, difficulty,
+          relate_knowledge_ids, diagnosis_hint, pitfall, review_status, content_hash, deleted_at, source, create_time, update_time)
+         VALUES (@question_id, @type, @content, @options, @answer, @analysis, @difficulty,
+          @relate_knowledge_ids, @diagnosis_hint, @pitfall, @review_status, @content_hash, @deleted_at, @source, @create_time, @update_time)`,
       )
       .run({
         ...entity,
+        options: JSON.stringify(entity.options),
         relate_knowledge_ids: JSON.stringify(entity.relate_knowledge_ids),
         create_time: now,
         update_time: now,
@@ -113,8 +126,9 @@ export class QuestionRepository {
     const merged = { ...current, ...patch }
     this.db
       .prepare(
-        `UPDATE question SET type = @type, content = @content, answer = @answer, analysis = @analysis,
+        `UPDATE question SET type = @type, content = @content, options = @options, answer = @answer, analysis = @analysis,
           difficulty = @difficulty, relate_knowledge_ids = @relate_knowledge_ids,
+          diagnosis_hint = @diagnosis_hint, pitfall = @pitfall,
           review_status = @review_status, content_hash = @content_hash, update_time = @update_time
          WHERE question_id = @question_id`,
       )
@@ -122,10 +136,13 @@ export class QuestionRepository {
         question_id: id,
         type: merged.type,
         content: merged.content,
+        options: JSON.stringify(merged.options),
         answer: merged.answer,
         analysis: merged.analysis,
         difficulty: merged.difficulty,
         relate_knowledge_ids: JSON.stringify(merged.relate_knowledge_ids),
+        diagnosis_hint: merged.diagnosis_hint,
+        pitfall: merged.pitfall,
         review_status: merged.review_status,
         content_hash:
           patch.content !== undefined ? contentHash(merged.content) : current.content_hash,

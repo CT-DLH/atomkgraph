@@ -9,9 +9,12 @@ interface Q {
   question_id: string
   type: string
   content: string
+  options: string[]
   answer: string
   analysis: string
   difficulty: number
+  diagnosis_hint: string
+  pitfall: string
   source: string
 }
 
@@ -32,9 +35,29 @@ function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
   const [eAnswer, setEAnswer] = useState(q.answer)
   const [eAnalysis, setEAnalysis] = useState(q.analysis)
   const [eDiff, setEDiff] = useState(q.difficulty)
+  const [eDiagnosis, setEDiagnosis] = useState(q.diagnosis_hint ?? '')
+  const [ePitfall, setEPitfall] = useState(q.pitfall ?? '')
+  const [eOptions, setEOptions] = useState((q.options ?? []).join('\n'))
   const [busy, setBusy] = useState(false)
   const [eErr, setEErr] = useState<string | null>(null)
+  const isChoice = q.type === 'single' || q.type === 'multiple'
   const autoGradable = q.type !== 'short'
+  const opts = q.options ?? []
+  const LETTERS = 'ABCDEFGH'
+  const picked = new Set(
+    q.type === 'multiple' ? answer.toUpperCase().split('') : [answer.toUpperCase()],
+  )
+  const togglePick = (letter: string) => {
+    if (graded) return
+    if (q.type === 'multiple') {
+      const next = new Set(picked)
+      if (next.has(letter)) next.delete(letter)
+      else next.add(letter)
+      setAnswer([...next].sort().join(''))
+    } else {
+      setAnswer(letter)
+    }
+  }
 
   const saveEdit = async () => {
     if (!eContent.trim()) {
@@ -49,6 +72,9 @@ function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
         answer: eAnswer,
         analysis: eAnalysis,
         difficulty: eDiff,
+        diagnosis_hint: eDiagnosis,
+        pitfall: ePitfall,
+        options: eOptions.split('\n').map((s) => s.trim()).filter(Boolean),
       })
       setEditing(false)
       onChanged()
@@ -102,10 +128,16 @@ function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
         <div className="q-body">
           <label className="editor-label">题干（Markdown，支持公式）</label>
           <textarea className="editor-textarea" value={eContent} onChange={(e) => setEContent(e.target.value)} rows={4} disabled={busy} />
-          <label className="editor-label">答案</label>
+          <label className="editor-label">选项（每行一个，仅选择题；非选择题留空）</label>
+          <textarea className="editor-textarea" value={eOptions} onChange={(e) => setEOptions(e.target.value)} rows={4} placeholder={'选项A的内容\n选项B的内容\n选项C的内容\n选项D的内容'} disabled={busy} />
+          <label className="editor-label">答案（选择题填选项字母，如 A 或 ABC）</label>
           <textarea className="editor-textarea" value={eAnswer} onChange={(e) => setEAnswer(e.target.value)} rows={2} disabled={busy} />
           <label className="editor-label">解析</label>
           <textarea className="editor-textarea" value={eAnalysis} onChange={(e) => setEAnalysis(e.target.value)} rows={4} disabled={busy} />
+          <label className="editor-label">错因预判（答错大概率是什么误区）</label>
+          <textarea className="editor-textarea" value={eDiagnosis} onChange={(e) => setEDiagnosis(e.target.value)} rows={2} disabled={busy} />
+          <label className="editor-label">易错点提醒</label>
+          <textarea className="editor-textarea" value={ePitfall} onChange={(e) => setEPitfall(e.target.value)} rows={2} disabled={busy} />
           <label className="editor-label">难度</label>
           <input type="number" min={1} max={5} value={eDiff} onChange={(e) => setEDiff(Number(e.target.value))} disabled={busy} />
           {eErr && <div className="error">{eErr}</div>}
@@ -116,14 +148,38 @@ function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
       ) : open && (
         <div className="q-body">
           <MarkdownView content={q.content} />
+          {isChoice && opts.length > 0 && (
+            <div className="q-options">
+              {opts.map((opt, i) => {
+                const letter = LETTERS[i] ?? String(i + 1)
+                const on = picked.has(letter)
+                return (
+                  <button
+                    key={i}
+                    type="button"
+                    className={`q-option${on ? ' on' : ''}`}
+                    onClick={() => togglePick(letter)}
+                    disabled={graded}
+                  >
+                    <span className="q-option-letter">{letter}</span>
+                    <span className="q-option-text">
+                      <MarkdownView content={opt} />
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
           {autoGradable && (
             <div className="q-answer-row">
-              <input
-                value={answer}
-                onChange={(e) => setAnswer(e.target.value)}
-                placeholder="作答后点批改"
-                disabled={graded}
-              />
+              {!isChoice && (
+                <input
+                  value={answer}
+                  onChange={(e) => setAnswer(e.target.value)}
+                  placeholder="作答后点批改"
+                  disabled={graded}
+                />
+              )}
               <button onClick={() => void submit()} disabled={graded || !answer.trim()}>
                 批改
               </button>
@@ -133,6 +189,9 @@ function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
             <button onClick={() => setOpen(true) /* 展开即已显示答案 */} style={{ display: 'none' }} />
           )}
           {result && <div className="q-result">{result}</div>}
+          {graded && result?.includes('错误') && q.diagnosis_hint && (
+            <div className="q-diagnosis">💡 可能的误区：{q.diagnosis_hint}</div>
+          )}
           <details className="q-detail">
             <summary>参考答案与解析</summary>
             <div className="q-answer">
@@ -144,6 +203,9 @@ function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
                 <strong>解析：</strong>
                 <MarkdownView content={q.analysis} />
               </div>
+            )}
+            {q.pitfall && (
+              <div className="q-pitfall">⚠ 易错：{q.pitfall}</div>
             )}
           </details>
         </div>

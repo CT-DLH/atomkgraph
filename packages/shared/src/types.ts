@@ -72,10 +72,16 @@ export interface Question {
   question_id: string
   type: QuestionType
   content: string
+  /** 选择题选项（JSON 数组；非选择题为空数组）。answer 存选项字母如 'A'/'ABC' */
+  options: string[]
   answer: string
   analysis: string
   difficulty: number
   relate_knowledge_ids: string[]
+  /** 错因预判：学生若答错，大概率是哪个误区（错因分析/针对性复习用） */
+  diagnosis_hint: string
+  /** 易错点提醒：该题暴露的常见陷阱 */
+  pitfall: string
   review_status: ReviewStatus
   content_hash: string
   deleted_at: string | null
@@ -109,4 +115,16 @@ export interface SplitResult {
   parent_hint: string | null
   knowledge_type: KnowledgeType
   children?: SplitResult[]
+}
+
+
+/** 知识点版本历史实体（5.7）：每次编辑前的快照，可追溯/可回滚。 */
+export interface KnowledgeRevision {
+  revision_id: string
+  knowledge_id: string
+  /** 知识点完整状态的 JSON 快照 */
+  snapshot: string
+  /** 变更说明（如 "edit #2"、"before rollback"） */
+  change_note: string
+  create_time: string
 }

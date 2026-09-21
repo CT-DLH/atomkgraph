@@ -1,7 +1,7 @@
 # AtomKGraph 项目记忆
 
 > 项目根：`D:/work/project/knowledge_map/atomkgraph`
-> 唯一事实源：`AtomKGraph项目计划书.md`（v0.7）
+> 唯一事实源：`AtomKGraph项目计划书.md`（v0.9）
 > 本文件为增量项目记忆，跨对话读取；有较大改动时更新。
 
 ---
@@ -81,8 +81,35 @@
 
 - **导入导出**：`ExportService`（`exportJson` 全库 bundle / `exportTreeMarkdown` 含题目 / `importJson` 幂等恢复）+ HTTP `/api/export/json`、`/api/export/markdown`、`/api/import/json`。测试 test-export 5/5（往返一致 + 幂等）
 - **i18n**：`apps/web/src/i18n.ts`（zh/en 字典 + `t()` 占位替换 + localStorage 持久化 + `html lang`）；App 加语言切换按钮
-- **标签多学科**：Phase 1 的 `tag-repo`（分层标签树 + `findAncestors`）已具备，多学科组织直接可用
+- **标签多学科**：Phase 1 的 `tag-repo`（分层标签树 + `findAncestors`）已具备。**Web 标签 UI 已补齐**（见三.4）
 - **未做**：PDF/Word/飞书解析（计划书列为 2-4 周长期维护负担，待实际需求时做）；多人协作接口预留
+
+## 三.6、知识点历史版本（2026-09-20）
+
+`knowledge_revision` 表此前只有 DDL 无读写逻辑，本次补全：
+
+- **类型**：`shared/types.ts` 新增 `KnowledgeRevision`
+- **Repository**：`repositories/revision-repo.ts`（`create` 存快照 / `findByKnowledge` 最近优先 / `findById` / `parseSnapshot` / `countByKnowledge`）
+- **Service**：`KnowledgeService.update` 更新前自动存旧快照（note=`edit #N`）；新增 `listRevisions` / `rollback`（回滚前先存当前状态，可再回滚回来）
+- **HTTP**：`GET /api/knowledge/:id/revisions`、`POST /api/knowledge/:id/rollback/:revisionId`
+- **MCP**：`akg_knowledge_revisions`、`akg_rollback_knowledge`（共 25 工具）
+- **Web**：`RevisionPanel.tsx` + App 详情「历史版本」按钮，可查看/回滚
+- **测试**：`scripts/test-revision.ts` 8/8
+
+注意：`KnowledgeService` 私有字段 `this.revisions` 与查询方法同名会冲突，方法命名为 `listRevisions`。
+
+## 三.4、Web 标签 UI 补齐（2026-09-20）
+
+此前标签仅后端全链路可用（schema/tag-repo/HTTP/MCP/CLI），前端无任何标签 UI。本次补齐：
+
+- **`api.ts`**：`TagTreeNode` 类型；`tagTree`/`tagList`/`createTag`/`tagPath` 方法；`updateKnowledge` 与 `detail` 支持/返回 `tag_ids`/`Tag[]`
+- **`components/TagPanel.tsx`**（新建）：分层标签树展示 + 新建标签（可挂到选中标签下，回车提交）
+- **`KnowledgeEditor.tsx`**：新增标签多选（checkbox chip），保存时随 `tag_ids` 提交
+- **`App.tsx`**：新增「标签」视图（`mode='tags'`）；`reload` 并行加载 `tagList`；详情区展示知识点标签 chip
+- **`i18n.ts`**：新增 `view.tags`（标签/Tags）
+- **`styles.css`**：标签面板/树/chip/picker 样式
+
+验证：`tsc --noEmit` 通过、`vite build` 通过（50 modules）。
 
 ## 三.3、参考开源项目优化（2026-09-20）
 
@@ -114,7 +141,8 @@
 - **.env 加载**：`apps/server/src/index.ts` 用 Node 内置 `process.loadEnvFile` 加载项目根 `.env`（无 key 时向量检索优雅降级）。
 - **DB 路径基于文件位置**：`index.ts` 用 `import.meta.url` 解析到 `apps/server/data/atomkgraph.db`，不依赖 cwd（曾出现从根目录启动误连空库）。
 - **embedding query/passage**：`EmbeddingFn(text, role?)`；索引用 passage、检索用 query。NVIDIA 需 `input_type` 参数才能正确区分。
-- **MCP 现 23 个工具**（原 17，Phase 2/3 陆续加题库/图谱/导入/搜索）。
+- **MCP 现 25 个工具**（原 17，Phase 2/3/4 陆续加题库/图谱/导入/搜索/历史版本）。
+- **MCP `akg_update_knowledge` 支持 `tag_ids`**（schema 已声明；client 为 Record 透传，后端 PATCH 整体转发）。
 - **MCP 接入**：`apps/mcp/mcp_config.json`（客户端配置）+ `apps/mcp/SKILL.md`（工具速查 + 对话式构建工作流）。CLI 侧 `apps/cli/SKILL.md` 已同步至实际命令。
 
 ---
@@ -147,6 +175,22 @@
 - 2026-09-20：向量分块检索 + review_history 复习轨迹（参考开源项目）
 - 2026-09-20：修复 DB 路径（基于文件位置，防 cwd 连错库）
 - 2026-09-20：NVIDIA embedding 接入 + server 加载 .env；修复 query/passage 输入类型（检索质量关键修复）
+- 2026-09-20：Web 标签 UI 补齐（TagPanel + 编辑器标签多选 + 标签视图 + 详情标签展示）
+- 2026-09-20：MCP akg_update_knowledge 补 tag_ids schema
+- 2026-09-20：知识点历史版本补全（RevisionRepository + update 自动快照 + rollback + HTTP/MCP/Web + test 8/8）
+- 2026-09-20：接入 nvidia/nemotron-3.5-lightning-30b-a3b 作 LLM（client 加 nvidia provider；与 embedding 同 key）；新增讲解生成（explain-prompt + ExplainService + /api/knowledge/:id/explain[/save]）；真实 API 测试 85s 生成 477 字讲解落库成功
+- 2026-09-20：修复 LaTeX 转义（normalizeLatex 把双反斜杠命令收敛为单；prompt 明确要求；test-latex 8/8）。注意：nemotron 是推理模型，会先输出 reasoning_content，需给足 max_tokens（4096）
+- 2026-09-20：计划书升 v0.8——补充主线-支线规则（连通子图最长前置链=主线，无需新字段）、前置仅展示不阻塞、分层下钻（初始只显示最高层节点逐级展开）、分层原子化（粒度随下钻层级而定）、易混归属主线节点；参考 Understand-Anything 补 10.4b + 模块2「学习路径实现」小节
+- 2026-09-21：**翻卡模式**——MarkdownView 加 `mode='flip'`：整块遮罩显示「点击查看讲解」，点击揭示、工具栏「收回」。App 模式按钮改为三态循环（阅读→自测→翻卡）。浏览器验证通过
+- 2026-09-21：**讲解挖空闪卡（cloze）**——MarkdownView 加 marked 行内扩展：`==内容==` / `==内容|提示==` → `<span class="cloze">`；新增 `mode='read'|'cloze'` prop（阅读=高亮，自测=隐藏内容显示为可点击空）。App 详情加「自测模式/阅读模式」切换 + 全部显示/隐藏工具栏。CSS `.markdown.mode-cloze .cloze`。**讲解 prompt 加 `==...==` 挖空约定**（新讲解自动带挖空）。浏览器验证：5 挖空+1 提示渲染正确，自测切换/点击揭示生效
+- 2026-09-21：**选择题选项独立化**——question 加 `options`（JSON 数组，schema v4 + 幂等迁移）；repo/HTTP/MCP schema 透传；Web QuestionPanel：选择题渲染为**可点击选项按钮**（A/B/C… 字母圆标、选中高亮、单选/多选），编辑区选项每行一个。判分仍用选项字母（answer='B'）。验证：创建+答对/答错判分正确
+- 2026-09-21：**题库扩展 diagnosis_hint + pitfall**（借鉴 ExamPass）——question 表加两列（错因预判/易错点），schema v3 + connection.ts 幂等 ALTER 迁移（老库自动补列）；repo/HTTP/MCP schema/Web QuestionPanel（编辑+展示：答错显示诊断、解析区显示易错）全链路透传。验证：create+readback 一致。**kp/exp 双层级渲染**——CSS `.markdown .kp/.exp/.pitfall` + explain-prompt 约定 LLM 用 `<span class="kp">`/`<span class="exp">`/`<p class="pitfall">` 输出（marked 默认保留内联 HTML）
+- 2026-09-20：**本地图床**（计划书 8B）——server 加 `@fastify/multipart`+`@fastify/static`：`POST /api/upload-image`（限 10MB，图片 MIME）+ `GET /api/assets/*` 静态托管；存 `apps/server/data/assets/`。Web 编辑器加「插入图片」按钮（上传后光标处插 `![](url)`）。验证：上传 200 → 访问 200 image/png。**注**：Markdown 图片直接引用 `/api/assets/xxx` 即可（开发时 Vite 代理 /api 到 3939）
+- 2026-09-20：计划书升 v0.9——模块2 补「多骨架视图（动态树切换，规划中）」：学科/概念/路径三种骨架可切换（buildTree 参数化，数据零改动）；红线=聚合仅走学科骨架、互斥切换不并存；8C 补跨分支概念 + 多骨架两条；memory 头部版本号同步 v0.9
+- 2026-09-20：**标签虚拟节点（跨分支概念）**——`graph-engine/build-with-tags.ts` 的 `buildGraphWithTags`：把标签合成虚拟节点（id 前缀 `tag:`，kind='tag'），坐标取成员质心、掌握度取成员均值，新增 `tagged` 边（标签→知识点）与可选 `parent` 边（标签树层级）。HTTP `/api/graph?withTags=1`；Web 图谱加「显示标签层」开关，虚拟节点渲染为金色菱形。验证：`#中值定理` 同时连「中值定理」（微分）与「积分中值定理」（积分）——**两个子树通过标签桥接**。test-tag-vnodes 12/12。类型：GraphNode 加 `kind`，GraphEdge 扩 `dual/tagged/parent`
+- 2026-09-20：学习路径 API + Web PathFinder——HTTP `/api/mainline/:id`（某父节点下子节点主线，返回 nodeIds/edges/length/chain）、`/api/path?from&to`（BFS 最短依赖路径）；Web 新增「路径」视图（`PathFinder.tsx`：起点/终点下拉 → 带序号路径列表，点击跳转）。验证：`四则运算` 主线=加法→乘法→除法（减法正确排除）
+- 2026-09-20：graph-engine path.ts 最终版——`topoSortPrerequisite`（Kahn 拓扑）+ `computeMainline`（关键路径子图，支持**平行主线**）+ `mainlineToChain`（取单链）+ `shortestPath`（BFS）。平局=平行主线（最长链并集，O(V+E) 不枚举）。test-path 24/24。环上节点优雅降级（排除出主线）
+- 2026-09-20：图谱补全微积分前置知识链（后续修正：新建「数学」顶级根，微积分挂其下；前置知识不再用单一聚合节点，而是直接展开为 逻辑与集合/数系/运算/初等代数/函数/坐标几何与三角；其中「运算」再展开 四则/乘方开方/指数对数/极限运算/求导运算/积分运算）（新增"微积分"根 + 4 分支 + 22 节点；原 3 顶级迁移其下；8 条 prerequisite 边）。脚本 `scripts/seed-calculus.mjs`，备份 `scripts/backup-before-calculus.json`。图谱 17→42 节点。后续修正：二重/三重积分改挂「积分」下（原挂微积分根）
 
 ## 七、工具链教训
 
@@ -155,6 +199,8 @@
 - **验证写后读须串行**：并行发 DB 读取和浏览器保存会造成竞态假阴性。
 - **导入含大量 $ / \ 的内容**：走脚本直调 API，避开 shell 转义。
 - **git 提交信息含路径**：用 `git commit -F <file>`，避开 MSYS 路径转换。
+- **后台 job 有 5 分钟硬超时**：`execute_command` 的 async 模式 job 最多跑 300s 就被 killed（server/vite 常驻服务会被周期性杀掉，表现为"fail to fetch"/HTTP 500）。长期服务须用 `Start-Process cmd.exe -ArgumentList '/c','<cmd> > log.txt 2>&1' -WorkingDirectory <dir> -WindowStyle Hidden` 脱离启动，日志重定向到文件。
+- **Vite dev 只监听 IPv6**：默认 `[::1]:5173`，用 `127.0.0.1` 会 ERR_CONNECTION_REFUSED，浏览器用 `localhost` 访问。
 - **tsx watch 可能卡住**：`pnpm --filter @atomkgraph/server dev` 的 tsx watch 偶发不监听，改用 `npx tsx <绝对路径>/src/index.ts` 异步启动更稳。
 - **两个数据库文件隐患**：项目根曾有误生成的空 `data/atomkgraph.db`；已修复 DB 路径为基于文件位置，并删除根目录空库。
 - **embedding 模型需看输入类型约定**：NVIDIA/E5/BGE 等常需 `query:`/`passage:` 前缀或 `input_type` 参数，否则检索区分度极低。

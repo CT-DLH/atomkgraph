@@ -9,9 +9,12 @@ import { QuestionPanel } from './components/QuestionPanel.js'
 import { KnowledgeEditor } from './components/KnowledgeEditor.js'
 import { Dashboard } from './components/Dashboard.js'
 import { ReviewPanel } from './components/ReviewPanel.js'
+import { TagPanel } from './components/TagPanel.js'
+import { RevisionPanel } from './components/RevisionPanel.js'
+import { PathFinder } from './components/PathFinder.js'
 import { applyTheme, getInitialTheme, type Theme } from './theme.js'
 import { getLang, setLang, translate, type Lang } from './i18n.js'
-import type { Knowledge } from '@atomkgraph/shared'
+import type { Knowledge, Tag } from '@atomkgraph/shared'
 
 /** 递归渲染树节点，可展开/收起。 */
 function TreeNodeView({
@@ -73,11 +76,15 @@ export function App() {
   const [newTitle, setNewTitle] = useState('')
   const [feedback, setFeedback] = useState<string | null>(null)
   const [showImport, setShowImport] = useState(false)
-  const [mode, setMode] = useState<'tree' | 'graph' | 'dashboard' | 'review'>('tree')
+  const [mode, setMode] = useState<'tree' | 'graph' | 'dashboard' | 'review' | 'tags' | 'path'>('tree')
+  const [allTags, setAllTags] = useState<Tag[]>([])
   const [graph, setGraph] = useState<Awaited<ReturnType<typeof api.graph>> | null>(null)
   const [theme, setTheme] = useState<Theme>(() => getInitialTheme())
   const [lang, setLangState] = useState<Lang>(() => getLang())
   const [editing, setEditing] = useState(false)
+  const [showHistory, setShowHistory] = useState(false)
+  const [showTagLayer, setShowTagLayer] = useState(false)
+  const [readMode, setReadMode] = useState<'read' | 'cloze' | 'flip'>('read')
   const t = (key: string, params?: Record<string, string>) => translate(lang, key, params)
 
   const toggleLang = () => {
@@ -88,9 +95,10 @@ export function App() {
 
   const reload = useCallback(async () => {
     try {
-      const [t, p] = await Promise.all([api.tree(), api.progress()])
+      const [t, p, tg] = await Promise.all([api.tree(), api.progress(), api.tagList()])
       setTree(t)
       setProgress(p)
+      setAllTags(tg)
       setError(null)
     } catch (e) {
       setError((e as Error).message + '（后端是否已启动？pnpm --filter @atomkgraph/server dev）')
@@ -105,11 +113,11 @@ export function App() {
     void reload()
   }, [reload])
 
-  // 进入图谱视图时加载图谱数据
+  // 进入图谱视图时加载图谱数据（showTagLayer 控制是否叠加标签虚拟节点）
   useEffect(() => {
     if (mode !== 'graph') return
-    void api.graph().then(setGraph).catch((e) => setError((e as Error).message))
-  }, [mode])
+    void api.graph(showTagLayer).then(setGraph).catch((e) => setError((e as Error).message))
+  }, [mode, showTagLayer])
 
   const onCreate = async () => {
     const title = newTitle.trim()
@@ -165,6 +173,12 @@ export function App() {
           <button onClick={() => setMode('review')} disabled={mode === 'review'}>
             {t('view.review')}
           </button>
+          <button onClick={() => setMode('tags')} disabled={mode === 'tags'}>
+            {t('view.tags')}
+          </button>
+          <button onClick={() => setMode('path')} disabled={mode === 'path'}>
+            {t('view.path')}
+          </button>
         </div>
         <div className="create-row">
           <input
@@ -203,6 +217,8 @@ export function App() {
               onSelect={(k) => {
                 setSelected(k)
                 setEditing(false)
+                setShowHistory(false)
+                setReadMode('read')
               }}
               depth={0}
             />
@@ -210,7 +226,23 @@ export function App() {
         </div>
       </aside>
 
-      {mode === 'review' ? (
+      {mode === 'tags' ? (
+        <main className="detail">
+          <TagPanel />
+        </main>
+      ) : mode === 'path' ? (
+        <main className="detail">
+          <PathFinder
+            tree={tree}
+            onJump={(id) => {
+              void api.detail(id).then((d) => {
+                setSelected(d.knowledge)
+                setMode('tree')
+              })
+            }}
+          />
+        </main>
+      ) : mode === 'review' ? (
         <main className="detail">
           <ReviewPanel
             onJump={(id) => {
@@ -227,10 +259,21 @@ export function App() {
         </main>
       ) : mode === 'graph' ? (
         <main className="detail graph-main">
+          <div className="graph-extra-bar">
+            <label className="tag-layer-toggle">
+              <input type="checkbox" checked={showTagLayer} onChange={(e) => setShowTagLayer(e.target.checked)} />
+              显示标签层（跨分支概念）
+            </label>
+          </div>
           {graph ? (
             <GraphView
               data={graph}
               onSelect={(id) => {
+                // 标签虚拟节点（tag: 前缀）：切到标签视图，不查知识点详情
+                if (id.startsWith('tag:')) {
+                  setMode('tags')
+                  return
+                }
                 void api.detail(id).then((d) => {
                   setSelected(d.knowledge)
                   setMode('tree')
@@ -254,6 +297,19 @@ export function App() {
                   编辑
                 </button>
               )}
+              <button className="edit-btn" onClick={() => setShowHistory((v) => !v)}>
+                {showHistory ? '隐藏历史' : '历史版本'}
+              </button>
+              {selected.content && (
+                <button
+                  className="edit-btn"
+                  onClick={() =>
+                    setReadMode((m) => (m === 'read' ? 'cloze' : m === 'cloze' ? 'flip' : 'read'))
+                  }
+                >
+                  {readMode === 'read' ? '自测模式' : readMode === 'cloze' ? '翻卡模式' : '阅读模式'}
+                </button>
+              )}
             </div>
             <div className="meta">
               <span>类型：{selected.knowledge_type}</span>
@@ -261,6 +317,18 @@ export function App() {
               <span>编辑次数：{selected.edit_count}</span>
               <span>聚合掌握度：{progress[selected.knowledge_id] ?? 0}</span>
             </div>
+            {selected.tag_ids.length > 0 && (
+              <div className="detail-tags">
+                {selected.tag_ids.map((id) => {
+                  const tg = allTags.find((x) => x.tag_id === id)
+                  return tg ? (
+                    <span key={id} className="tag-chip on">
+                      #{tg.name}
+                    </span>
+                  ) : null
+                })}
+              </div>
+            )}
             {editing ? (
               <KnowledgeEditor
                 knowledge={selected}
@@ -272,7 +340,7 @@ export function App() {
                 onCancel={() => setEditing(false)}
               />
             ) : selected.content ? (
-              <MarkdownView content={selected.content} />
+              <MarkdownView content={selected.content} mode={readMode} />
             ) : (
               <div className="content">（暂无讲解内容）</div>
             )}
@@ -286,6 +354,12 @@ export function App() {
             </div>
             {feedback && <div className="feedback">{feedback}</div>}
             <QuestionPanel knowledgeId={selected.knowledge_id} />
+            {showHistory && (
+              <RevisionPanel
+                knowledgeId={selected.knowledge_id}
+                onRestored={() => void reload()}
+              />
+            )}
           </>
         )}
       </main>

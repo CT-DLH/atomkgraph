@@ -9,13 +9,14 @@ import {
   StatsService,
   SearchService,
   ExportService,
+  ExplainService,
   createEmbeddingFn,
   TagRepository,
   QuestionRepository,
   RelationRepository,
   type DB,
 } from '@atomkgraph/core'
-import { buildGraphData, graphStats } from '@atomkgraph/graph-engine'
+import { buildGraphData, buildGraphWithTags, graphStats, computeMainline, mainlineToChain, shortestPath } from '@atomkgraph/graph-engine'
 
 export function registerRoutes(app: FastifyInstance, db: DB): void {
   const knowledge = new KnowledgeService(db)
@@ -28,6 +29,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   const stats = new StatsService(db, review)
   const search = new SearchService(db, createEmbeddingFn())
   const exporter = new ExportService(db)
+  const explain = new ExplainService(db)
 
   // ---- 健康检查 ----
   app.get('/health', async () => ({ ok: true }))
@@ -68,6 +70,44 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   app.get('/api/knowledge/:id/path', async (req) => {
     const { id } = req.params as { id: string }
     return knowledge.pathToRoot(id)
+  })
+
+  /** 为一个知识点生成 Markdown 讲解（不落库）。 */
+  app.post('/api/knowledge/:id/explain', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    try {
+      const r = await explain.generate(id)
+      if (!r) return reply.code(404).send({ error: '知识点不存在' })
+      return r
+    } catch (e) {
+      return reply.code(503).send({ error: (e as Error).message })
+    }
+  })
+
+  /** 生成讲解并写回知识点（会存历史版本）。 */
+  app.post('/api/knowledge/:id/explain/save', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    try {
+      const r = await explain.generateAndSave(id)
+      if (!r) return reply.code(404).send({ error: '知识点不存在' })
+      return r
+    } catch (e) {
+      return reply.code(503).send({ error: (e as Error).message })
+    }
+  })
+
+  /** 知识点历史版本列表（最近优先）。 */
+  app.get('/api/knowledge/:id/revisions', async (req) => {
+    const { id } = req.params as { id: string }
+    return knowledge.listRevisions(id)
+  })
+
+  /** 回滚到指定历史版本。 */
+  app.post('/api/knowledge/:id/rollback/:revisionId', async (req, reply) => {
+    const { id, revisionId } = req.params as { id: string; revisionId: string }
+    const restored = knowledge.rollback(id, revisionId)
+    if (!restored) return reply.code(404).send({ error: '知识点或版本不存在' })
+    return restored
   })
 
   app.patch('/api/knowledge/:id', async (req, reply) => {
@@ -175,14 +215,60 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   })
 
   // ---- 图谱数据（模块2）：节点(含固定坐标与掌握度) + 边 ----
-  app.get('/api/graph', async () => {
+  app.get('/api/graph', async (req) => {
+    const q = req.query as { withTags?: string }
     const progress = review.aggregateProgress()
-    const data = buildGraphData(
-      knowledge.list(),
+    const ks = knowledge.list()
+    let data = buildGraphData(
+      ks,
       relations.findAll(),
       (id) => progress.get(id) ?? 0,
     )
+    // 标签虚拟节点（跨分支概念）：?withTags=1 时叠加
+    if (q.withTags === '1') {
+      data = buildGraphWithTags(data, ks, tags.findAll(), { includeTagHierarchy: true })
+    }
     return { ...data, stats: graphStats(data) }
+  })
+
+  // ---- 学习路径（模块2）：主线 + 两点路径 ----
+  /** 某父节点下子节点的主线（最长前置链，平局为平行主线）。 */
+  app.get('/api/mainline/:id', async (req) => {
+    const { id } = req.params as { id: string }
+    const all = knowledge.list()
+    const children = all.filter((k) => k.parent_id === id)
+    const ids = new Set(children.map((c) => c.knowledge_id))
+    const nodeIds = children.map((c) => c.knowledge_id)
+    const edges = relations
+      .findAll()
+      .filter((r) => ids.has(r.source_id) && ids.has(r.target_id))
+      .map((r) => ({
+        sourceId: r.source_id,
+        targetId: r.target_id,
+        relationType: r.relation_type as 'prerequisite' | 'related' | 'confusable',
+      }))
+    const mainline = computeMainline(nodeIds, edges)
+    return { parentId: id, ...mainline, chain: mainlineToChain(mainline) }
+  })
+
+  /** 两点间最短依赖路径（可穿反向边）。 */
+  app.get('/api/path', async (req, reply) => {
+    const q = req.query as { from?: string; to?: string }
+    if (!q.from || !q.to) return reply.code(400).send({ error: 'from 与 to 必填' })
+    const edges = relations.findAll().map((r) => ({
+      sourceId: r.source_id,
+      targetId: r.target_id,
+      relationType: r.relation_type as 'prerequisite' | 'related' | 'confusable',
+    }))
+    const path = shortestPath(q.from, q.to, edges)
+    const titles = new Map(knowledge.list().map((k) => [k.knowledge_id, k.title]))
+    return {
+      from: q.from,
+      to: q.to,
+      reachable: path.length > 0,
+      path,
+      titles: path.map((id) => titles.get(id) ?? id),
+    }
   })
 
   // ---- 标签 ----
@@ -218,10 +304,13 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     return questions.create({
       content: body.content as string,
       type: body.type as never,
+      options: body.options as string[] | undefined,
       answer: body.answer as string | undefined,
       analysis: body.analysis as string | undefined,
       difficulty: body.difficulty as number | undefined,
       relate_knowledge_ids: body.relate_knowledge_ids as string[] | undefined,
+      diagnosis_hint: body.diagnosis_hint as string | undefined,
+      pitfall: body.pitfall as string | undefined,
       source: body.source as never,
     })
   })

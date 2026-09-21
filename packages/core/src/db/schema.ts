@@ -1,7 +1,7 @@
 // AtomKGraph 数据层 Schema（依据计划书 5.1-5.7）
 // 采用 better-sqlite3 原生 SQL 建表，保持零 ORM 心智负担、便于向量扩展。
 
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 4
 
 /** 全部建表 DDL，按依赖顺序排列；使用 IF NOT EXISTS 保证幂等。 */
 export const SCHEMA_SQL = `
@@ -53,10 +53,13 @@ CREATE TABLE IF NOT EXISTS question (
   question_id         TEXT PRIMARY KEY,
   type                TEXT NOT NULL DEFAULT 'single', -- judge/single/multiple/short
   content             TEXT NOT NULL,
+  options             TEXT NOT NULL DEFAULT '[]', -- 选择题选项 JSON 数组
   answer              TEXT NOT NULL DEFAULT '',
   analysis            TEXT NOT NULL DEFAULT '',
   difficulty          INTEGER NOT NULL DEFAULT 3,
   relate_knowledge_ids TEXT NOT NULL DEFAULT '[]', -- JSON 数组（多对多）
+  diagnosis_hint      TEXT NOT NULL DEFAULT '', -- 错因预判（学生答错大概率是什么误区）
+  pitfall             TEXT NOT NULL DEFAULT '', -- 易错点提醒
   review_status       TEXT NOT NULL DEFAULT 'default',
   content_hash        TEXT NOT NULL DEFAULT '',
   deleted_at          TEXT,

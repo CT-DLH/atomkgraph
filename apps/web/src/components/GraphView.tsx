@@ -61,10 +61,11 @@ export function GraphView({
     const visible = cullNodes(data.nodes, vp, size, 100)
     const units = clusterNodes(visible, vp.zoom)
     const posOf = new Map(data.nodes.map((n) => [n.id, n]))
+    const kindOf = new Map(data.nodes.map((n) => [n.id, n.kind ?? 'knowledge']))
+    const isTag = (id: string) => kindOf.get(id) === 'tag'
 
     // 边（仅 detail/domain 层画，overview 太密）
     if (lod !== 'overview') {
-      ctx.strokeStyle = 'rgba(120,130,150,0.25)'
       ctx.lineWidth = 1
       for (const e of data.edges) {
         const a = posOf.get(e.sourceId)
@@ -73,11 +74,17 @@ export function GraphView({
         const pa = worldToScreen(a.x, a.y, vp, size)
         const pb = worldToScreen(b.x, b.y, vp, size)
         if (pa.x < -50 || pa.x > w + 50 || pb.x < -50 || pb.x > w + 50) continue
+        // tagged/parent 边（标签连接）用金色虚线区分
+        const isTagEdge = e.relationType === 'tagged' || e.relationType === 'parent'
+        ctx.strokeStyle = isTagEdge ? 'rgba(212,165,116,0.5)' : 'rgba(120,130,150,0.25)'
+        if (isTagEdge) ctx.setLineDash([4, 4])
+        else ctx.setLineDash([])
         ctx.beginPath()
         ctx.moveTo(pa.x, pa.y)
         ctx.lineTo(pb.x, pb.y)
         ctx.stroke()
       }
+      ctx.setLineDash([])
     }
 
     // 节点 / 簇
@@ -85,6 +92,27 @@ export function GraphView({
       const p = worldToScreen(u.x, u.y, vp, size)
       if (p.x < -30 || p.x > w + 30 || p.y < -30 || p.y > h + 30) continue
       const r = u.kind === 'cluster' ? 10 + Math.min(14, u.memberIds.length) : 6
+      // 标签虚拟节点：金色菱形（跨分支概念）
+      if (u.kind === 'node' && isTag(u.id)) {
+        const s = r + 2
+        ctx.beginPath()
+        ctx.moveTo(p.x, p.y - s)
+        ctx.lineTo(p.x + s, p.y)
+        ctx.lineTo(p.x, p.y + s)
+        ctx.lineTo(p.x - s, p.y)
+        ctx.closePath()
+        ctx.fillStyle = '#d4a574'
+        ctx.fill()
+        ctx.strokeStyle = 'rgba(212,165,116,0.9)'
+        ctx.lineWidth = 1.5
+        ctx.stroke()
+        if (lod !== 'overview') {
+          ctx.fillStyle = '#e8c9a0'
+          ctx.font = '11px sans-serif'
+          ctx.fillText('#' + u.label, p.x + s + 3, p.y + 3)
+        }
+        continue
+      }
       ctx.beginPath()
       ctx.arc(p.x, p.y, r, 0, Math.PI * 2)
       ctx.fillStyle = colorForMastery(u.mastery)

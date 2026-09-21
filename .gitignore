@@ -21,3 +21,7 @@ scripts/output/
 
 # 参考用的外部开源项目（仅本地参考，不纳入版本管理）
 other-projects/
+
+# 本地运行日志与数据备份
+logs-*.txt
+scripts/backup-*.json

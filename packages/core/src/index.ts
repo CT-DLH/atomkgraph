@@ -18,9 +18,11 @@ export * from './repositories/tag-repo.js'
 export * from './repositories/question-repo.js'
 export * from './repositories/relation-repo.js'
 export * from './repositories/learning-repo.js'
+export * from './repositories/revision-repo.js'
 
 // LLM 交互（拆解 prompt + 客户端）
 export * from './llm/split-prompt.js'
+export * from './llm/explain-prompt.js'
 export * from './llm/client.js'
 export * from './llm/embedding.js'
 
@@ -32,3 +34,4 @@ export * from './services/quiz-service.js'
 export * from './services/stats-service.js'
 export * from './services/search-service.js'
 export * from './services/export-service.js'
+export * from './services/explain-service.js'

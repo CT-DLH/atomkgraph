@@ -32,10 +32,27 @@ export function openDatabase(path: string): DB {
     console.warn('[db] sqlite-vec 加载失败，向量检索不可用:', (e as Error).message)
   }
   db.exec(SCHEMA_SQL)
+  migrate(db)
   db.prepare(
     'INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
   ).run('schema_version', String(SCHEMA_VERSION))
   return db
+}
+
+/** 幂等列迁移：为老库补新列（CREATE TABLE IF NOT EXISTS 不会改已存在的表）。 */
+function migrate(db: DB): void {
+  const hasColumn = (table: string, col: string): boolean => {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
+    return rows.some((r) => r.name === col)
+  }
+  const addColumn = (table: string, col: string, decl: string): void => {
+    if (!hasColumn(table, col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${decl}`)
+  }
+  // v3：question 加 diagnosis_hint / pitfall
+  addColumn('question', 'diagnosis_hint', "TEXT NOT NULL DEFAULT ''")
+  addColumn('question', 'pitfall', "TEXT NOT NULL DEFAULT ''")
+  // v4：question 加 options（选择题选项）
+  addColumn('question', 'options', "TEXT NOT NULL DEFAULT '[]'")
 }
 
 /** 进程级单例，供 server / MCP 薄客户端共享同一连接。 */

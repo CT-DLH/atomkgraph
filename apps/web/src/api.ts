@@ -1,10 +1,32 @@
 // 前端 API 客户端（薄封装，开发时经 Vite 代理到 server）
 
-import type { Knowledge } from '@atomkgraph/shared'
+import type { Knowledge, Tag } from '@atomkgraph/shared'
 
 export interface TreeNode {
   knowledge: Knowledge
   children: TreeNode[]
+}
+
+export interface TagTreeNode extends Tag {
+  children: TagTreeNode[]
+}
+
+/** 上传图片（本地图床），返回可引用的 URL。 */
+export async function uploadImage(file: File): Promise<{ ok: boolean; url: string }> {
+  const fd = new FormData()
+  fd.append('file', file)
+  const res = await fetch('/api/upload-image', { method: 'POST', body: fd })
+  if (!res.ok) {
+    const body = await res.text()
+    let msg = `HTTP ${res.status}`
+    try {
+      msg = (JSON.parse(body) as { error?: string }).error ?? msg
+    } catch {
+      /* keep default */
+    }
+    throw new Error(msg)
+  }
+  return (await res.json()) as { ok: boolean; url: string }
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -34,7 +56,7 @@ export const api = {
   create: (payload: { title: string; parent_id?: string | null; content?: string }) =>
     req<Knowledge>('/api/knowledge', json('POST', payload)),
   detail: (id: string) =>
-    req<{ knowledge: Knowledge; relations: unknown[]; tags: unknown[] }>(
+    req<{ knowledge: Knowledge; relations: unknown[]; tags: Tag[] }>(
       `/api/knowledge/${encodeURIComponent(id)}`,
     ),
   answer: (id: string, grade: number) =>
@@ -44,14 +66,14 @@ export const api = {
     ),
   importKnowledge: (payload: { text: string; parent_id?: string | null; tag_ids?: string[] }) =>
     req<{ roots: Knowledge[]; created: number; totalNodes: number }>('/api/import', json('POST', payload)),
-  graph: () =>
+  graph: (withTags = false) =>
     req<{
-      nodes: Array<{ id: string; title: string; x: number; y: number; parentId: string | null; mastery: number; difficulty: number; type: string }>
-      edges: Array<{ sourceId: string; targetId: string; relationType: 'prerequisite' | 'related' | 'confusable' }>
+      nodes: Array<{ id: string; title: string; x: number; y: number; parentId: string | null; mastery: number; difficulty: number; type: string; kind?: 'knowledge' | 'tag' }>
+      edges: Array<{ sourceId: string; targetId: string; relationType: 'prerequisite' | 'related' | 'confusable' | 'dual' | 'tagged' | 'parent' }>
       stats: { nodes: number; edges: number; mastered: number; weak: number }
-    }>('/api/graph'),
+    }>(`/api/graph${withTags ? '?withTags=1' : ''}`),
   questionsByKnowledge: (id: string) =>
-    req<Array<{ question_id: string; type: string; content: string; answer: string; analysis: string; difficulty: number; relate_knowledge_ids: string[]; source: string }>>(
+    req<Array<{ question_id: string; type: string; content: string; options: string[]; answer: string; analysis: string; difficulty: number; diagnosis_hint: string; pitfall: string; relate_knowledge_ids: string[]; source: string }>>(
       `/api/knowledge/${encodeURIComponent(id)}/questions`,
     ),
   quizAnswer: (questionId: string, answer: string) =>
@@ -59,9 +81,9 @@ export const api = {
       '/api/quiz/answer',
       json('POST', { question_id: questionId, answer }),
     ),
-  updateKnowledge: (id: string, patch: { title?: string; content?: string; difficulty?: number; weight?: number }) =>
+  updateKnowledge: (id: string, patch: { title?: string; content?: string; difficulty?: number; weight?: number; tag_ids?: string[] }) =>
     req<Knowledge>(`/api/knowledge/${encodeURIComponent(id)}`, json('PATCH', patch)),
-  updateQuestion: (id: string, patch: { content?: string; answer?: string; analysis?: string; difficulty?: number }) =>
+  updateQuestion: (id: string, patch: { content?: string; options?: string[]; answer?: string; analysis?: string; difficulty?: number; diagnosis_hint?: string; pitfall?: string }) =>
     req<unknown>(`/api/questions/${encodeURIComponent(id)}`, json('PATCH', patch)),
   removeQuestion: (id: string) =>
     req<{ ok: boolean }>(`/api/questions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -83,4 +105,30 @@ export const api = {
   progress: () => req<Record<string, number>>('/api/progress'),
   weakPoints: () => req<Array<{ knowledge_id: string; title: string; score: number }>>('/api/weak-points'),
   remove: (id: string) => req<{ ok: boolean }>(`/api/knowledge/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  // ---- 标签（分层标签树） ----
+  tagTree: () => req<TagTreeNode[]>('/api/tags/tree'),
+  tagList: () => req<Tag[]>('/api/tags'),
+  createTag: (payload: { name: string; parent_tag_id?: string | null; description?: string }) =>
+    req<Tag>('/api/tags', json('POST', payload)),
+  tagPath: (id: string) => req<Tag[]>(`/api/tags/${encodeURIComponent(id)}/path`),
+  // ---- 历史版本 ----
+  revisions: (id: string) =>
+    req<Array<{ revision_id: string; knowledge_id: string; snapshot: string; change_note: string; create_time: string }>>(
+      `/api/knowledge/${encodeURIComponent(id)}/revisions`,
+    ),
+  rollback: (id: string, revisionId: string) =>
+    req<Knowledge>(`/api/knowledge/${encodeURIComponent(id)}/rollback/${encodeURIComponent(revisionId)}`, { method: 'POST' }),
+  // ---- 学习路径 ----
+  path: (from: string, to: string) =>
+    req<{ from: string; to: string; reachable: boolean; path: string[]; titles: string[] }>(
+      `/api/path?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
+    ),
+  mainline: (parentId: string) =>
+    req<{
+      parentId: string
+      nodeIds: string[]
+      edges: Array<{ from: string; to: string }>
+      length: number
+      chain: string[]
+    }>(`/api/mainline/${encodeURIComponent(parentId)}`),
 }

@@ -1,11 +1,12 @@
 // 知识库服务（唯一业务实现处，计划书模块1/3）
 // 职责：编排 Repository + 布局算法，提供构建、树/列表查询、讲解取数等业务能力。
 
-import type { Knowledge, KnowledgeType, KnowledgeSource } from '@atomkgraph/shared'
+import type { Knowledge, KnowledgeType, KnowledgeSource, KnowledgeRevision } from '@atomkgraph/shared'
 import type { DB } from '../db/connection.js'
 import { KnowledgeRepository, type UpdateKnowledgeInput } from '../repositories/knowledge-repo.js'
 import { TagRepository } from '../repositories/tag-repo.js'
 import { RelationRepository } from '../repositories/relation-repo.js'
+import { RevisionRepository } from '../repositories/revision-repo.js'
 import { assignPosition, SpatialGrid, type PositionedNode } from '../layout.js'
 
 /** 树视图节点（含子节点递归）。 */
@@ -29,11 +30,13 @@ export class KnowledgeService {
   private repo: KnowledgeRepository
   private tags: TagRepository
   private relations: RelationRepository
+  private revisions: RevisionRepository
 
   constructor(db: DB) {
     this.repo = new KnowledgeRepository(db)
     this.tags = new TagRepository(db)
     this.relations = new RelationRepository(db)
+    this.revisions = new RevisionRepository(db)
   }
 
   /**
@@ -128,8 +131,35 @@ export class KnowledgeService {
     }
   }
 
+  /** 更新字段；更新前先把当前状态存为历史版本（便于回滚）。 */
   update(id: string, patch: UpdateKnowledgeInput): Knowledge | null {
+    const current = this.repo.findById(id)
+    if (!current) return null
+    this.revisions.create(current, `edit #${current.edit_count + 1}`)
     return this.repo.update(id, patch)
+  }
+
+  /** 某知识点的历史版本（最近优先）。 */
+  listRevisions(id: string): KnowledgeRevision[] {
+    return this.revisions.findByKnowledge(id)
+  }
+
+  /** 回滚到指定历史版本：先存当前状态为新版本，再套用快照。 */
+  rollback(id: string, revisionId: string): Knowledge | null {
+    const current = this.repo.findById(id)
+    if (!current) return null
+    const rev = this.revisions.findById(revisionId)
+    if (!rev || rev.knowledge_id !== id) return null
+    const snap = RevisionRepository.parseSnapshot(rev)
+    this.revisions.create(current, `before rollback to ${revisionId}`)
+    return this.repo.update(id, {
+      title: snap.title,
+      content: snap.content,
+      tag_ids: snap.tag_ids,
+      knowledge_type: snap.knowledge_type,
+      weight: snap.weight,
+      difficulty: snap.difficulty,
+    })
   }
 
   /** 软删除（可追溯，防 AI 重复生成）。 */

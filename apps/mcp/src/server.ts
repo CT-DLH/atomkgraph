@@ -110,6 +110,7 @@ export const TOOLS: ToolDef[] = [
         knowledge_id: str('知识点 ID'),
         title: str('新标题'),
         content: str('新内容'),
+        tag_ids: { type: 'array', items: { type: 'string' }, description: '标签 ID 数组（整体替换，传空数组即清空标签）' },
         difficulty: { type: 'number' },
         weight: { type: 'number' },
       },
@@ -200,6 +201,29 @@ export const TOOLS: ToolDef[] = [
     handler: () => api.tagTree(),
   },
   {
+    name: 'akg_knowledge_revisions',
+    description: '获取某知识点的历史版本列表（最近优先，含每版快照）',
+    inputSchema: {
+      type: 'object',
+      properties: { knowledge_id: str('知识点 ID') },
+      required: ['knowledge_id'],
+    },
+    handler: (a) => api.knowledgeRevisions(a.knowledge_id as string),
+  },
+  {
+    name: 'akg_rollback_knowledge',
+    description: '把知识点回滚到指定历史版本（回滚前会先存当前状态为新版本）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        knowledge_id: str('知识点 ID'),
+        revision_id: str('目标历史版本 ID'),
+      },
+      required: ['knowledge_id', 'revision_id'],
+    },
+    handler: (a) => api.rollbackKnowledge(a.knowledge_id as string, a.revision_id as string),
+  },
+  {
     name: 'akg_create_question',
     description: '创建习题并关联一个或多个知识点（多对多）',
     inputSchema: {
@@ -207,10 +231,13 @@ export const TOOLS: ToolDef[] = [
       properties: {
         content: str('题干（必填）'),
         type: { type: 'string', enum: ['judge', 'single', 'multiple', 'short'] },
-        answer: str('答案'),
+        options: { type: 'array', items: { type: 'string' }, description: '选择题选项（非选择题省略）' },
+        answer: str('答案（选择题存选项字母，如 A 或 ABC）'),
         analysis: str('解析'),
         difficulty: { type: 'number' },
         relate_knowledge_ids: { type: 'array', items: { type: 'string' } },
+        diagnosis_hint: str('错因预判：学生若答错，大概率是哪个误区'),
+        pitfall: str('易错点提醒'),
       },
       required: ['content'],
     },
