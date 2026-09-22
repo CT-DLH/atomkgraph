@@ -3,9 +3,9 @@
 | 项目 | 内容 |
 |------|------|
 | 项目名称 | 原子知识图谱学习系统（AtomKGraph） |
-| 当前版本 | v0.9 |
-| 最后更新 | 2026-09-20 |
-| 文档状态 | 🟢 可启动：仅 8A 三项待确认（阻塞 Phase 0）；其余均给默认值，开发中调整 |
+| 当前版本 | v1.0 |
+| 最后更新 | 2026-09-22 |
+| 文档状态 | 🟢 Phase 0–3 已完成，Phase 4 部分完成；本文档已同步实际实现（含偏离项与新增功能，见「九、实现现状对比」） |
 | 维护约定 | 本文件为项目唯一事实源；所有对话中的修改确认后同步更新至此 |
 
 ---
@@ -130,7 +130,7 @@
 | 交互层 | React + Vite + TypeScript | 图谱可视化主界面 + 左侧对话区 + 侧边栏讲解（可展开独立页）+ 学习仪表盘 |
 | 接口层 | CLI / HTTP API / MCP Server（TS SDK）/ Skill | 均为**薄客户端**，不直连数据库，统一调用后端领域服务层 |
 | 应用层 | Node.js + TypeScript 领域服务层 | 六大功能模块的唯一业务实现处（Fastify 或 Express 承载 HTTP） |
-| 引擎层 | LLM 交互引擎、向量检索引擎（sqlite-vec）、图谱渲染引擎（**WebGL**：sigma.js 或 PixiJS）、掌握度计算引擎（SM-2 + 答题加权）、复习调度引擎 | 核心能力复用，支撑上层业务 |
+| 引擎层 | LLM 交互引擎、向量检索引擎（sqlite-vec）、图谱渲染引擎（当前 **Canvas 2D**，目标 WebGL）、掌握度计算引擎（SM-2 + 答题加权）、复习调度引擎 | 核心能力复用，支撑上层业务；图谱渲染逻辑已抽为框架无关包 `graph-engine` |
 | 数据层 | SQLite（better-sqlite3，知识库/题库/学习记录）+ **sqlite-vec**（向量索引）+ 本地文件备份 | 全部数据本地持久化，无云端依赖；向量索引定位为**可随时重建的纯缓存** |
 
 ### 4.1 技术选型说明（已确认）
@@ -138,7 +138,8 @@
 - **前端**：**React + Vite + TypeScript**（已确认）。选型理由：图谱可视化生态更厚——sigma.js / reagraph / cosmograph 均有成熟 React 封装；React 仅作外壳，**渲染引擎抽为框架无关独立包**，命令式渲染不进入 React state。
 - **后端**：Node.js + TypeScript，前后端同语言，类型贯通。
 - **向量检索**：以 **sqlite-vec** 替代 FAISS——与主库同源、零额外依赖、避免双库一致性与备份错位问题；索引损坏可从 SQLite 内容重建。
-- **图谱渲染**：**WebGL**（sigma.js 或 PixiJS）替代 Canvas——Canvas 2D 无法承载万级绘制元素下的 60fps 目标；渲染引擎应抽为**框架无关的独立包**，React/Vue 仅作外壳。
+- **图谱渲染**：**目标 WebGL**（sigma.js 或 PixiJS）替代 Canvas——Canvas 2D 无法承载万级绘制元素下的 60fps 目标；渲染引擎应抽为**框架无关的独立包**，React/Vue 仅作外壳。
+  - **实现现状（v1.0）**：当前 `GraphView.tsx` 使用 **Canvas 2D**（`getContext('2d')`），已实现视口裁剪 / LOD / 缩放拖拽 / 点击选中。渲染**逻辑**（viewport/lod/status/build）已抽为框架无关包 `packages/graph-engine`，满足「渲染引擎独立」的目标；**渲染后端**仍为 Canvas 2D，尚未切换到 WebGL——在 Phase 0 验证中 800 节点达 95.7fps，当前规模够用，待数据规模逼近万级时再切换。
 - **MCP**：TypeScript 原生实现（`@modelcontextprotocol/sdk`），与后端共享领域服务层，**不直连数据库**。
 - **桌面打包**：验证通过后用 **Electron** 打包（候选可对比 Tauri，体积更小）。
 - **架构原则（已确认）**：领域服务层（`packages/core`）为**唯一业务实现处**。Web / CLI / HTTP API / MCP / Skill 均为**薄客户端**，不直连数据库、不实现业务规则。其中 CLI 与 MCP 通过 **HTTP API** 调用后端（方式 B），确保 SQLite 只有 server 一个写入进程，避免多进程写锁冲突与多入口行为不一致。
@@ -304,13 +305,13 @@
 
 > 排期原则：**验证优先、纵向切片**。先证明核心假设成立，再逐条竖线叠加功能；不把多项高风险功能捆在同一阶段。
 
-| 阶段 | 核心交付 | 周期 |
-|------|----------|------|
-| **Phase 0 验证** | 三个脚本验证核心假设：①AI 拆解质量 ②图谱渲染性能 ③SM-2 复习闭环（详见第十节） | 3–5 天 |
-| **Phase 1 最小闭环** | 本地知识库 + 对话/CLI 构建（Markdown）+ 列表/树视图 + 知识点讲解 + **MCP 基础接口**（提前，便于自用与验证） | 1–2 周 |
-| **Phase 2 图谱与题库** | 网状图谱（WebGL + LOD + **固定位置增量布局**）+ 题库系统（两库分离+多对多）+ 自动批改 + 掌握度计算 | 3 周 |
-| **Phase 3 复习与聚合** | 遗忘曲线复习提醒 + 自底向上加权进度聚合 + 仪表盘 + 向量语义搜索（sqlite-vec） | 2–3 周 |
-| **Phase 4 进阶** | 批量导入（PDF/Word/飞书）+ 分层标签树多学科组织 + 导入导出（Anki/试卷/卡片）+ i18n + 多人协作接口预留 | 3 周 |
+| 阶段 | 核心交付 | 周期 | 状态 |
+|------|----------|------|------|
+| **Phase 0 验证** | 三个脚本验证核心假设：①AI 拆解质量 ②图谱渲染性能 ③SM-2 复习闭环（详见第十节） | 3–5 天 | ✅ 完成（渲染 95.7fps、SM-2 6/6；AI 拆解质量待真实 LLM 复验） |
+| **Phase 1 最小闭环** | 本地知识库 + 对话/CLI 构建（Markdown）+ 列表/树视图 + 知识点讲解 + **MCP 基础接口**（提前，便于自用与验证） | 1–2 周 | ✅ 完成 |
+| **Phase 2 图谱与题库** | 网状图谱（WebGL + LOD + **固定位置增量布局**）+ 题库系统（两库分离+多对多）+ 自动批改 + 掌握度计算 | 3 周 | ✅ 完成（渲染为 Canvas 2D，见 4.1） |
+| **Phase 3 复习与聚合** | 遗忘曲线复习提醒 + 自底向上加权进度聚合 + 仪表盘 + 向量语义搜索（sqlite-vec） | 2–3 周 | ✅ 完成（含真实 NVIDIA embedding 验证） |
+| **Phase 4 进阶** | 批量导入（PDF/Word/飞书）+ 分层标签树多学科组织 + 导入导出（Anki/试卷/卡片）+ i18n + 多人协作接口预留 | 3 周 | 🔶 部分（导入导出、i18n、标签 UI 完成；PDF/Word/飞书解析、多人协作未做） |
 
 ---
 ## 八、待确认问题清单
@@ -319,9 +320,9 @@
 
 ### 8A. 启动前必须确认（阻塞 Phase 0）
 
-- [ ] **① 拆解质量验收线**：Phase 0 的 P0 验证判据。建议抽 2 章教材人工标注金标准，拆解结果覆盖 ≥80% 且无严重错误即通过。
-- [ ] **② Embedding 模型**：Phase 0 的 `test-embed.ts` 需实测成本与延迟。候选：OpenAI `text-embedding-3-small`（便宜通用）/ 通义 `text-embedding-v3`（中文好、国内稳）/ BGE-M3 本地部署（零 API 成本）。
-- [ ] **③ LLM 主力模型**：决定拆解与出题质量。是否采用「拆解用强模型 + 日常对话用便宜模型」的组合？
+- [ ] **① 拆解质量验收线**：Phase 0 的 P0 验证判据。建议抽 2 章教材人工标注金标准，拆解结果覆盖 ≥80% 且无严重错误即通过。**（状态：管线已就绪，待配 LLM key 跑真实教材复验）**
+- [x] **② Embedding 模型**：**已定 NVIDIA `nemotron-3-embed-1b`（2048 维）**，已用真实验证；`embedding.ts` 保留 dashscope/openai/nvidia 三 provider 可切换。
+- [x] **③ LLM 主力模型**：**已定 NVIDIA `nemotron-3.5-lightning-30b-a3b`**（拆解与对话同模型，`LLM_SPLIT_*` / `LLM_CHAT_*` 可分别配置）。
 
 ### 8B. 开发中决定（默认值，不阻塞启动）
 
@@ -337,6 +338,59 @@
 | 主观题判分方式 | AI 判分 + 人工可改 |
 | 冷启动推断规则细节 | 仅向上推断一层，保守起步 |
 | 版本历史存快照还是 diff | 快照（实现简单），量大再换 diff |
+
+---
+
+## 九、实现现状对比（2026-09-22 同步）
+
+> 本章记录「计划书设计」与「实际实现」的差异，供后续对齐。计划书其余章节保留**设计意图**，本章反映**落地事实**。
+
+### 9.1 偏离项（设计 ≠ 实现）
+
+| 项 | 计划书设计 | 实际实现 | 处理 |
+|----|-----------|---------|------|
+| **图谱渲染后端** | WebGL（sigma.js / PixiJS） | **Canvas 2D**（`getContext('2d')`） | 保留 WebGL 为长期目标；当前 800 节点 95.7fps 够用，逼近万级再切换 |
+| **嵌入模型** | 候选 OpenAI / 通义 / BGE-M3 | 实际采用 **NVIDIA `nemotron-3-embed-1b`（2048 维）** | 已真实验证；`embedding.ts` 支持 dashscope/openai/nvidia 三provider |
+| **向量索引粒度** | 一个知识点一个向量 | **chunk 级多向量**（Markdown 感知分块 + 去重） | 参考 atomic 优化，提升长文检索命中率 |
+| **数据写入进程** | — | 明确 **SQLite 单写入进程**（仅 server），CLI/MCP 走 HTTP | 避免多进程写锁冲突 |
+
+### 9.2 新增功能（计划书未列，已实现）
+
+| 功能 | 说明 |
+|------|------|
+| **写入即索引（auto-index）** | create/update/delete/import/rollback/explain-save 六路径自动更新向量索引，best-effort 不阻塞写入 |
+| **删除子节点上提** | 删除任意节点时，其直接子节点自动挂到被删节点的父节点，避免孤儿节点 |
+| **向量批量 embedding** | `embedTexts` 批量接口，全量重建从「300s 仅 4 块」优化到「51s 233 块」 |
+| **旧表自动迁移** | `vec_map` 旧结构（knowledge_id 主键）自动检测并迁移，杜绝索引重建冲突 |
+| **复习轨迹 review_history** | 记录每次复习的掌握度前后值、质量、错因，参考 knowledge-graph-mcp |
+| **学习路径 / 主线** | `computeMainline` 最长前置链 + `shortestPath` BFS 最短依赖路径；HTTP `/api/mainline/:id`、`/api/path` |
+| **标签虚拟节点** | `buildGraphWithTags` 把标签作为虚拟节点连接分散知识点 |
+| **讲解模板 explain-templates** | 按 knowledge_type（fact/mechanism/derivation/argument/overview）给 AI 示例骨架 |
+| **LaTeX 渲染** | Web 端公式渲染（`test-latex.ts`） |
+| **暗黑主题** | CSS 变量 + `data-theme` + localStorage，跟随系统偏好 |
+| **i18n 国际化** | zh/en 字典 + `t()` + localStorage 持久化 |
+| **标签 Web UI** | `TagPanel.tsx` 分层标签树 + 多选 chip |
+| **历史版本 UI** | `RevisionPanel.tsx` 查看 / 回滚 |
+
+### 9.3 当前规模指标（v1.0）
+
+| 指标 | 数值 |
+|------|------|
+| Schema 版本 | v4 |
+| MCP 工具数 | 25 个 `akg_*` |
+| HTTP 端点 | 41 个 |
+| Web 组件 | 10 个（Dashboard/GraphView/ImportPanel/KnowledgeEditor/MarkdownView/PathFinder/QuestionPanel/ReviewPanel/RevisionPanel/TagPanel） |
+| 测试脚本 | 20 个（`scripts/test-*.ts`） |
+| 向量维度 | 2048（NVIDIA nemotron-3-embed-1b） |
+| 当前索引块数 | 233（随知识库增长） |
+
+### 9.4 遗留待办
+
+1. **Phase 0 欠账**：配 LLM key 跑 2 章真实教材验证 AI 拆解质量（管线已就绪）
+2. **PDF/Word/飞书解析**：Phase 4 未做（长期重活）
+3. **多人协作接口预留**：Phase 4 未做
+4. **WebGL 渲染切换**：待数据规模逼近万级时评估
+5. **`test-db.ts` 断言过时**：`schema_version 应为 1`，实际为 v4，需更新断言
 | SQLite schema 迁移策略 | 用 Drizzle 自带迁移，Phase 1 建立 |
 | 数据导出格式 | JSON + Markdown 优先 |
 | 「重要性/时效性」标注 | AI 推断 + 人工可改 |

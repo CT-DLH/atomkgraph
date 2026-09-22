@@ -1,7 +1,7 @@
 # AtomKGraph 项目记忆
 
 > 项目根：`D:/work/project/knowledge_map/atomkgraph`
-> 唯一事实源：`AtomKGraph项目计划书.md`（v0.9）
+> 唯一事实源：`AtomKGraph项目计划书.md`（v1.0，已同步实现现状，见其第九章）
 > 本文件为增量项目记忆，跨对话读取；有较大改动时更新。
 
 ---
@@ -197,6 +197,11 @@
 - 2026-09-20：学习路径 API + Web PathFinder——HTTP `/api/mainline/:id`（某父节点下子节点主线，返回 nodeIds/edges/length/chain）、`/api/path?from&to`（BFS 最短依赖路径）；Web 新增「路径」视图（`PathFinder.tsx`：起点/终点下拉 → 带序号路径列表，点击跳转）。验证：`四则运算` 主线=加法→乘法→除法（减法正确排除）
 - 2026-09-20：graph-engine path.ts 最终版——`topoSortPrerequisite`（Kahn 拓扑）+ `computeMainline`（关键路径子图，支持**平行主线**）+ `mainlineToChain`（取单链）+ `shortestPath`（BFS）。平局=平行主线（最长链并集，O(V+E) 不枚举）。test-path 24/24。环上节点优雅降级（排除出主线）
 - 2026-09-20：图谱补全微积分前置知识链（后续修正：新建「数学」顶级根，微积分挂其下；前置知识不再用单一聚合节点，而是直接展开为 逻辑与集合/数系/运算/初等代数/函数/坐标几何与三角；其中「运算」再展开 四则/乘方开方/指数对数/极限运算/求导运算/积分运算）（新增"微积分"根 + 4 分支 + 22 节点；原 3 顶级迁移其下；8 条 prerequisite 边）。脚本 `scripts/seed-calculus.mjs`，备份 `scripts/backup-before-calculus.json`。图谱 17→42 节点。后续修正：二重/三重积分改挂「积分」下（原挂微积分根）
+- 2026-09-22：**计划书升 v1.0**——新增「九、实现现状对比」章节（偏离项 4 / 新增功能 14 / 规模指标 / 遗留待办）；技术架构标注图谱渲染实际为 Canvas 2D；里程碑补状态列；8A 待确认项中 embedding/LLM 模型标记已定（NVIDIA）。memory 头部版本号同步 v1.0
+- 2026-09-22：**修复向量索引两个 bug**（① `vec_map` 旧表结构 `knowledge_id` 为主键，与 chunk 级多向量设计冲突，重建报 `UNIQUE constraint failed`；② embedding 逐条串行，174 点 300s 仅完成 4 块）。修复：`SearchService.migrateMapTable()` 自动检测并迁移旧表；新增 `EmbeddingBatchFn` + `embedTexts` 批量接口；`reindexAll` 改为全量汇总 → 分批(16)embed → 事务写库。效果：**51s 完成 233 块**（原 300s 仅 4 块）。验证：语义搜索精准命中
+- 2026-09-22：**写入即索引（auto-index）**——`search-service` 抽出 `collectChunks`/`embedChunks`/`writeVectors`；新增 `indexMany(ids)`（先 embed 成功再清旧行，避免 API 失败丢索引）与 `removeKnowledge(id)`；`routes.ts` 加 `autoIndex()`（best-effort fire-and-forget，失败只记 warn 不阻塞写入），挂到 create/update/delete/import/rollback/explain-save 六路径；`ImportResult` 加 `ids` 字段。验证：创建测试点 5s 后搜索以 0.923 排第一，删除后索引行归 0
+- 2026-09-22：**删除子节点上提**——`knowledge-repo` 加 `reparentChildren(from, to)`；`KnowledgeService.remove()` 先查节点 → 直接子节点挂到其父 → 再软删除自身，避免孤儿节点。向量只编码 title+content（不含 parent_id），上提无需重建索引。验证：A→B→C 三级删 B，C 的 parent_id 从 B 变为 A
+- 2026-09-22：**2.3 同步与互斥知识点整理**（教材 PDF 扫描版，书 99–148）——新建 14 节点（软/硬件互斥实现 7、记录型信号量、信号量三应用、苹果橘子、自旋锁、管程 4）；增量更新 5 节点（生产者-消费者补 P 顺序死锁推演、读者-写者补两套完整代码、哲学家补伪代码、互斥锁补 acquire/release、解题方法补三步法）；建 6 条 related 关系
 
 ## 七、工具链教训
 
