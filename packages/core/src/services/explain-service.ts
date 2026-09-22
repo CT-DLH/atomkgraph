@@ -11,6 +11,7 @@ import {
   normalizeLatex,
   type ExplainContext,
 } from '../llm/explain-prompt.js'
+import { pickTemplate, renderTemplateHint } from '../llm/explain-templates.js'
 import { chat, loadConfig, type LLMConfig } from '../llm/client.js'
 
 /** 讲解生成函数签名：给定上下文，返回 Markdown 讲解正文。 */
@@ -68,11 +69,14 @@ export class ExplainService {
   private async runFor(k: Knowledge, save: boolean): Promise<ExplainResult> {
     const children = this.repo.findChildren(k.knowledge_id)
     const parent = k.parent_id ? this.repo.findById(k.parent_id) : null
+    // 按知识类型（有子节点则综述型）自动选示例模板，注入 prompt
+    const tpl = pickTemplate(k.knowledge_type, children.length > 0)
     const content = await this.explainFn({
       title: k.title,
       currentContent: k.content,
       parentTitle: parent?.title,
       childTitles: children.map((c) => c.title),
+      templateHint: renderTemplateHint(tpl),
     })
     if (save) {
       this.knowledge.update(k.knowledge_id, { content })

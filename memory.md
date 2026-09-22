@@ -181,6 +181,12 @@
 - 2026-09-20：接入 nvidia/nemotron-3.5-lightning-30b-a3b 作 LLM（client 加 nvidia provider；与 embedding 同 key）；新增讲解生成（explain-prompt + ExplainService + /api/knowledge/:id/explain[/save]）；真实 API 测试 85s 生成 477 字讲解落库成功
 - 2026-09-20：修复 LaTeX 转义（normalizeLatex 把双反斜杠命令收敛为单；prompt 明确要求；test-latex 8/8）。注意：nemotron 是推理模型，会先输出 reasoning_content，需给足 max_tokens（4096）
 - 2026-09-20：计划书升 v0.8——补充主线-支线规则（连通子图最长前置链=主线，无需新字段）、前置仅展示不阻塞、分层下钻（初始只显示最高层节点逐级展开）、分层原子化（粒度随下钻层级而定）、易混归属主线节点；参考 Understand-Anything 补 10.4b + 模块2「学习路径实现」小节
+- 2026-09-21：**讲解模板系统**——`llm/explain-templates.ts`（5 个示例模板 fact/mechanism/derivation/argument/overview；`pickTemplate` 按 knowledge_type + 是否有子节点自动选；`renderTemplateHint` 渲染）。**模板只是示例**：required 是建议，prompt 明确允许 AI 自由增删段/改标题/另起 key。ExplainService 自动选模板注入。test-templates 12/12。**模板 key 已验证生效**：PCB 节点生成 1363 字，LLM 按 what/features/distinguish/example 四段组织（用了加粗而非 ## 标题）。⚠️ nemotron 推理模型慢（58-89s）且偶发乱码，不适合交互式讲解生成，建议换非推理模型
+- 2026-09-21：拆分「模块二：进程的五大特征与PCB结构」→ 父节点改概述 + 两子节点「进程的五大特征」「PCB 进程控制块」；两子节点手写讲解（758/938 字，含 kp/exp + 挖空 + pitfall + 分段标题，体现 fact 模板 key 结构）
+- 2026-09-22：**SKILL 文档更新**——`apps/mcp/SKILL.md` 升至 25 工具（补语义检索/历史版本/讲解生成/选择题字段）；`apps/cli/SKILL.md` 补 search/reindex；两个 skill 注册进桥接层技能库（`~/AxLocalOps/skills/`）：atomkgraph-mcp、atomkgraph-cli
+- 2026-09-22：**刷新后保留界面状态**——App.tsx 加 `akg-ui-state` localStorage 持久化（mode/selectedId/readMode/showTagLayer/showHistory/showImport）；首屏树加载后按持久化的 selectedId 用 `api.detail` 恢复选中；树节点加 effect：选中项在本子树内时自动展开路径
+- 2026-09-22：**修复选择题选项不展示**——历史导入的题目（ExamPass）类型名为 `choice`/`single_choice`（非标准 `single`/`multiple`），且**选项内嵌在 content 里**（`A. xxx\nB. xxx`），options 字段为空。QuestionPanel 加：① `normalizeType()` 类型归一（choice→single 等）；② `splitInlineOptions()` 从题干兜底解析选项（支持 A./A、/(A) 等，≥2 项才解析）；③ 展示与作答用解析后的 stem+opts。test 7/7。答案存选项字母（B/C），判分链路验证通过
+- 2026-09-21：SiliconFlow API 可用（98 模型，Qwen/Qwen3.5-4B 存在），但 Qwen3 系列默认输出 reasoning_content，实测仍 ~100s，未采用
 - 2026-09-21：**翻卡模式**——MarkdownView 加 `mode='flip'`：整块遮罩显示「点击查看讲解」，点击揭示、工具栏「收回」。App 模式按钮改为三态循环（阅读→自测→翻卡）。浏览器验证通过
 - 2026-09-21：**讲解挖空闪卡（cloze）**——MarkdownView 加 marked 行内扩展：`==内容==` / `==内容|提示==` → `<span class="cloze">`；新增 `mode='read'|'cloze'` prop（阅读=高亮，自测=隐藏内容显示为可点击空）。App 详情加「自测模式/阅读模式」切换 + 全部显示/隐藏工具栏。CSS `.markdown.mode-cloze .cloze`。**讲解 prompt 加 `==...==` 挖空约定**（新讲解自动带挖空）。浏览器验证：5 挖空+1 提示渲染正确，自测切换/点击揭示生效
 - 2026-09-21：**选择题选项独立化**——question 加 `options`（JSON 数组，schema v4 + 幂等迁移）；repo/HTTP/MCP schema 透传；Web QuestionPanel：选择题渲染为**可点击选项按钮**（A/B/C… 字母圆标、选中高亮、单选/多选），编辑区选项每行一个。判分仍用选项字母（answer='B'）。验证：创建+答对/答错判分正确

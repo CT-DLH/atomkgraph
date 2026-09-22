@@ -53,6 +53,8 @@ npx tsx apps/cli/src/index.ts tree --human
 | `akg done <queueId>` | 标记复习完成 |
 | `akg progress` | 全部节点聚合掌握度（0-100） |
 | `akg weak` | 薄弱知识点列表 |
+| `akg search <query> [--limit N]` | 向量语义搜索（需 embedding key） |
+| `akg reindex` | 重建向量索引（缓存重建） |
 
 ### 标签 / 题目 / 关系
 | 命令 | 说明 |
@@ -120,6 +122,7 @@ akg tree --human
 8. 掌握度聚合规则：有自身答题记录 = 0.3×自身 + 0.7×子节点加权；无 = 1.0×子节点加权。
 9. 知识形态 `--type` 建议：计算机→`mechanism`，数学→`derivation`，文科→`argument`，常识→`fact`。
 10. 断网时 AI 拆解/出题不可用（依赖在线 API），但**已有数据的读写仍可用**。
+11. **讲解生成 / 历史版本**：CLI 暂无对应命令，经 HTTP 调 `POST /api/knowledge/:id/explain[/save]`、`GET /api/knowledge/:id/revisions`、`POST /api/knowledge/:id/rollback/:revisionId`；Web 有对应 UI。
 
 ## 排错
 

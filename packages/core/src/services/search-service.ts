@@ -10,6 +10,9 @@ import { chunkContent } from '../chunking.js'
 /** embedding 函数：文本 → 向量。role 区分 query/passage（部分模型需要）。生产用在线 API，测试可传 mock。 */
 export type EmbeddingFn = (text: string, role?: 'query' | 'passage') => Promise<number[]>
 
+/** 批量 embedding：多段文本 → 多向量（同序）。用于索引重建时按批调用，避免逐条串行超时。 */
+export type EmbeddingBatchFn = (texts: string[], role?: 'query' | 'passage') => Promise<number[][]>
+
 export interface SearchHit {
   knowledge_id: string
   title: string
@@ -28,13 +31,39 @@ export class SearchService {
   constructor(
     private db: DB,
     private embed: EmbeddingFn,
+    private batchEmbed?: EmbeddingBatchFn,
   ) {
     this.knowledge = new KnowledgeRepository(db)
+    this.migrateMapTable()
     // 映射表：row_id（每块一行）<-> knowledge_id（一个知识点可多块）
     db.exec(
       `CREATE TABLE IF NOT EXISTS ${MAP_TABLE} (row_id INTEGER PRIMARY KEY, knowledge_id TEXT NOT NULL)`,
     )
     db.exec(`CREATE INDEX IF NOT EXISTS idx_vecmap_kid ON ${MAP_TABLE}(knowledge_id)`)
+  }
+
+  /**
+   * 迁移旧版 vec_map 表结构。
+   * 旧结构为 (knowledge_id TEXT PRIMARY KEY, row_id INTEGER UNIQUE NOT NULL)，
+   * 只支持「一个知识点 → 一个向量」；当前设计为 chunk 级多向量（一个知识点 → 多行），
+   * 旧主键会使其在重建索引时抛 UNIQUE constraint failed。
+   * 检测到旧结构则整体清空向量缓存，由后续 indexKnowledge/reindexAll 从头重建。
+   */
+  private migrateMapTable(): void {
+    const exists = this.db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+      .get(MAP_TABLE) as { name: string } | undefined
+    if (!exists) return
+    const cols = this.db.prepare(`PRAGMA table_info(${MAP_TABLE})`).all() as Array<{
+      name: string
+      pk: number
+    }>
+    const kidIsPk = cols.some((c) => c.name === 'knowledge_id' && c.pk > 0)
+    if (!kidIsPk) return
+    // 向量缓存是可重建的纯缓存，旧结构直接丢弃
+    this.db.exec(`DROP TABLE IF EXISTS ${MAP_TABLE}`)
+    this.db.exec(`DROP TABLE IF EXISTS ${VEC_TABLE}`)
+    this.db.prepare(`DELETE FROM meta WHERE key = ?`).run(META_DIM)
   }
 
   get available(): boolean {
@@ -93,45 +122,118 @@ export class SearchService {
     }
   }
 
-  /** 为单个知识点建/更新向量索引（分块 → 多向量）。 */
-  async indexKnowledge(knowledgeId: string): Promise<number> {
-    if (!vecAvailable) return 0
-    const k = this.knowledge.findById(knowledgeId)
-    if (!k) return 0
-    // 分块：标题 + 内容按 Markdown 切分；无内容时用标题兜底
-    const text = [k.title, k.content].filter(Boolean).join('\n\n')
-    const chunks = chunkContent(text)
-    if (chunks.length === 0) return 0
-
-    const vectors: Array<{ text: string; vec: number[] }> = []
-    for (const c of chunks) {
-      vectors.push({ text: c, vec: await this.embed(c, 'passage') })
+  /** 收集指定知识点（省略则全部）的分块列表。 */
+  private collectChunks(ids?: string[]): Array<{ kid: string; text: string }> {
+    const flat: Array<{ kid: string; text: string }> = []
+    const list = ids
+      ? ids
+          .map((id) => this.knowledge.findById(id))
+          .filter((k): k is NonNullable<typeof k> => !!k)
+      : this.knowledge.findAll()
+    for (const k of list) {
+      const text = [k.title, k.content].filter(Boolean).join('\n\n')
+      for (const c of chunkContent(text)) flat.push({ kid: k.knowledge_id, text: c })
     }
-    if (vectors.length === 0) return 0
-    const dim = vectors[0]!.vec.length
-    if (!this.ensureTable(dim)) return 0
+    return flat
+  }
 
-    this.clearKnowledge(knowledgeId)
-    let row = this.nextRowId()
+  /** 分批 embed 分块列表；有 batchEmbed 时一次请求多块，否则逐条兜底。 */
+  private async embedChunks(
+    flat: Array<{ kid: string; text: string }>,
+  ): Promise<Array<{ kid: string; vec: number[] }>> {
+    const vectors: Array<{ kid: string; vec: number[] }> = []
+    if (this.batchEmbed) {
+      const bs = SearchService.EMBED_BATCH
+      for (let i = 0; i < flat.length; i += bs) {
+        const slice = flat.slice(i, i + bs)
+        const vecs = await this.batchEmbed(
+          slice.map((s) => s.text),
+          'passage',
+        )
+        slice.forEach((s, j) => {
+          const v = vecs[j]
+          if (v && v.length > 0) vectors.push({ kid: s.kid, vec: v })
+        })
+      }
+    } else {
+      for (const f of flat) {
+        const vec = await this.embed(f.text, 'passage')
+        if (vec.length > 0) vectors.push({ kid: f.kid, vec })
+      }
+    }
+    return vectors
+  }
+
+  /** 把向量写入索引表（从 startRow 起分配 rowid，事务保证一致性）。 */
+  private writeVectors(vectors: Array<{ kid: string; vec: number[] }>, startRow: number): number {
     const insVec = this.db.prepare(
       `INSERT INTO ${VEC_TABLE}(rowid, embedding) VALUES(cast(? as integer), ?)`,
     )
     const insMap = this.db.prepare(`INSERT INTO ${MAP_TABLE}(row_id, knowledge_id) VALUES(?, ?)`)
-    for (const v of vectors) {
-      insVec.run(row, JSON.stringify(v.vec))
-      insMap.run(row, knowledgeId)
-      row++
-    }
+    const run = this.db.transaction(() => {
+      let row = startRow
+      for (const v of vectors) {
+        insVec.run(row, JSON.stringify(v.vec))
+        insMap.run(row, v.kid)
+        row++
+      }
+    })
+    run()
     return vectors.length
   }
 
-  /** 批量重建全部知识点的向量索引，返回总块数。 */
-  async reindexAll(): Promise<number> {
-    let total = 0
-    for (const k of this.knowledge.findAll()) {
-      total += await this.indexKnowledge(k.knowledge_id)
+  /** 为单个知识点建/更新向量索引（分块 → 多向量）。 */
+  async indexKnowledge(knowledgeId: string): Promise<number> {
+    return this.indexMany([knowledgeId])
+  }
+
+  /**
+   * 增量更新指定知识点的向量索引（写入后自动调用）。
+   * 只重建这些点的行，不影响其余索引；embed 成功后才清旧行，避免 API 失败时丢索引。
+   */
+  async indexMany(ids: string[]): Promise<number> {
+    if (!vecAvailable || ids.length === 0) return 0
+    const flat = this.collectChunks(ids)
+    if (flat.length === 0) {
+      // 知识点不存在或内容为空：清掉旧索引即可
+      for (const id of ids) this.clearKnowledge(id)
+      return 0
     }
-    return total
+    const vectors = await this.embedChunks(flat)
+    if (vectors.length === 0) return 0
+    const dim = vectors[0]!.vec.length
+    if (!this.ensureTable(dim)) return 0
+    for (const id of ids) this.clearKnowledge(id)
+    return this.writeVectors(vectors, this.nextRowId())
+  }
+
+  /** 删除某知识点的向量索引（删除知识点后调用）。 */
+  removeKnowledge(id: string): void {
+    if (!vecAvailable) return
+    this.clearKnowledge(id)
+  }
+
+  /** 每批提交给 embedding API 的块数。过大会超单请求 token 上限，过小则请求数多。 */
+  private static readonly EMBED_BATCH = 16
+
+  /**
+   * 批量重建全部知识点的向量索引，返回总块数。
+   * 与 indexKnowledge 逐点调用不同，此方法把所有知识点的分块汇总后按批 embed，
+   * 再一次性写库——把 O(知识点数) 次请求压缩为 O(总块数 / 批大小) 次，
+   * 避免全量重建在同步 HTTP 请求中超时。
+   */
+  async reindexAll(): Promise<number> {
+    if (!vecAvailable) return 0
+    const flat = this.collectChunks()
+    if (flat.length === 0) return 0
+    const vectors = await this.embedChunks(flat)
+    if (vectors.length === 0) return 0
+    const dim = vectors[0]!.vec.length
+    if (!this.ensureTable(dim)) return 0
+    // 全量重建：清空旧索引后一次性写入（事务保证一致性）
+    this.db.exec(`DELETE FROM ${VEC_TABLE}`)
+    this.db.exec(`DELETE FROM ${MAP_TABLE}`)
+    return this.writeVectors(vectors, 1)
   }
 
   /** 语义检索：chunk 级命中后按知识点去重（保留最近距离）。 */

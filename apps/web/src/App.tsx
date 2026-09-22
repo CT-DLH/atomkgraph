@@ -16,6 +16,31 @@ import { applyTheme, getInitialTheme, type Theme } from './theme.js'
 import { getLang, setLang, translate, type Lang } from './i18n.js'
 import type { Knowledge, Tag } from '@atomkgraph/shared'
 
+/** UI 状态持久化：刷新后保留视图/选中/模式。 */
+const UI_KEY = 'akg-ui-state'
+interface UiState {
+  mode?: 'tree' | 'graph' | 'dashboard' | 'review' | 'tags' | 'path'
+  selectedId?: string | null
+  readMode?: 'read' | 'cloze' | 'flip'
+  showTagLayer?: boolean
+  showHistory?: boolean
+  showImport?: boolean
+}
+function loadUi(): UiState {
+  try {
+    return JSON.parse(localStorage.getItem(UI_KEY) || '{}') as UiState
+  } catch {
+    return {}
+  }
+}
+function saveUi(s: UiState): void {
+  try {
+    localStorage.setItem(UI_KEY, JSON.stringify(s))
+  } catch {
+    /* ignore */
+  }
+}
+
 /** 递归渲染树节点，可展开/收起。 */
 function TreeNodeView({
   node,
@@ -31,6 +56,14 @@ function TreeNodeView({
   const [open, setOpen] = useState(depth < 2)
   const hasChildren = node.children.length > 0
   const isSelected = selectedId === node.knowledge.knowledge_id
+
+  // 若选中节点在本子树内，自动展开路径（刷新后能看到高亮项）
+  useEffect(() => {
+    if (!selectedId || !hasChildren) return
+    const contains = (n: TreeNode): boolean =>
+      n.knowledge.knowledge_id === selectedId || n.children.some(contains)
+    if (node.children.some(contains)) setOpen(true)
+  }, [selectedId, node, hasChildren])
 
   return (
     <div className="node">
@@ -75,16 +108,16 @@ export function App() {
   const [progress, setProgress] = useState<Record<string, number>>({})
   const [newTitle, setNewTitle] = useState('')
   const [feedback, setFeedback] = useState<string | null>(null)
-  const [showImport, setShowImport] = useState(false)
-  const [mode, setMode] = useState<'tree' | 'graph' | 'dashboard' | 'review' | 'tags' | 'path'>('tree')
+  const [showImport, setShowImport] = useState(() => loadUi().showImport ?? false)
+  const [mode, setMode] = useState<'tree' | 'graph' | 'dashboard' | 'review' | 'tags' | 'path'>(() => loadUi().mode ?? 'tree')
   const [allTags, setAllTags] = useState<Tag[]>([])
   const [graph, setGraph] = useState<Awaited<ReturnType<typeof api.graph>> | null>(null)
   const [theme, setTheme] = useState<Theme>(() => getInitialTheme())
   const [lang, setLangState] = useState<Lang>(() => getLang())
   const [editing, setEditing] = useState(false)
-  const [showHistory, setShowHistory] = useState(false)
-  const [showTagLayer, setShowTagLayer] = useState(false)
-  const [readMode, setReadMode] = useState<'read' | 'cloze' | 'flip'>('read')
+  const [showHistory, setShowHistory] = useState(() => loadUi().showHistory ?? false)
+  const [showTagLayer, setShowTagLayer] = useState(() => loadUi().showTagLayer ?? false)
+  const [readMode, setReadMode] = useState<'read' | 'cloze' | 'flip'>(() => loadUi().readMode ?? 'read')
   const t = (key: string, params?: Record<string, string>) => translate(lang, key, params)
 
   const toggleLang = () => {
@@ -109,9 +142,42 @@ export function App() {
     applyTheme(theme)
   }, [theme])
 
+  // UI 状态持久化：上述状态变化时写入 localStorage
+  useEffect(() => {
+    saveUi({
+      mode,
+      selectedId: selected?.knowledge_id ?? null,
+      readMode,
+      showTagLayer,
+      showHistory,
+      showImport,
+    })
+  }, [mode, selected, readMode, showTagLayer, showHistory, showImport])
+
   useEffect(() => {
     void reload()
   }, [reload])
+
+  // 首次加载树后，恢复上次选中的知识点
+  useEffect(() => {
+    if (selected || tree.length === 0) return
+    const sid = loadUi().selectedId
+    if (!sid) return
+    const find = (nodes: TreeNode[]): Knowledge | null => {
+      for (const n of nodes) {
+        if (n.knowledge.knowledge_id === sid) return n.knowledge
+        const c = find(n.children)
+        if (c) return c
+      }
+      return null
+    }
+    const k = find(tree)
+    if (k) {
+      // 用 detail 取最新数据（树里的可能不含最新 content）
+      void api.detail(sid).then((d) => setSelected(d.knowledge)).catch(() => setSelected(k))
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tree])
 
   // 进入图谱视图时加载图谱数据（showTagLayer 控制是否叠加标签虚拟节点）
   useEffect(() => {

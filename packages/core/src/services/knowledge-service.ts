@@ -162,8 +162,16 @@ export class KnowledgeService {
     })
   }
 
-  /** 软删除（可追溯，防 AI 重复生成）。 */
+  /**
+   * 软删除（可追溯，防 AI 重复生成）。
+   * 删除前把该节点的直接子节点上提挂到它的父节点，避免产生孤儿节点：
+   * 子节点的向量只编码 title+content（不含 parent_id），故上提后无需重建索引。
+   */
   remove(id: string): boolean {
+    const node = this.repo.findById(id)
+    if (!node) return false
+    // 子节点上提：挂到被删节点的父节点（顶层节点删除则子节点变顶层）
+    this.repo.reparentChildren(id, node.parent_id)
     return this.repo.softDelete(id)
   }
 }

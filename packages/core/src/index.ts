@@ -23,6 +23,7 @@ export * from './repositories/revision-repo.js'
 // LLM 交互（拆解 prompt + 客户端）
 export * from './llm/split-prompt.js'
 export * from './llm/explain-prompt.js'
+export * from './llm/explain-templates.js'
 export * from './llm/client.js'
 export * from './llm/embedding.js'
 

@@ -39,6 +39,8 @@ export interface ImportResult {
   created: number
   /** 拆解出的原始节点数（含层级）。 */
   totalNodes: number
+  /** 本次创建的全部知识点 ID（含所有层级），供调用方按需建索引等后续处理。 */
+  ids: string[]
 }
 
 /** 基于 LLM 的默认拆解器：调用配置的模型，解析 JSON。 */
@@ -88,6 +90,7 @@ export class ImportService {
   /** 把拆解树写入知识库：深度优先，先建父再挂子。 */
   private persist(nodes: SplitNode[], opts: ImportOptions): ImportResult {
     const roots: Knowledge[] = []
+    const ids: string[] = []
     let created = 0
 
     const walk = (node: SplitNode, parentId: string | null): void => {
@@ -100,6 +103,7 @@ export class ImportService {
         source: opts.source ?? 'import',
       })
       created++
+      ids.push(k.knowledge_id)
       if (parentId === null) roots.push(k)
       for (const child of node.children ?? []) walk(child, k.knowledge_id)
     }
@@ -107,7 +111,7 @@ export class ImportService {
     const baseParent = opts.parentId ?? null
     for (const node of nodes) walk(node, baseParent)
 
-    return { roots, created, totalNodes: countNodes(nodes) }
+    return { roots, created, totalNodes: countNodes(nodes), ids }
   }
 }
 

@@ -6,6 +6,7 @@ export const EXPLAIN_SYSTEM_PROMPT = `你是一位严谨的学科讲解者。为
 【要求】
 - 用简体中文，Markdown 格式，可用 LaTeX 公式（行内 $...$，独立 $$...$$）
 - 结构清晰：先一句话定义，再展开原理，最后给出关键要点或例子
+- 若用户 prompt 给出「讲解骨架（示例）」，它只是参考——请根据实际内容自由组织段落、增删小节，不必机械照搬
 - 内容准确，不编造不确定的事实；篇幅 150-400 字
 - 只输出讲解正文，不要输出任何元信息、标题前缀或解释性废话
 
@@ -28,6 +29,8 @@ export interface ExplainContext {
   currentContent?: string
   parentTitle?: string
   childTitles?: string[]
+  /** 讲解骨架提示（示例，AI 可自由调整）。由 explain-templates.renderTemplateHint 生成。 */
+  templateHint?: string
 }
 
 /**
@@ -44,5 +47,6 @@ export function buildExplainUserPrompt(ctx: ExplainContext): string {
   if (ctx.parentTitle) parts.push(`所属主题：${ctx.parentTitle}`)
   if (ctx.childTitles?.length) parts.push(`包含子知识点：${ctx.childTitles.join('、')}`)
   if (ctx.currentContent?.trim()) parts.push(`已有草稿（可参考补全，但需输出完整讲解）：\n${ctx.currentContent}`)
-  return `请为以下知识点撰写完整讲解：\n\n${parts.join('\n')}`
+  const head = `请为以下知识点撰写完整讲解：\n\n${parts.join('\n')}`
+  return ctx.templateHint ? `${head}\n\n${ctx.templateHint}` : head
 }

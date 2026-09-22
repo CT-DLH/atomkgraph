@@ -226,6 +226,19 @@ export class KnowledgeRepository {
     return r.changes > 0
   }
 
+  /**
+   * 把某父节点下的直接子节点改挂到新父节点（用于删除时子节点上提）。
+   * 只影响未删除的直接子节点；返回受影响行数。
+   */
+  reparentChildren(fromParentId: string, toParentId: string | null): number {
+    const r = this.db
+      .prepare(
+        'UPDATE knowledge SET parent_id = ?, update_time = ? WHERE parent_id = ? AND deleted_at IS NULL',
+      )
+      .run(toParentId, nowIso(), fromParentId)
+    return r.changes
+  }
+
   /** 软删除：写 deleted_at，保留可追溯与防重复生成。 */
   softDelete(id: string): boolean {
     const r = this.db

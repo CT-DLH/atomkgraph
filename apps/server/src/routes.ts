@@ -11,6 +11,7 @@ import {
   ExportService,
   ExplainService,
   createEmbeddingFn,
+  createEmbeddingBatchFn,
   TagRepository,
   QuestionRepository,
   RelationRepository,
@@ -27,9 +28,22 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   const importer = new ImportService(db)
   const quiz = new QuizService(db, review)
   const stats = new StatsService(db, review)
-  const search = new SearchService(db, createEmbeddingFn())
+  const search = new SearchService(db, createEmbeddingFn(), createEmbeddingBatchFn())
   const exporter = new ExportService(db)
   const explain = new ExplainService(db)
+
+  /**
+   * 写入后自动更新向量索引（best-effort，不阻塞主流程）。
+   * 索引是「可重建的纯缓存」，因此这里 fire-and-forget：
+   * 未配 API key / 网络失败只记日志，不影响知识点写入本身。
+   */
+  const autoIndex = (ids: string | string[]): void => {
+    const list = Array.isArray(ids) ? ids : [ids]
+    if (list.length === 0) return
+    void search.indexMany(list).catch((e) => {
+      app.log.warn(`[auto-index] 向量索引更新失败（${list.length} 个）：${(e as Error).message}`)
+    })
+  }
 
   // ---- 健康检查 ----
   app.get('/health', async () => ({ ok: true }))
@@ -40,7 +54,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     if (!body || typeof body.title !== 'string' || body.title.length === 0) {
       return reply.code(400).send({ error: 'title 必填' })
     }
-    return knowledge.create({
+    const created = knowledge.create({
       title: body.title,
       content: body.content as string | undefined,
       parent_id: (body.parent_id as string | null | undefined) ?? null,
@@ -50,6 +64,8 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
       difficulty: body.difficulty as number | undefined,
       source: body.source as never,
     })
+    autoIndex(created.knowledge_id)
+    return created
   })
 
   app.get('/api/knowledge', async () => knowledge.list())
@@ -90,6 +106,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     try {
       const r = await explain.generateAndSave(id)
       if (!r) return reply.code(404).send({ error: '知识点不存在' })
+      autoIndex(id)
       return r
     } catch (e) {
       return reply.code(503).send({ error: (e as Error).message })
@@ -107,6 +124,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     const { id, revisionId } = req.params as { id: string; revisionId: string }
     const restored = knowledge.rollback(id, revisionId)
     if (!restored) return reply.code(404).send({ error: '知识点或版本不存在' })
+    autoIndex(id)
     return restored
   })
 
@@ -114,6 +132,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     const { id } = req.params as { id: string }
     const updated = knowledge.update(id, req.body as never)
     if (!updated) return reply.code(404).send({ error: '知识点不存在' })
+    autoIndex(id)
     return updated
   })
 
@@ -121,6 +140,8 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     const { id } = req.params as { id: string }
     const ok = knowledge.remove(id)
     if (!ok) return reply.code(404).send({ error: '知识点不存在或已删除' })
+    // 知识点已删除：其向量索引是纯缓存，直接移除即可
+    search.removeKnowledge(id)
     return { ok: true }
   })
 
@@ -147,6 +168,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
         created: result.created,
       })
     }
+    autoIndex(result.ids)
     return result
   })
 
