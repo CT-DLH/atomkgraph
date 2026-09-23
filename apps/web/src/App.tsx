@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, type TreeNode } from './api.js'
 import { MarkdownView } from './components/MarkdownView.js'
-import { ImportPanel } from './components/ImportPanel.js'
+import { Sidebar, getInitialCollapsed, getInitialWidth, type ViewMode } from './components/Sidebar.js'
 import { GraphView } from './components/GraphView.js'
 import { QuestionPanel } from './components/QuestionPanel.js'
 import { KnowledgeEditor } from './components/KnowledgeEditor.js'
@@ -41,66 +41,6 @@ function saveUi(s: UiState): void {
   }
 }
 
-/** 递归渲染树节点，可展开/收起。 */
-function TreeNodeView({
-  node,
-  selectedId,
-  onSelect,
-  depth,
-}: {
-  node: TreeNode
-  selectedId: string | null
-  onSelect: (k: Knowledge) => void
-  depth: number
-}) {
-  const [open, setOpen] = useState(depth < 2)
-  const hasChildren = node.children.length > 0
-  const isSelected = selectedId === node.knowledge.knowledge_id
-
-  // 若选中节点在本子树内，自动展开路径（刷新后能看到高亮项）
-  useEffect(() => {
-    if (!selectedId || !hasChildren) return
-    const contains = (n: TreeNode): boolean =>
-      n.knowledge.knowledge_id === selectedId || n.children.some(contains)
-    if (node.children.some(contains)) setOpen(true)
-  }, [selectedId, node, hasChildren])
-
-  return (
-    <div className="node">
-      <div
-        className={`node-row${isSelected ? ' selected' : ''}`}
-        style={{ paddingLeft: depth * 16 + 8 }}
-      >
-        <button
-          className="caret"
-          onClick={(e) => {
-            e.stopPropagation()
-            setOpen((v) => !v)
-          }}
-          disabled={!hasChildren}
-          aria-label={open ? '收起' : '展开'}
-        >
-          {hasChildren ? (open ? '▾' : '▸') : '·'}
-        </button>
-        <span className="title" onClick={() => onSelect(node.knowledge)}>
-          {node.knowledge.title}
-        </span>
-        {node.knowledge.edit_count === 0 && <span className="badge">未审</span>}
-      </div>
-      {open &&
-        node.children.map((c) => (
-          <TreeNodeView
-            key={c.knowledge.knowledge_id}
-            node={c}
-            selectedId={selectedId}
-            onSelect={onSelect}
-            depth={depth + 1}
-          />
-        ))}
-    </div>
-  )
-}
-
 export function App() {
   const [tree, setTree] = useState<TreeNode[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -109,7 +49,9 @@ export function App() {
   const [newTitle, setNewTitle] = useState('')
   const [feedback, setFeedback] = useState<string | null>(null)
   const [showImport, setShowImport] = useState(() => loadUi().showImport ?? false)
-  const [mode, setMode] = useState<'tree' | 'graph' | 'dashboard' | 'review' | 'tags' | 'path'>(() => loadUi().mode ?? 'tree')
+  const [mode, setMode] = useState<ViewMode>(() => loadUi().mode ?? 'tree')
+  const [collapsed, setCollapsed] = useState<boolean>(() => getInitialCollapsed())
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => getInitialWidth())
   const [allTags, setAllTags] = useState<Tag[]>([])
   const [graph, setGraph] = useState<Awaited<ReturnType<typeof api.graph>> | null>(null)
   const [theme, setTheme] = useState<Theme>(() => getInitialTheme())
@@ -125,6 +67,24 @@ export function App() {
     setLang(next)
     setLangState(next)
   }
+
+  // 侧栏折叠状态持久化
+  useEffect(() => {
+    try {
+      localStorage.setItem('akg-sidebar-collapsed', collapsed ? '1' : '0')
+    } catch {
+      /* ignore */
+    }
+  }, [collapsed])
+
+  // 侧栏宽度持久化
+  useEffect(() => {
+    try {
+      localStorage.setItem('akg-sidebar-width', String(sidebarWidth))
+    } catch {
+      /* ignore */
+    }
+  }, [sidebarWidth])
 
   const reload = useCallback(async () => {
     try {
@@ -210,87 +170,35 @@ export function App() {
 
   return (
     <div className="app">
-      <aside className="sidebar">
-        <div className="sidebar-header">
-          <h1>{t('app.title')}</h1>
-          <div className="header-btns">
-            <button className="theme-toggle" onClick={toggleLang} title="Language">
-              {lang === 'zh' ? 'EN' : '中'}
-            </button>
-            <button
-              className="theme-toggle"
-              onClick={() => setTheme((tt) => (tt === 'dark' ? 'light' : 'dark'))}
-              title={t('theme.toggle')}
-            >
-              {theme === 'dark' ? t('theme.toLight') : t('theme.toDark')}
-            </button>
-          </div>
-        </div>
-        <div className="create-row">
-          <button onClick={() => setMode('tree')} disabled={mode === 'tree'}>
-            {t('view.tree')}
-          </button>
-          <button onClick={() => setMode('graph')} disabled={mode === 'graph'}>
-            {t('view.graph')}
-          </button>
-          <button onClick={() => setMode('dashboard')} disabled={mode === 'dashboard'}>
-            {t('view.dashboard')}
-          </button>
-          <button onClick={() => setMode('review')} disabled={mode === 'review'}>
-            {t('view.review')}
-          </button>
-          <button onClick={() => setMode('tags')} disabled={mode === 'tags'}>
-            {t('view.tags')}
-          </button>
-          <button onClick={() => setMode('path')} disabled={mode === 'path'}>
-            {t('view.path')}
-          </button>
-        </div>
-        <div className="create-row">
-          <input
-            value={newTitle}
-            placeholder={selected ? `在「${selected.title}」下新建` : '新建顶级知识点'}
-            onChange={(e) => setNewTitle(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && void onCreate()}
-          />
-          <button onClick={() => void onCreate()}>新建</button>
-        </div>
-        {selected && (
-          <button className="link" onClick={() => setSelected(null)}>
-            取消选中（回到顶级）
-          </button>
-        )}
-        <div className="create-row">
-          <button onClick={() => setShowImport((v) => !v)}>
-            {showImport ? '收起导入面板' : '导入 / 对话构建'}
-          </button>
-        </div>
-        {showImport && (
-          <ImportPanel
-            parentId={selected?.knowledge_id ?? null}
-            parentTitle={selected?.title}
-            onDone={() => void reload()}
-          />
-        )}
-        {error && <div className="error">{error}</div>}
-        <div className="tree">
-          {tree.length === 0 && !error && <div className="empty">暂无知识点，先在上方新建一个</div>}
-          {tree.map((n) => (
-            <TreeNodeView
-              key={n.knowledge.knowledge_id}
-              node={n}
-              selectedId={selected?.knowledge_id ?? null}
-              onSelect={(k) => {
-                setSelected(k)
-                setEditing(false)
-                setShowHistory(false)
-                setReadMode('read')
-              }}
-              depth={0}
-            />
-          ))}
-        </div>
-      </aside>
+      <Sidebar
+        mode={mode}
+        setMode={setMode}
+        tree={tree}
+        selected={selected}
+        onSelect={(k) => {
+          setSelected(k)
+          setEditing(false)
+          setShowHistory(false)
+          setReadMode('read')
+        }}
+        newTitle={newTitle}
+        setNewTitle={setNewTitle}
+        onCreate={() => void onCreate()}
+        onReload={() => void reload()}
+        onDeselect={() => setSelected(null)}
+        showImport={showImport}
+        setShowImport={setShowImport}
+        error={error}
+        theme={theme}
+        toggleTheme={() => setTheme((tt) => (tt === 'dark' ? 'light' : 'dark'))}
+        lang={lang}
+        toggleLang={toggleLang}
+        collapsed={collapsed}
+        setCollapsed={setCollapsed}
+        width={sidebarWidth}
+        setWidth={setSidebarWidth}
+        t={t}
+      />
 
       {mode === 'tags' ? (
         <main className="detail">

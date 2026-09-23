@@ -8,6 +8,8 @@ const STORAGE_KEY = 'akg-lang'
 const MESSAGES: Record<Lang, Record<string, string>> = {
   zh: {
     'app.title': 'AtomKGraph',
+    'sidebar.collapse': '折叠侧栏',
+    'sidebar.expand': '展开侧栏',
     'view.tree': '树视图',
     'view.graph': '图谱视图',
     'view.dashboard': '仪表盘',
@@ -34,6 +36,8 @@ const MESSAGES: Record<Lang, Record<string, string>> = {
   },
   en: {
     'app.title': 'AtomKGraph',
+    'sidebar.collapse': 'Collapse',
+    'sidebar.expand': 'Expand',
     'view.tree': 'Tree',
     'view.graph': 'Graph',
     'view.dashboard': 'Dashboard',
