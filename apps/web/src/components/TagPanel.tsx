@@ -1,9 +1,12 @@
 // 标签管理面板（模块：分层标签树）。
 // 展示标签树、新建标签（可指定父标签）；点击标签回调 onSelect 供父级筛选。
-// 薄客户端：全部经 api.ts 调后端。
+// 薄客户端：全部经 api.ts 调后端。UI 使用 shadcn/ui + Tailwind（R2 迁移）。
 
 import { useCallback, useEffect, useState } from 'react'
 import { api, type TagTreeNode } from '../api.js'
+import { Button } from './ui/button.js'
+import { Input } from './ui/input.js'
+import { cn } from '../lib/utils.js'
 
 function TagNodeView({
   node,
@@ -21,13 +24,16 @@ function TagNodeView({
   const isSelected = selectedId === node.tag_id
 
   return (
-    <div className="tag-node">
+    <div>
       <div
-        className={`tag-row${isSelected ? ' selected' : ''}`}
-        style={{ paddingLeft: depth * 16 + 8 }}
+        className={cn(
+          'flex items-center gap-1 rounded px-1 py-0.5 text-sm hover:bg-accent',
+          isSelected && 'bg-accent text-accent-foreground',
+        )}
+        style={{ paddingLeft: depth * 16 + 4 }}
       >
         <button
-          className="caret"
+          className="w-4 shrink-0 text-xs text-muted-foreground disabled:opacity-30"
           onClick={(e) => {
             e.stopPropagation()
             setOpen((v) => !v)
@@ -37,7 +43,7 @@ function TagNodeView({
         >
           {hasChildren ? (open ? '▾' : '▸') : '·'}
         </button>
-        <span className="tag-name" onClick={() => onSelect(node)}>
+        <span className="flex-1 cursor-pointer truncate" onClick={() => onSelect(node)}>
           #{node.name}
         </span>
       </div>
@@ -101,33 +107,43 @@ export function TagPanel({
   }
 
   return (
-    <div className="tag-panel">
-      <div className="tag-panel-header">
-        <h3>标签</h3>
+    <div className="p-4">
+      <div className="mb-3 flex items-center gap-3">
+        <h3 className="text-base font-semibold">标签</h3>
         {selected && (
-          <button className="link" onClick={() => pick(null)}>
+          <button
+            className="text-xs text-primary hover:underline"
+            onClick={() => pick(null)}
+          >
             取消选中（新建顶级标签）
           </button>
         )}
       </div>
 
-      <div className="create-row">
-        <input
+      <div className="mb-3 flex gap-2">
+        <Input
+          className="h-8 flex-1"
           value={newName}
           placeholder={selected ? `在 #${selected.name} 下新建标签` : '新建顶级标签'}
           onChange={(e) => setNewName(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && void onCreate()}
           disabled={busy}
         />
-        <button onClick={() => void onCreate()} disabled={busy}>
+        <Button size="sm" className="h-8" onClick={() => void onCreate()} disabled={busy}>
           新建
-        </button>
+        </Button>
       </div>
 
-      {err && <div className="error">{err}</div>}
+      {err && (
+        <div className="mb-2 rounded border border-destructive/50 bg-destructive/10 px-2 py-1 text-xs text-destructive">
+          {err}
+        </div>
+      )}
 
-      <div className="tag-tree">
-        {tree.length === 0 && !err && <div className="empty">暂无标签，先在上方新建一个</div>}
+      <div>
+        {tree.length === 0 && !err && (
+          <div className="text-sm text-muted-foreground">暂无标签，先在上方新建一个</div>
+        )}
         {tree.map((n) => (
           <TagNodeView
             key={n.tag_id}

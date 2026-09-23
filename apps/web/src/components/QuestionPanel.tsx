@@ -1,9 +1,14 @@
 // 题目面板（模块4）：知识点详情页下方的配套题目卡片。
-// 每张卡片点开查看题干/答案/解析；客观题可作答自动批改。
+// 每张卡片点开查看题干/答案/解析；客观题可作答自动批改。UI 使用 shadcn/ui + Tailwind（R2 迁移）。
 
 import { useEffect, useState } from 'react'
 import { api } from '../api.js'
 import { MarkdownView } from './MarkdownView.js'
+import { Button } from './ui/button.js'
+import { Input } from './ui/input.js'
+import { Textarea } from './ui/textarea.js'
+import { Badge } from './ui/badge.js'
+import { cn } from '../lib/utils.js'
 
 interface Q {
   question_id: string
@@ -23,7 +28,6 @@ const TYPE_LABEL: Record<string, string> = {
   single: '单选题',
   multiple: '多选题',
   short: '简答/计算',
-  // 兼容历史导入的类型名
   choice: '单选题',
   single_choice: '单选题',
   multi_choice: '多选题',
@@ -46,7 +50,7 @@ function normalizeType(t: string): 'judge' | 'single' | 'multiple' | 'short' {
     case 'single_choice':
       return 'single'
     default:
-      return 'short' // short/essay/comprehensive 等 → 主观题
+      return 'short'
   }
 }
 
@@ -55,7 +59,6 @@ function normalizeType(t: string): 'judge' | 'single' | 'multiple' | 'short' {
  * 从中剥离选项，返回 { stem, options }。无内嵌选项时 options 为空。
  */
 function splitInlineOptions(content: string): { stem: string; options: string[] } {
-  // 匹配行首的 A. / A、/ (A) / A）等选项标记
   const re = /^\s*[（(]?([A-Ha-h])[)）.、]\s*(.+)$/
   const lines = content.split('\n')
   const opts: string[] = []
@@ -64,7 +67,6 @@ function splitInlineOptions(content: string): { stem: string; options: string[] 
   for (const line of lines) {
     const m = re.exec(line)
     if (m) {
-      // 校验字母顺序：选项从 A 开始连续
       const idx = opts.length
       const expected = String.fromCharCode(65 + idx)
       const letter = (m[1] ?? '').toUpperCase()
@@ -74,12 +76,7 @@ function splitInlineOptions(content: string): { stem: string; options: string[] 
         continue
       }
     }
-    if (inOptions) {
-      // 选项区块之后的内容归回题干尾部
-      stemLines.push(line)
-    } else {
-      stemLines.push(line)
-    }
+    stemLines.push(line)
   }
   if (opts.length >= 2) {
     return { stem: stemLines.join('\n').trim(), options: opts }
@@ -103,7 +100,6 @@ function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
   const [busy, setBusy] = useState(false)
   const [eErr, setEErr] = useState<string | null>(null)
   const nType = normalizeType(q.type)
-  // 选项：优先用 options 字段；为空则从题干内嵌解析
   const inline = (q.options ?? []).length === 0 ? splitInlineOptions(q.content) : null
   const opts = (q.options ?? []).length > 0 ? q.options : (inline?.options ?? [])
   const stem = inline ? inline.stem : q.content
@@ -177,45 +173,77 @@ function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
   }
 
   return (
-    <div className="q-card">
-      <div className="q-head">
-        <span onClick={() => setOpen((v) => !v)} style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, cursor: 'pointer' }}>
-          <span className="q-type">{TYPE_LABEL[q.type] ?? TYPE_LABEL[nType] ?? q.type}</span>
-          <span className="q-diff">难度 {q.difficulty}</span>
-          <span className="q-preview">{stem.replace(/[$\\]/g, '').slice(0, 40)}</span>
-          <span className="q-caret">{open ? '▾' : '▸'}</span>
+    <div className="mb-2 rounded-lg border border-input bg-card">
+      <div className="flex items-center gap-2 p-2">
+        <span
+          onClick={() => setOpen((v) => !v)}
+          className="flex flex-1 cursor-pointer items-center gap-2 overflow-hidden"
+        >
+          <Badge variant="secondary" className="shrink-0">
+            {TYPE_LABEL[q.type] ?? TYPE_LABEL[nType] ?? q.type}
+          </Badge>
+          <span className="shrink-0 text-xs text-muted-foreground">难度 {q.difficulty}</span>
+          <span className="flex-1 truncate text-xs text-muted-foreground">
+            {stem.replace(/[$\\]/g, '').slice(0, 40)}
+          </span>
+          <span className="shrink-0 text-xs text-muted-foreground">{open ? '▾' : '▸'}</span>
         </span>
-        <button className="q-mini-btn" onClick={() => { setEditing((v) => !v); setOpen(true) }}>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-7 px-2 text-xs"
+          onClick={() => {
+            setEditing((v) => !v)
+            setOpen(true)
+          }}
+        >
           {editing ? '取消' : '编辑'}
-        </button>
-        <button className="q-mini-btn" onClick={() => void del()}>删除</button>
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-7 px-2 text-xs text-destructive"
+          onClick={() => void del()}
+        >
+          删除
+        </Button>
       </div>
       {editing ? (
-        <div className="q-body">
-          <label className="editor-label">题干（Markdown，支持公式）</label>
-          <textarea className="editor-textarea" value={eContent} onChange={(e) => setEContent(e.target.value)} rows={4} disabled={busy} />
-          <label className="editor-label">选项（每行一个，仅选择题；非选择题留空）</label>
-          <textarea className="editor-textarea" value={eOptions} onChange={(e) => setEOptions(e.target.value)} rows={4} placeholder={'选项A的内容\n选项B的内容\n选项C的内容\n选项D的内容'} disabled={busy} />
-          <label className="editor-label">答案（选择题填选项字母，如 A 或 ABC）</label>
-          <textarea className="editor-textarea" value={eAnswer} onChange={(e) => setEAnswer(e.target.value)} rows={2} disabled={busy} />
-          <label className="editor-label">解析</label>
-          <textarea className="editor-textarea" value={eAnalysis} onChange={(e) => setEAnalysis(e.target.value)} rows={4} disabled={busy} />
-          <label className="editor-label">错因预判（答错大概率是什么误区）</label>
-          <textarea className="editor-textarea" value={eDiagnosis} onChange={(e) => setEDiagnosis(e.target.value)} rows={2} disabled={busy} />
-          <label className="editor-label">易错点提醒</label>
-          <textarea className="editor-textarea" value={ePitfall} onChange={(e) => setEPitfall(e.target.value)} rows={2} disabled={busy} />
-          <label className="editor-label">难度</label>
-          <input type="number" min={1} max={5} value={eDiff} onChange={(e) => setEDiff(Number(e.target.value))} disabled={busy} />
-          {eErr && <div className="error">{eErr}</div>}
-          <div className="editor-actions">
-            <button onClick={() => void saveEdit()} disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+        <div className="flex flex-col gap-2 border-t border-input p-3">
+          <label className="text-xs text-muted-foreground">题干（Markdown，支持公式）</label>
+          <Textarea value={eContent} onChange={(e) => setEContent(e.target.value)} rows={4} disabled={busy} />
+          <label className="text-xs text-muted-foreground">选项（每行一个，仅选择题；非选择题留空）</label>
+          <Textarea value={eOptions} onChange={(e) => setEOptions(e.target.value)} rows={4} placeholder={'选项A的内容\n选项B的内容\n选项C的内容\n选项D的内容'} disabled={busy} />
+          <label className="text-xs text-muted-foreground">答案（选择题填选项字母，如 A 或 ABC）</label>
+          <Textarea value={eAnswer} onChange={(e) => setEAnswer(e.target.value)} rows={2} disabled={busy} />
+          <label className="text-xs text-muted-foreground">解析</label>
+          <Textarea value={eAnalysis} onChange={(e) => setEAnalysis(e.target.value)} rows={4} disabled={busy} />
+          <label className="text-xs text-muted-foreground">错因预判（答错大概率是什么误区）</label>
+          <Textarea value={eDiagnosis} onChange={(e) => setEDiagnosis(e.target.value)} rows={2} disabled={busy} />
+          <label className="text-xs text-muted-foreground">易错点提醒</label>
+          <Textarea value={ePitfall} onChange={(e) => setEPitfall(e.target.value)} rows={2} disabled={busy} />
+          <label className="text-xs text-muted-foreground">难度</label>
+          <Input
+            type="number"
+            min={1}
+            max={5}
+            value={eDiff}
+            onChange={(e) => setEDiff(Number(e.target.value))}
+            disabled={busy}
+            className="w-24"
+          />
+          {eErr && <div className="text-xs text-destructive">{eErr}</div>}
+          <div className="flex justify-end">
+            <Button size="sm" onClick={() => void saveEdit()} disabled={busy}>
+              {busy ? '保存中…' : '保存'}
+            </Button>
           </div>
         </div>
       ) : open && (
-        <div className="q-body">
+        <div className="flex flex-col gap-3 border-t border-input p-3">
           <MarkdownView content={stem} />
           {isChoice && (
-            <div className="q-options">
+            <div className="flex flex-col gap-1.5">
               {opts.map((opt, i) => {
                 const letter = LETTERS[i] ?? String(i + 1)
                 const on = picked.has(letter)
@@ -223,12 +251,15 @@ function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
                   <button
                     key={i}
                     type="button"
-                    className={`q-option${on ? ' on' : ''}`}
+                    className={cn(
+                      'flex items-start gap-2 rounded-md border border-input px-2 py-1.5 text-left text-sm hover:bg-accent disabled:opacity-70',
+                      on && 'border-primary bg-primary/10',
+                    )}
                     onClick={() => togglePick(letter)}
                     disabled={graded}
                   >
-                    <span className="q-option-letter">{letter}</span>
-                    <span className="q-option-text">
+                    <span className="shrink-0 font-medium">{letter}</span>
+                    <span className="flex-1">
                       <MarkdownView content={opt} />
                     </span>
                   </button>
@@ -237,42 +268,46 @@ function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
             </div>
           )}
           {autoGradable && (
-            <div className="q-answer-row">
+            <div className="flex gap-2">
               {!isChoice && (
-                <input
+                <Input
                   value={answer}
                   onChange={(e) => setAnswer(e.target.value)}
                   placeholder="作答后点批改"
                   disabled={graded}
+                  className="h-8 flex-1"
                 />
               )}
-              <button onClick={() => void submit()} disabled={graded || !answer.trim()}>
+              <Button size="sm" className="h-8" onClick={() => void submit()} disabled={graded || !answer.trim()}>
                 批改
-              </button>
+              </Button>
             </div>
           )}
-          {!autoGradable && (
-            <button onClick={() => setOpen(true) /* 展开即已显示答案 */} style={{ display: 'none' }} />
-          )}
-          {result && <div className="q-result">{result}</div>}
+          {result && <div className="text-sm">{result}</div>}
           {graded && result?.includes('错误') && q.diagnosis_hint && (
-            <div className="q-diagnosis">💡 可能的误区：{q.diagnosis_hint}</div>
-          )}
-          <details className="q-detail">
-            <summary>参考答案与解析</summary>
-            <div className="q-answer">
-              <strong>答案：</strong>
-              <MarkdownView content={q.answer || '（无）'} />
+            <div className="rounded border border-input bg-secondary px-2 py-1 text-xs">
+              💡 可能的误区：{q.diagnosis_hint}
             </div>
-            {q.analysis && (
-              <div className="q-analysis">
-                <strong>解析：</strong>
-                <MarkdownView content={q.analysis} />
+          )}
+          <details className="text-sm">
+            <summary className="cursor-pointer text-xs text-muted-foreground">参考答案与解析</summary>
+            <div className="mt-2 flex flex-col gap-2">
+              <div>
+                <strong className="text-sm">答案：</strong>
+                <MarkdownView content={q.answer || '（无）'} />
               </div>
-            )}
-            {q.pitfall && (
-              <div className="q-pitfall">⚠ 易错：{q.pitfall}</div>
-            )}
+              {q.analysis && (
+                <div>
+                  <strong className="text-sm">解析：</strong>
+                  <MarkdownView content={q.analysis} />
+                </div>
+              )}
+              {q.pitfall && (
+                <div className="rounded border border-input bg-secondary px-2 py-1 text-xs">
+                  ⚠ 易错：{q.pitfall}
+                </div>
+              )}
+            </div>
           </details>
         </div>
       )}
@@ -298,10 +333,10 @@ export function QuestionPanel({ knowledgeId }: { knowledgeId: string }) {
 
   if (!loaded) return null
   return (
-    <div className="q-panel">
-      <h3 className="q-panel-title">配套题目（{qs.length}）</h3>
+    <div className="mt-4">
+      <h3 className="mb-2 text-sm font-semibold">配套题目（{qs.length}）</h3>
       {qs.length === 0 ? (
-        <div className="placeholder">该知识点暂无配套题目</div>
+        <div className="text-sm text-muted-foreground">该知识点暂无配套题目</div>
       ) : (
         qs.map((q) => <QuestionCard key={q.question_id} q={q} onChanged={() => setReloadKey((k) => k + 1)} />)
       )}
