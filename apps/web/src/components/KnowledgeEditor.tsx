@@ -1,11 +1,18 @@
 // 知识点编辑器（模块1/3）：标题 + 内容（Markdown）内联编辑。
 // 保存走 PATCH /api/knowledge/:id，后端自动累加 edit_count（隐式审核标记）。
+// UI 使用 shadcn/ui + Tailwind（R2 迁移）。
 
 import { useEffect, useRef, useState } from 'react'
+import { ImagePlus } from 'lucide-react'
 import type { Knowledge, Tag } from '@atomkgraph/shared'
 import { api, uploadImage } from '../api.js'
+import { Button } from './ui/button.js'
+import { Input } from './ui/input.js'
+import { Textarea } from './ui/textarea.js'
+import { cn } from '../lib/utils.js'
 
 const TYPES = ['mechanism', 'derivation', 'fact', 'argument', 'skill']
+const LABEL = 'text-xs text-muted-foreground'
 
 export function KnowledgeEditor({
   knowledge,
@@ -91,14 +98,19 @@ export function KnowledgeEditor({
   }
 
   return (
-    <div className="editor">
-      <label className="editor-label">标题</label>
-      <input className="editor-input" value={title} onChange={(e) => setTitle(e.target.value)} disabled={busy} />
+    <div className="flex flex-col gap-2">
+      <label className={LABEL}>标题</label>
+      <Input className="h-8" value={title} onChange={(e) => setTitle(e.target.value)} disabled={busy} />
 
-      <div className="editor-row">
+      <div className="flex flex-wrap gap-3">
         <div>
-          <label className="editor-label">类型</label>
-          <select value={type} onChange={(e) => setType(e.target.value as never)} disabled>
+          <label className={LABEL}>类型</label>
+          <select
+            className="h-8 rounded-md border border-input bg-background px-2 text-sm disabled:opacity-50"
+            value={type}
+            onChange={(e) => setType(e.target.value as never)}
+            disabled
+          >
             {TYPES.map((t) => (
               <option key={t} value={t}>
                 {t}
@@ -107,22 +119,24 @@ export function KnowledgeEditor({
           </select>
         </div>
         <div>
-          <label className="editor-label">难度</label>
-          <input
+          <label className={LABEL}>难度</label>
+          <Input
             type="number"
             min={1}
             max={5}
+            className="h-8 w-20"
             value={difficulty}
             onChange={(e) => setDifficulty(Number(e.target.value))}
             disabled={busy}
           />
         </div>
         <div>
-          <label className="editor-label">权重</label>
-          <input
+          <label className={LABEL}>权重</label>
+          <Input
             type="number"
             step={0.1}
             min={0}
+            className="h-8 w-20"
             value={weight}
             onChange={(e) => setWeight(Number(e.target.value))}
             disabled={busy}
@@ -130,35 +144,47 @@ export function KnowledgeEditor({
         </div>
       </div>
 
-      <label className="editor-label">标签</label>
+      <label className={LABEL}>标签</label>
       {allTags.length === 0 ? (
-        <div className="editor-hint">暂无标签，可先在「标签」视图中创建</div>
+        <div className="text-xs text-muted-foreground">暂无标签，可先在「标签」视图中创建</div>
       ) : (
-        <div className="tag-picker">
-          {allTags.map((tg) => (
-            <label key={tg.tag_id} className={`tag-chip${tagIds.includes(tg.tag_id) ? ' on' : ''}`}>
-              <input
-                type="checkbox"
-                checked={tagIds.includes(tg.tag_id)}
-                onChange={() => toggleTag(tg.tag_id)}
-                disabled={busy}
-              />
-              #{tg.name}
-            </label>
-          ))}
+        <div className="flex flex-wrap gap-1.5">
+          {allTags.map((tg) => {
+            const on = tagIds.includes(tg.tag_id)
+            return (
+              <label
+                key={tg.tag_id}
+                className={cn(
+                  'flex cursor-pointer items-center gap-1 rounded-full border border-input px-2 py-0.5 text-xs',
+                  on && 'border-primary bg-primary/10',
+                )}
+              >
+                <input
+                  type="checkbox"
+                  checked={on}
+                  onChange={() => toggleTag(tg.tag_id)}
+                  disabled={busy}
+                />
+                #{tg.name}
+              </label>
+            )
+          })}
         </div>
       )}
 
-      <div className="editor-label-row">
-        <label className="editor-label">内容（Markdown，支持公式/图片）</label>
-        <button
+      <div className="flex items-center gap-2">
+        <label className={cn(LABEL, 'flex-1')}>内容（Markdown，支持公式/图片）</label>
+        <Button
           type="button"
-          className="img-insert-btn"
+          variant="outline"
+          size="sm"
+          className="h-7"
           onClick={() => fileRef.current?.click()}
           disabled={busy || uploading}
         >
+          <ImagePlus className="mr-1 h-3.5 w-3.5" />
           {uploading ? '上传中…' : '插入图片'}
-        </button>
+        </Button>
         <input
           ref={fileRef}
           type="file"
@@ -171,23 +197,23 @@ export function KnowledgeEditor({
           }}
         />
       </div>
-      <textarea
+      <Textarea
         ref={textareaRef}
-        className="editor-textarea"
+        className="min-h-[240px] resize-y font-mono text-sm"
         value={content}
         onChange={(e) => setContent(e.target.value)}
         rows={12}
         disabled={busy}
       />
 
-      {err && <div className="error">{err}</div>}
-      <div className="editor-actions">
-        <button onClick={() => void save()} disabled={busy}>
+      {err && <div className="text-sm text-destructive">{err}</div>}
+      <div className="flex justify-end gap-2">
+        <Button size="sm" onClick={() => void save()} disabled={busy}>
           {busy ? '保存中…' : '保存'}
-        </button>
-        <button onClick={onCancel} disabled={busy}>
+        </Button>
+        <Button size="sm" variant="outline" onClick={onCancel} disabled={busy}>
           取消
-        </button>
+        </Button>
       </div>
     </div>
   )

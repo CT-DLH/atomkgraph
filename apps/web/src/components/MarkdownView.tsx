@@ -4,6 +4,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import { Marked } from 'marked'
 import markedKatex from 'marked-katex-extension'
+import { Button } from './ui/button.js'
 
 const marked = new Marked(
   markedKatex({ throwOnError: false, output: 'html', nonStandard: true }),
@@ -79,15 +80,22 @@ export function MarkdownView({ content, mode = 'read' }: { content: string; mode
 
   return (
     <div className="markdown-wrap">
-      {mode === 'cloze' && (
-        <div className="cloze-toolbar">
-          <button type="button" onClick={() => setAll(true)}>全部显示</button>
-          <button type="button" onClick={() => setAll(false)}>全部隐藏</button>
-        </div>
-      )}
-      {mode === 'flip' && (
-        <div className="cloze-toolbar">
-          <button type="button" onClick={() => setFlipRevealed(false)}>收回</button>
+      {(mode === 'cloze' || mode === 'flip') && (
+        <div className="mb-2 flex gap-2">
+          {mode === 'cloze' ? (
+            <>
+              <Button variant="outline" size="sm" className="h-7" type="button" onClick={() => setAll(true)}>
+                全部显示
+              </Button>
+              <Button variant="outline" size="sm" className="h-7" type="button" onClick={() => setAll(false)}>
+                全部隐藏
+              </Button>
+            </>
+          ) : (
+            <Button variant="outline" size="sm" className="h-7" type="button" onClick={() => setFlipRevealed(false)}>
+              收回
+            </Button>
+          )}
         </div>
       )}
       <div

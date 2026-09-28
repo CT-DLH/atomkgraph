@@ -1,8 +1,13 @@
 // 导入/对话构建面板（计划书模块1：对话式知识构建引擎）
 // 贴入 Markdown/主题文本 → 调 /api/import → 后端 AI 拆解为原子知识点树并入库。
+// UI 使用 shadcn/ui + Tailwind（R2 迁移）。
 
 import { useState } from 'react'
+import { Loader2 } from 'lucide-react'
 import { api } from '../api.js'
+import { Button } from './ui/button.js'
+import { Textarea } from './ui/textarea.js'
+import { cn } from '../lib/utils.js'
 
 /** 导入面板：文本域 + 导入按钮 + 结果反馈。parentId 为空则建为顶级。 */
 export function ImportPanel({
@@ -39,25 +44,28 @@ export function ImportPanel({
   }
 
   return (
-    <div className="import-panel">
-      <div className="import-hint">
+    <div className="mb-2 flex flex-col gap-1.5 rounded-md border border-input p-2">
+      <div className="text-xs text-muted-foreground">
         {parentId ? `导入到「${parentTitle ?? parentId}」下` : '导入为顶级知识点'}
       </div>
-      <textarea
-        className="import-textarea"
+      <Textarea
+        className="min-h-[120px] resize-y font-mono text-xs"
         value={text}
         onChange={(e) => setText(e.target.value)}
         placeholder="粘贴 Markdown / 教材文本，AI 将自动拆解为原子知识点树…"
         rows={6}
         disabled={busy}
       />
-      <div className="import-actions">
-        <button onClick={() => void onImport()} disabled={busy || !text.trim()}>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" className="h-7" onClick={() => void onImport()} disabled={busy || !text.trim()}>
+          {busy && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}
           {busy ? '拆解导入中…' : '导入拆解'}
-        </button>
-        <span className="import-note">单次上限 200 个原子点；需后端已配置 LLM API key</span>
+        </Button>
+        <span className="text-[11px] text-muted-foreground">单次上限 200 个原子点；需后端已配置 LLM API key</span>
       </div>
-      {msg && <div className={isError ? 'error' : 'feedback'}>{msg}</div>}
+      {msg && (
+        <div className={cn('text-xs', isError ? 'text-destructive' : 'text-muted-foreground')}>{msg}</div>
+      )}
     </div>
   )
 }

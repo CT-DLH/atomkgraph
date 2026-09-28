@@ -1,8 +1,10 @@
 // 历史版本面板（knowledge_revision）：列出编辑快照，支持回滚。
-// 薄客户端：经 api.ts 调后端。
+// 薄客户端：经 api.ts 调后端。UI 使用 shadcn/ui + Tailwind（R2 迁移）。
 
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api.js'
+import { Button } from './ui/button.js'
+import { Badge } from './ui/badge.js'
 
 interface Revision {
   revision_id: string
@@ -58,23 +60,31 @@ export function RevisionPanel({
   }
 
   return (
-    <div className="revision-panel">
-      <h4>历史版本</h4>
-      {err && <div className="error">{err}</div>}
+    <div className="mt-4 border-t border-input pt-3">
+      <h4 className="mb-2 text-sm font-semibold">历史版本</h4>
+      {err && <div className="mb-2 text-sm text-destructive">{err}</div>}
       {revs.length === 0 && !err ? (
-        <div className="empty">暂无历史版本（编辑一次后即产生）</div>
+        <div className="text-sm text-muted-foreground">暂无历史版本（编辑一次后即产生）</div>
       ) : (
-        <div className="revision-list">
+        <div className="flex flex-col gap-1.5">
           {revs.map((r) => (
-            <div key={r.revision_id} className="revision-item">
-              <div className="revision-meta">
-                <span className="revision-title">{snapTitle(r.snapshot)}</span>
-                <span className="revision-note">{r.change_note || '编辑'}</span>
-                <span className="revision-time">{new Date(r.create_time).toLocaleString()}</span>
-              </div>
-              <button disabled={busy} onClick={() => void onRollback(r.revision_id)}>
+            <div key={r.revision_id} className="flex items-center gap-2 rounded-md border border-input px-2.5 py-1.5">
+              <span className="min-w-0 flex-1 truncate text-sm">{snapTitle(r.snapshot)}</span>
+              <Badge variant="secondary" className="shrink-0 text-[11px]">
+                {r.change_note || '编辑'}
+              </Badge>
+              <span className="shrink-0 text-[11px] text-muted-foreground">
+                {new Date(r.create_time).toLocaleString()}
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 shrink-0"
+                disabled={busy}
+                onClick={() => void onRollback(r.revision_id)}
+              >
                 回滚
-              </button>
+              </Button>
             </div>
           ))}
         </div>

@@ -12,6 +12,14 @@ const tests = [
   'test-question-link.ts',
   'test-question-search.ts',
   'test-draft.ts',
+  'test-mastery.ts',
+  'test-db.ts',
+  'test-graph-engine.ts',
+  'test-tag-vnodes.ts',
+  // R5 阅读计数 / R4 AI 学生评论 / R3 分区层
+  'test-read.ts',
+  'test-comment.ts',
+  'test-partition.ts',
 ]
 
 let failed = 0
