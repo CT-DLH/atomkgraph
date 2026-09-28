@@ -267,3 +267,69 @@ R6 分两子任务完成：
 - **真实库验证**：schema v5，33 题回填 34 关联；真实 embedding 重建 33 题索引成功，语义搜题精准命中信号题（distance 1.11）
 
 **注意**：mock embedding 的 L2 距离尺度（最大 √2≈1.414）与真实模型不同，测试需传宽松阈值（1.5）验证关联逻辑；生产默认 0.6 需按真实 embedding 调参。
+
+---
+
+## 三.8、R2/R3/R4/R5 四线并行（2026-09-29）
+
+本轮按用户指定顺序：**先 R5 + R4（小、独立、不碰布局）→ 再 R2 剩余组件 → 最后 R3 分区层（打地基、视觉零变化）**。schema v6 → **v8**（R5 与 R4 一次迁移完成，避免两次 bump）。
+
+### R5 阅读计数
+
+- **schema v7**：`knowledge` 表加 `read_count INTEGER NOT NULL DEFAULT 0`、`last_read_at TEXT`、`read_duration_sec INTEGER NOT NULL DEFAULT 0`；`connection.ts` 用 `addColumn` 幂等迁移
+- **repo**：`KnowledgeRepository.markRead(id, at, durationSec)`（无条件 +1、刷新时间、累加时长）、`addReadDuration(id, durationSec)`（只累加）
+- **service**：`KnowledgeService.recordRead(id, {durationSec, now})` 做**冷却判断**（`READ_COOLDOWN_MS = 3600_000`）—— 冷却内走 `addReadDuration` 且 `counted: false`，冷却外走 `markRead`。**策略在 service、持久化在 repo** 的分层刻意保留
+- **掌握度**：`MasteryWeights` 加 `reading`；默认权重 **50/30/20 → 45/25/18/12**（正确率/SM-2/投入/阅读）；新增 `readingFactor(readCount, readDurationSec)` = `0.5×min(count,5)/5 + 0.5×min(sec,1800)/1800`，`count ≤ 0` 返回 0；**退化分支（无作答记录）保持纯 SM-2，不引入阅读维度**（不改变旧节点行为）
+- **HTTP/MCP**：`POST /api/knowledge/:id/read`、`akg_record_read`
+- **Web**：`App.tsx` 按 `selected.knowledge_id` 起 1s 计时器（进入即乐观 +1 并 `recordRead`，离开 cleanup 上报秒数）；meta 行加「阅读：N 次」（tooltip 显示 last_read_at）与「编辑时间：fmtTime(update_time)」
+- **测试**：`scripts/test-read.ts` **27/27**
+
+### R4 AI 学生评论
+
+- **schema v8**：`comment` 表（comment_id / target_type / target_id / role / persona / content / suggestion / status / source / model / create_time）+ 2 索引
+- **提示词**：`llm/comment-prompt.ts` —— `STUDENT_PERSONAS` **预设固定 5 角色**（基础薄弱的小白 / 爱钻牛角尖的同学 / 跳步质疑者 / 爱类比的同学 / 应试型学生）、`COMMENT_SYSTEM_PROMPT`、`buildCommentUserPrompt`、`parseCommentResponse`（剥 ``` 围栏 → JSON.parse → **失败兜底为纯文本**，不丢内容）
+- **service**：`CommentService` 注入 `CriticFn`（与 SplitFn/ExplainFn/EmbeddingFn 同一套可测试思路）。六个关键决策：**预设角色**、**手动触发**、**只给建议不改 content**、**知识点+题目都要**、**每角色一次独立 LLM 调用（不共享上下文，避免污染）**
+- **HTTP/MCP**：6 端点 + 5 工具；knowledge/question 的 DELETE 都挂了 `comments.removeByTarget` 级联清理
+- **Web**：`CommentPanel.tsx`（待处理/全部 Tab、让 AI 挑刺、采纳/忽略/重开/复制建议/删除），props `{targetType, targetId, onAdopt}`；`QuestionPanel` 卡片头加「学生提问」开关 + 角标（`api.commentCount`）
+- **测试**：`scripts/test-comment.ts` **37/37**（mock CriticFn）
+
+### R2 剩余 8 组件迁移 + 死 CSS 清理
+
+- 迁移：Dashboard / ImportPanel / KnowledgeEditor / MarkdownView / PathFinder / ReviewPanel / RevisionPanel（+ 本轮连带确认 CommentPanel/QuestionPanel/DraftPanel/TagPanel/Sidebar 均已迁完）= **13 个业务组件全量迁移**；**GraphView 有意跳过**（Canvas 2D 手绘，迁移无收益）
+- `MarkdownView`：只迁工具栏按钮（`cloze-toolbar` → `Button variant="outline"`），**`.markdown/.cloze/.flip-*` 通通保留**——它们渲染的是 Markdown **输出内容**，不是 UI 外壳
+- **死 CSS 清理**：`styles.css` 删 ~330 行（`.import-*`、`.q-card/.q-head/.q-body/.q-option*`、`.editor*`、`.dashboard/.stat-*/.hist*/.chapter-*/.progress-*`、`.review-*`、`.revision-*`、`.path-*`、`.tag-picker`、`.cloze-toolbar` 等）；**产物 63.00 kB → 57.51 kB（-5.49 kB）**
+- 注意：需求文档里「`.q-panel/.q-mini-btn/.editor-*` 被复用须保留」是**迁移前**的旧结论；迁移后 grep 证实全部零引用，已一并删除
+- 保留项（有意）：`.markdown*` 全族、`.tree/.node-row/.caret/.title/.badge`、`.detail/.meta/.content/.error`、`.graph-*` 布局类、`.tag-tree/.tag-row/.tag-chip/.detail-tags`
+
+### R3 分区层（地基层，视觉零变化）
+
+- **新增 `packages/graph-engine/src/partition.ts`**：`buildParentMap` / `highestAncestor`（沿 parent 链回溯 + 访问集环检测）/ `assignPartitions`（返回 `{partitions, of}`，按成员数降序 + 算质心）/ `partitionOf` / `subgroupByParent`
+- **改造 `lod.ts`**：`clusterNodes(nodes, zoom, arg: number | ClusterOptions)` —— 第 3 参**双形态**保证向后兼容；带分区时网格 key 从 `gx,gy` 变为 `gx,gy@分区id`，簇标签变 `数学 · 12 项`。另加便捷入口 `clusterNodesByPartition` / `partitionMap`
+- **`GraphView.tsx`**：`assignPartitions(visible)` → `clusterNodes(visible, zoom, {partitionOf, partitions})`；不传分区时行为与旧版**逐字节一致**
+- **对抗性测试证明边界**：两个学科的 6 个节点塞进**同一网格** → 旧版聚成 1 个混合簇、新版分裂 2 个纯分区簇，并有专门断言「无任何簇跨分区」
+- **测试**：`scripts/test-partition.ts` **31/31**
+
+### 回归与文档
+
+- `scripts/run-r6-regression.mjs` 从 10 套件扩到 **17 套件**（补 test-mastery / test-db / test-graph-engine / test-tag-vnodes / test-read / test-comment / test-partition）→ **全绿**
+- 顺带修的旧断言：`test-mastery.ts` 综合期望 68 → **60**（权重变了）；`test-db.ts` 硬编码 `schema_version === '1'` → 改为断言 `SCHEMA_VERSION`（这条 TODO 在文档里挂很久了，终于清掉）；4 个 `Knowledge` 字面量补 `read_count/last_read_at/read_duration_sec`
+- 文档：`docs/13-功能需求.md`（R2/R4/R5 → ✅、R3 → 地基层完成 + 待续清单）、`docs/08-实现现状.md`（schema v8 / MCP 42 工具 / HTTP 60 端点 / 13 组件 / 26 测试脚本）、`apps/mcp/SKILL.md`（工具数 36 → **42**，补 R4/R5 工具表）
+
+### 规模指标（更新后）
+
+| 指标 | 数值 |
+|---|---|
+| Schema 版本 | v8 |
+| MCP 工具 | 42 |
+| HTTP 端点 | 60 |
+| Web 组件 | 13（全部 shadcn/Tailwind）|
+| CSS 产物 | 57.51 kB（清理前 63.00 kB）|
+| 回归套件 | 17（全绿）|
+
+### R3 待续（视觉增强层，本轮**刻意未做**）
+
+分区外框/底色、缩放聚合动画、块级重排（「拆迁」触发）、「撑开」兜底、节点尺寸随缩放连续插值。
+
+**踩坑记录**：
+- 一次 `Edit` 误把 `routes.ts` 的 `POST /api/relations` 整个 handler 连带替换掉（我的 old_string 恰好跨过了它），及时发现并在同一次编辑里补回。**教训：改 `routes.ts` 这种长文件时，old_string 只取目标块，不要把相邻路由当上下文一起圈进去**
+- `test-partition.ts` 里 `N(id, parentId, x, y, title?)` 是 5 参签名，环状 fixture 写成了 2 参 → TS2554

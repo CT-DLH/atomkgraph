@@ -13,6 +13,7 @@ import { TagPanel } from './components/TagPanel.js'
 import { RevisionPanel } from './components/RevisionPanel.js'
 import { PathFinder } from './components/PathFinder.js'
 import { DraftPanel } from './components/DraftPanel.js'
+import { CommentPanel } from './components/CommentPanel.js'
 import { applyTheme, getInitialTheme, type Theme } from './theme.js'
 import { getLang, setLang, translate, type Lang } from './i18n.js'
 import type { Knowledge, Tag } from '@atomkgraph/shared'
@@ -42,7 +43,68 @@ function saveUi(s: UiState): void {
   }
 }
 
+/**
+ * 恢复上次会话：优先 URL 查询参数（可分享、刷新最可靠），否则回退到 localStorage。
+ * 读取后立即把 query 清掉（replaceState），避免 URL 一直挂着陈旧 id。
+ */
+function readSession(): { mode?: ViewMode; selectedId?: string | null } {
+  const out: { mode?: ViewMode; selectedId?: string | null } = {}
+  try {
+    const q = new URLSearchParams(window.location.search)
+    const m = q.get('view')
+    const nid = q.get('node')
+    const MODES = ['tree', 'graph', 'dashboard', 'review', 'tags', 'path', 'drafts']
+    if (m && MODES.includes(m)) out.mode = m as ViewMode
+    if (nid) out.selectedId = nid
+    if (m || nid) {
+      q.delete('view')
+      q.delete('node')
+      const rest = q.toString()
+      window.history.replaceState(null, '', window.location.pathname + (rest ? `?${rest}` : ''))
+    }
+  } catch {
+    /* 忽略：URL 不可用时走 localStorage */
+  }
+  return out
+}
+
+/** 时间展示（YYYY-MM-DD HH:mm）。 */
+function fmtTime(iso: string | null): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return '—'
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+/** 递归在树里按 id 找知识点（返回「命中节点到根」的祖先链，用于自动展开侧栏）。 */
+function findInTree(
+  nodes: TreeNode[],
+  id: string,
+  path: TreeNode[] = [],
+): { knowledge: Knowledge; path: string[] } | null {
+  for (const n of nodes) {
+    const next = [...path, n]
+    if (n.knowledge.knowledge_id === id) {
+      // path 里是祖先（不含自身）；自身由其展开显示，故取 path 的 id 即可
+      return { knowledge: n.knowledge, path: path.map((p) => p.knowledge.knowledge_id) }
+    }
+    const c = findInTree(n.children, id, next)
+    if (c) return c
+  }
+  return null
+}
+
 export function App() {
+  // 会话恢复快照：URL query 优先，其次 localStorage（组件挂载时只算一次）
+  const [session] = useState(() => {
+    const url = readSession()
+    const ui = loadUi()
+    return {
+      mode: url.mode ?? ui.mode,
+      selectedId: url.selectedId !== undefined ? url.selectedId : (ui.selectedId ?? null),
+    }
+  })
   const [tree, setTree] = useState<TreeNode[]>([])
   const [error, setError] = useState<string | null>(null)
   const [selected, setSelected] = useState<Knowledge | null>(null)
@@ -50,7 +112,7 @@ export function App() {
   const [newTitle, setNewTitle] = useState('')
   const [feedback, setFeedback] = useState<string | null>(null)
   const [showImport, setShowImport] = useState(() => loadUi().showImport ?? false)
-  const [mode, setMode] = useState<ViewMode>(() => loadUi().mode ?? 'tree')
+  const [mode, setMode] = useState<ViewMode>(() => session.mode ?? 'tree')
   const [collapsed, setCollapsed] = useState<boolean>(() => getInitialCollapsed())
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => getInitialWidth())
   const [allTags, setAllTags] = useState<Tag[]>([])
@@ -61,6 +123,11 @@ export function App() {
   const [showHistory, setShowHistory] = useState(() => loadUi().showHistory ?? false)
   const [showTagLayer, setShowTagLayer] = useState(() => loadUi().showTagLayer ?? false)
   const [readMode, setReadMode] = useState<'read' | 'cloze' | 'flip'>(() => loadUi().readMode ?? 'read')
+  // 会话恢复时需要自动展开的祖先路径（否则节点在折叠的分支里，用户看不到选中态）
+  const [expandPath, setExpandPath] = useState<string[]>([])
+  // 待恢复的节点 id 与「恢复流程是否已结束」——等树加载完再真正选中（见下方 effect）
+  const [pendingRestore, setPendingRestore] = useState<string | null>(null)
+  const [restoreDone, setRestoreDone] = useState(false)
   const t = (key: string, params?: Record<string, string>) => translate(lang, key, params)
 
   const toggleLang = () => {
@@ -103,11 +170,14 @@ export function App() {
     applyTheme(theme)
   }, [theme])
 
-  // UI 状态持久化：上述状态变化时写入 localStorage
+  // UI 状态持久化：上述状态变化时写入 localStorage。
+  // 注意 selected 为 null 时**不覆盖**已有 selectedId —— 否则刷新瞬间（selected 尚未恢复）
+  // 或在图谱/仪表盘等视图下会把上次打开的节点抹掉。
   useEffect(() => {
+    const prev = loadUi()
     saveUi({
       mode,
-      selectedId: selected?.knowledge_id ?? null,
+      selectedId: selected ? selected.knowledge_id : (prev.selectedId ?? null),
       readMode,
       showTagLayer,
       showHistory,
@@ -115,36 +185,95 @@ export function App() {
     })
   }, [mode, selected, readMode, showTagLayer, showHistory, showImport])
 
+  // 把当前视图与节点同步到 URL（replace，不污染历史）：
+  // 刷新 / 收藏 / 分享链接都能直接回到同一节点与视图。
+  useEffect(() => {
+    try {
+      const q = new URLSearchParams()
+      if (mode !== 'tree') q.set('view', mode)
+      if (selected) q.set('node', selected.knowledge_id)
+      const s = q.toString()
+      window.history.replaceState(null, '', window.location.pathname + (s ? `?${s}` : ''))
+    } catch {
+      /* ignore */
+    }
+  }, [mode, selected?.knowledge_id])
+
   useEffect(() => {
     void reload()
   }, [reload])
 
-  // 首次加载树后，恢复上次选中的知识点
+  /**
+   * 恢复上次打开的节点（启动 / 刷新后）。
+   *
+   * **不在挂载时就 setSelected**：先只记下待恢复的 id 与祖先展开路径，真正选中交给
+   * 下面的「树加载后」effect。原因是挂载瞬间 `tree` 还是空数组，一旦先 setSelected，
+   * 树加载完后就无法再用 `selected` 是否为空来判断「该不该走 detail 拿最新 content」，
+   * 只能跳过 detail、用树里的精简对象，导致内容显示不全。
+   *
+   * 拿不到候选 id 时直接标记完成，避免白等。
+   */
   useEffect(() => {
-    if (selected || tree.length === 0) return
-    const sid = loadUi().selectedId
-    if (!sid) return
-    const find = (nodes: TreeNode[]): Knowledge | null => {
-      for (const n of nodes) {
-        if (n.knowledge.knowledge_id === sid) return n.knowledge
-        const c = find(n.children)
-        if (c) return c
-      }
-      return null
+    if (session.selectedId) setPendingRestore(session.selectedId)
+    else setRestoreDone(true)
+  }, [session])
+
+  /**
+   * 树就绪后执行恢复：
+   * - 命中 → 选中 + 记下祖先展开路径 + 用 detail 换最新 content（失败则用树里的兜底）
+   * - 未命中（已被软删）→ 用 detail 兜底试一次；仍失败则清空记录，避免每次启动白跑请求
+   * - 恢复前用户已手动选过节点 → 直接放弃恢复，不抢用户操作
+   */
+  useEffect(() => {
+    if (restoreDone || !pendingRestore || tree.length === 0) return
+    setRestoreDone(true)
+    if (selected) return // 用户抢先操作了，尊重用户
+    const sid = pendingRestore
+    const hit = findInTree(tree, sid)
+    if (hit) {
+      setSelected(hit.knowledge)
+      setExpandPath(hit.path)
+      void api.detail(sid).then((d) => setSelected(d.knowledge)).catch(() => undefined)
+      return
     }
-    const k = find(tree)
-    if (k) {
-      // 用 detail 取最新数据（树里的可能不含最新 content）
-      void api.detail(sid).then((d) => setSelected(d.knowledge)).catch(() => setSelected(k))
-    }
+    void api
+      .detail(sid)
+      .then((d) => setSelected(d.knowledge))
+      .catch(() => {
+        const prev = loadUi()
+        saveUi({ ...prev, selectedId: null })
+      })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tree])
+  }, [tree, restoreDone, pendingRestore])
 
   // 进入图谱视图时加载图谱数据（showTagLayer 控制是否叠加标签虚拟节点）
   useEffect(() => {
     if (mode !== 'graph') return
     void api.graph(showTagLayer).then(setGraph).catch((e) => setError((e as Error).message))
   }, [mode, showTagLayer])
+
+  // R5 阅读计数：打开知识点详情即计时并在进入时报数；离开/切换时回传停留秒数。
+  // 每秒累加本地计时，卸载或切换知识点时上报（后端有每小时冷却防刷）。
+  useEffect(() => {
+    const id = selected?.knowledge_id
+    if (!id) return
+    let seconds = 0
+    void api.recordRead(id).then((r) => {
+      // 回填后端最新计数（本地乐观更新）
+      setSelected((cur) =>
+        cur && cur.knowledge_id === id
+          ? { ...cur, read_count: r.read_count, last_read_at: r.last_read_at, read_duration_sec: r.read_duration_sec }
+          : cur,
+      )
+    }).catch(() => undefined)
+    const timer = window.setInterval(() => {
+      seconds += 1
+    }, 1000)
+    return () => {
+      window.clearInterval(timer)
+      if (seconds > 0) void api.recordRead(id, seconds).catch(() => undefined)
+    }
+  }, [selected?.knowledge_id])
 
   const onCreate = async () => {
     const title = newTitle.trim()
@@ -176,8 +305,10 @@ export function App() {
         setMode={setMode}
         tree={tree}
         selected={selected}
+        expandPath={expandPath}
         onSelect={(k) => {
           setSelected(k)
+          setExpandPath([])
           setEditing(false)
           setShowHistory(false)
           setReadMode('read')
@@ -295,6 +426,10 @@ export function App() {
               <span>难度：{selected.difficulty}</span>
               <span>编辑次数：{selected.edit_count}</span>
               <span>聚合掌握度：{progress[selected.knowledge_id] ?? 0}</span>
+              <span title={selected.last_read_at ? `最近阅读：${new Date(selected.last_read_at).toLocaleString()}` : '尚未阅读'}>
+                阅读：{selected.read_count} 次
+              </span>
+              <span>编辑时间：{fmtTime(selected.update_time)}</span>
             </div>
             {selected.tag_ids.length > 0 && (
               <div className="detail-tags">
@@ -333,6 +468,11 @@ export function App() {
             </div>
             {feedback && <div className="feedback">{feedback}</div>}
             <QuestionPanel knowledgeId={selected.knowledge_id} />
+            <CommentPanel
+              targetType="knowledge"
+              targetId={selected.knowledge_id}
+              onAdopt={() => setEditing(true)}
+            />
             {showHistory && (
               <RevisionPanel
                 knowledgeId={selected.knowledge_id}

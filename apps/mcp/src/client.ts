@@ -54,6 +54,13 @@ export const api = {
     request<Record<string, unknown>>('PATCH', `/api/knowledge/${encodeURIComponent(id)}`, patch),
   deleteKnowledge: (id: string) =>
     request<{ ok: boolean }>('DELETE', `/api/knowledge/${encodeURIComponent(id)}`),
+  /** R5：记录一次阅读（打开详情页计入，每小时冷却一次）。 */
+  recordRead: (id: string, durationSec?: number) =>
+    request<{ knowledge_id: string; counted: boolean; read_count: number; last_read_at: string | null; read_duration_sec: number }>(
+      'POST',
+      `/api/knowledge/${encodeURIComponent(id)}/read`,
+      durationSec != null ? { durationSec } : {},
+    ),
 
   // 答题 / 复习
   answer: (id: string, payload: { grade: number; questionId?: string; duration?: number }) =>
@@ -150,6 +157,26 @@ export const api = {
       `/api/drafts/${encodeURIComponent(id)}/process`,
       payload,
     ),
+
+  // 评论区（R4）：AI 模拟学生挑刺
+  comments: (targetType: 'knowledge' | 'question', targetId: string, status?: string) =>
+    request<unknown[]>(
+      'GET',
+      `/api/comments?target_type=${targetType}&target_id=${encodeURIComponent(targetId)}${status ? `&status=${status}` : ''}`,
+    ),
+  commentCount: (targetType: 'knowledge' | 'question', targetId: string) =>
+    request<{ open: number; total: number }>(
+      'GET',
+      `/api/comments/count?target_type=${targetType}&target_id=${encodeURIComponent(targetId)}`,
+    ),
+  addComment: (payload: Record<string, unknown>) =>
+    request<Record<string, unknown>>('POST', '/api/comments', payload),
+  generateComments: (payload: Record<string, unknown>) =>
+    request<Record<string, unknown>>('POST', '/api/comments/generate', payload),
+  updateComment: (id: string, patch: Record<string, unknown>) =>
+    request<Record<string, unknown>>('PATCH', `/api/comments/${encodeURIComponent(id)}`, patch),
+  deleteComment: (id: string) =>
+    request<{ ok: boolean }>('DELETE', `/api/comments/${encodeURIComponent(id)}`),
 }
 
 export type Api = typeof api

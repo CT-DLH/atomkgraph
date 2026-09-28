@@ -447,6 +447,93 @@ export const TOOLS: ToolDef[] = [
     },
     handler: (a) => api.deleteDraft(a.draft_id as string),
   },
+  {
+    name: 'akg_record_read',
+    description:
+      '阅读计数（R5）：记录一次知识点阅读。打开详情页即计入（每小时冷却一次，防刷）；可选回传本次停留秒数（始终累加）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        knowledge_id: str('知识点 ID（必填）'),
+        duration_sec: { type: 'number', description: '可选，本次停留秒数' },
+      },
+      required: ['knowledge_id'],
+    },
+    handler: (a) => api.recordRead(a.knowledge_id as string, a.duration_sec as number | undefined),
+  },
+  {
+    name: 'akg_comment_list',
+    description:
+      '评论区（R4）：列出某知识点或题目的模拟学生评论。status 可选 open（待处理）/ adopted（已采纳）/ dismissed（已忽略）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target_type: { type: 'string', enum: ['knowledge', 'question'], description: '目标类型' },
+        target_id: str('目标 ID（知识点或题目）'),
+        status: { type: 'string', enum: ['open', 'adopted', 'dismissed'], description: '可选状态过滤' },
+      },
+      required: ['target_type', 'target_id'],
+    },
+    handler: (a) =>
+      api.comments(a.target_type as 'knowledge' | 'question', a.target_id as string, a.status as string | undefined),
+  },
+  {
+    name: 'akg_comment_generate',
+    description:
+      '评论区（R4）：让 AI 扮演若干学生角色，对某知识点/题目提问挑刺，暴露讲解不足。只生成「评论 + 优化建议」，不自动修改 content。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target_type: { type: 'string', enum: ['knowledge', 'question'], description: '目标类型' },
+        target_id: str('目标 ID（知识点或题目）'),
+        count: { type: 'number', description: '生成几条（默认 3，最多 5 个预设角色）' },
+      },
+      required: ['target_type', 'target_id'],
+    },
+    handler: (a) => api.generateComments(a),
+  },
+  {
+    name: 'akg_comment_add',
+    description: '评论区（R4）：人工新增一条评论（source=manual，预留真人社区）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target_type: { type: 'string', enum: ['knowledge', 'question'] },
+        target_id: str('目标 ID'),
+        content: str('评论正文（必填）'),
+        role: str('角色名（可选，默认「我」）'),
+        suggestion: str('优化建议（可选）'),
+      },
+      required: ['target_type', 'target_id', 'content'],
+    },
+    handler: (a) => api.addComment(a),
+  },
+  {
+    name: 'akg_comment_update',
+    description:
+      '评论区（R4）：更新评论。「采纳建议」= 把 status 置为 adopted（不自动改 content，改动仍走 akg_update_knowledge 以留存历史版本）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        comment_id: str('评论 ID（必填）'),
+        status: { type: 'string', enum: ['open', 'adopted', 'dismissed'], description: '新状态' },
+        content: str('修正后的评论正文'),
+        suggestion: str('修正后的建议'),
+      },
+      required: ['comment_id'],
+    },
+    handler: ({ comment_id, ...patch }) => api.updateComment(comment_id as string, patch),
+  },
+  {
+    name: 'akg_comment_delete',
+    description: '评论区（R4）：删除一条评论。',
+    inputSchema: {
+      type: 'object',
+      properties: { comment_id: str('评论 ID（必填）') },
+      required: ['comment_id'],
+    },
+    handler: (a) => api.deleteComment(a.comment_id as string),
+  },
 ]
 
 /** 构建 MCP 服务器实例（可注入以便测试）。 */

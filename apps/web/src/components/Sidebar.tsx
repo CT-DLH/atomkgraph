@@ -51,17 +51,20 @@ const VIEWS: { mode: ViewMode; icon: typeof Network; key: string }[] = [
 function TreeNodeView({
   node,
   selectedId,
+  expandPath,
   onSelect,
   depth,
 }: {
   node: TreeNode
   selectedId: string | null
+  expandPath: string[]
   onSelect: (k: Knowledge) => void
   depth: number
 }) {
   const [open, setOpen] = useState(depth < 2)
   const hasChildren = node.children.length > 0
   const isSelected = selectedId === node.knowledge.knowledge_id
+  const mustExpand = expandPath.includes(node.knowledge.knowledge_id)
 
   useEffect(() => {
     if (!selectedId || !hasChildren) return
@@ -69,6 +72,11 @@ function TreeNodeView({
       n.knowledge.knowledge_id === selectedId || n.children.some(contains)
     if (node.children.some(contains)) setOpen(true)
   }, [selectedId, node, hasChildren])
+
+  // 会话恢复：强制展开「命中节点到根」的路径（用户手动收起后不再干预，故只在路径变化时执行）
+  useEffect(() => {
+    if (mustExpand) setOpen(true)
+  }, [mustExpand])
 
   return (
     <div>
@@ -90,7 +98,11 @@ function TreeNodeView({
         >
           {hasChildren ? (open ? '▾' : '▸') : '·'}
         </button>
-        <span className="flex-1 cursor-pointer truncate" onClick={() => onSelect(node.knowledge)}>
+        <span
+          ref={isSelected ? scrollIntoViewOnMount : undefined}
+          className="flex-1 cursor-pointer truncate"
+          onClick={() => onSelect(node.knowledge)}
+        >
           {node.knowledge.title}
         </span>
         {node.knowledge.edit_count === 0 && (
@@ -103,6 +115,7 @@ function TreeNodeView({
             key={c.knowledge.knowledge_id}
             node={c}
             selectedId={selectedId}
+            expandPath={expandPath}
             onSelect={onSelect}
             depth={depth + 1}
           />
@@ -111,11 +124,21 @@ function TreeNodeView({
   )
 }
 
+/** 恢复会话时把选中项滚进可视区（只在挂载后跑一次，避免打断用户滚动）。 */
+function scrollIntoViewOnMount(el: HTMLElement | null): void {
+  if (!el) return
+  requestAnimationFrame(() => {
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  })
+}
+
 export interface SidebarProps {
   mode: ViewMode
   setMode: (m: ViewMode) => void
   tree: TreeNode[]
   selected: Knowledge | null
+  /** 会话恢复时要自动展开的祖先 id 链（空数组 = 无）。 */
+  expandPath: string[]
   onSelect: (k: Knowledge) => void
   newTitle: string
   setNewTitle: (v: string) => void
@@ -153,7 +176,7 @@ export function getInitialWidth(): number {
 
 export function Sidebar(props: SidebarProps) {
   const {
-    mode, setMode, tree, selected, onSelect,
+    mode, setMode, tree, selected, expandPath, onSelect,
     newTitle, setNewTitle, onCreate, onReload, onDeselect,
     showImport, setShowImport, error,
     theme, toggleTheme, lang, toggleLang,
@@ -301,6 +324,7 @@ export function Sidebar(props: SidebarProps) {
                 key={n.knowledge.knowledge_id}
                 node={n}
                 selectedId={selected?.knowledge_id ?? null}
+                expandPath={expandPath}
                 onSelect={onSelect}
                 depth={0}
               />

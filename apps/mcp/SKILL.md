@@ -17,7 +17,7 @@ pnpm --filter @atomkgraph/server dev
 
 后端地址可用环境变量 `AKG_API_BASE` 覆盖。
 
-## 工具速查（36 个）
+## 工具速查（42 个）
 
 ### 知识库
 | 工具 | 说明 |
@@ -84,6 +84,23 @@ pnpm --filter @atomkgraph/server dev
 | `akg_draft_archive` | 归档（移出活动区，材料保留）|
 | `akg_draft_unarchive` | 归档区转回活动区 |
 | `akg_draft_delete` | 删除草稿（已入库的知识点不受影响）|
+
+### 阅读统计（R5）
+| 工具 | 说明 |
+|------|------|
+| `akg_record_read` | 记录一次阅读（`durationSec` 为本次停留秒数）；**1 小时冷却**，冷却期内只累加时长不计次数 |
+
+### AI 学生评论（R4）
+> 模拟学生向知识点或题目提问/挑刺，由 AI 给出**修改建议**（不自动改 `content`），审核后采纳。
+> 学生角色为**预设 5 个**：基础薄弱的小白 / 爱钻牛角尖的同学 / 跳步质疑者 / 爱类比的同学 / 应试型学生。
+
+| 工具 | 说明 |
+|------|------|
+| `akg_comment_list` | 列评论；`targetType` = `knowledge` / `question`，`targetId` 必填；`status` 可选 `open` / `adopted` / `dismissed` |
+| `akg_comment_generate` | **让 AI 挑刺**：对指定对象生成学生评论（每个角色一次独立 LLM 调用）；`count` 可选，上限为预设角色数 5 |
+| `akg_comment_add` | 手工添加一条评论（真人社区预留入口）|
+| `akg_comment_update` | 改状态（`open` / `adopted` / `dismissed`）或内容 |
+| `akg_comment_delete` | 删除单条评论 |
 
 ## 对话式知识构建工作流（本系统核心用途）
 
