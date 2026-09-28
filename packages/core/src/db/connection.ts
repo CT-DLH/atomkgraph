@@ -53,6 +53,41 @@ function migrate(db: DB): void {
   addColumn('question', 'pitfall', "TEXT NOT NULL DEFAULT ''")
   // v4：question 加 options（选择题选项）
   addColumn('question', 'options', "TEXT NOT NULL DEFAULT '[]'")
+  // v5：question_knowledge 关联表（R6）——从旧 relate_knowledge_ids JSON 幂等迁移
+  migrateQuestionKnowledge(db)
+}
+
+/**
+ * v5 迁移：把 question.relate_knowledge_ids（JSON 数组）填充到 question_knowledge 关联表。
+ * 幂等：仅当关联表为空时执行一次性回填（旧字段保留兜底，代码从此改读关联表）。
+ * 只回填指向仍存在知识点的关联，避免悬空外键。
+ */
+function migrateQuestionKnowledge(db: DB): void {
+  const cnt = db.prepare('SELECT COUNT(*) AS n FROM question_knowledge').get() as { n: number }
+  if (cnt.n > 0) return
+  const rows = db
+    .prepare("SELECT question_id, relate_knowledge_ids, source, create_time FROM question WHERE deleted_at IS NULL")
+    .all() as Array<{ question_id: string; relate_knowledge_ids: string; source: string; create_time: string }>
+  if (rows.length === 0) return
+  const exists = db.prepare('SELECT 1 FROM knowledge WHERE knowledge_id = ? AND deleted_at IS NULL')
+  const ins = db.prepare(
+    'INSERT OR IGNORE INTO question_knowledge (question_id, knowledge_id, source, create_time) VALUES (?, ?, ?, ?)',
+  )
+  const run = db.transaction(() => {
+    for (const r of rows) {
+      let ids: string[] = []
+      try {
+        const parsed = JSON.parse(r.relate_knowledge_ids || '[]')
+        if (Array.isArray(parsed)) ids = parsed.filter((x): x is string => typeof x === 'string')
+      } catch {
+        ids = []
+      }
+      for (const kid of ids) {
+        if (exists.get(kid)) ins.run(r.question_id, kid, r.source || 'manual', r.create_time)
+      }
+    }
+  })
+  run()
 }
 
 /** 进程级单例，供 server / MCP 薄客户端共享同一连接。 */

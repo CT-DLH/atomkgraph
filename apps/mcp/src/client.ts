@@ -74,6 +74,15 @@ export const api = {
       `/api/search?q=${encodeURIComponent(q)}${limit ? `&limit=${limit}` : ''}`,
     ),
   reindex: () => request<{ indexed: number }>('POST', '/api/search/reindex'),
+  questionSearch: (q: string, limit?: number) =>
+    request<{ results: unknown[] }>(
+      'GET',
+      `/api/question-search?q=${encodeURIComponent(q)}${limit ? `&limit=${limit}` : ''}`,
+    ),
+  reindexQuestions: () =>
+    request<{ indexed: number }>('POST', '/api/question-search/reindex'),
+  autoLinkKnowledge: (id: string) =>
+    request<{ linked: number }>('POST', `/api/knowledge/${encodeURIComponent(id)}/auto-link`),
   progress: () => request<Record<string, number>>('GET', '/api/progress'),
   weakPoints: () => request<unknown[]>('GET', '/api/weak-points'),
 

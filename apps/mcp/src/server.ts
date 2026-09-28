@@ -320,6 +320,36 @@ export const TOOLS: ToolDef[] = [
     inputSchema: { type: 'object', properties: {}, required: [] },
     handler: () => api.reindex(),
   },
+  {
+    name: 'akg_question_search',
+    description: '向量语义搜题（R6）：按自然语言查最相近的题目（需 embedding API key）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: str('自然语言查询（必填）'),
+        limit: { type: 'number', description: '返回条数，默认 10' },
+      },
+      required: ['query'],
+    },
+    handler: (a) => api.questionSearch(a.query as string, a.limit as number | undefined),
+  },
+  {
+    name: 'akg_reindex_questions',
+    description: '重建全部题目的向量索引（缓存重建，需 embedding API key）。',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: () => api.reindexQuestions(),
+  },
+  {
+    name: 'akg_auto_link',
+    description:
+      '手动触发某知识点与语义相近题目的自动关联（R6），返回新增关联数。向量索引需已就绪。',
+    inputSchema: {
+      type: 'object',
+      properties: { knowledge_id: str('知识点 ID（必填）') },
+      required: ['knowledge_id'],
+    },
+    handler: (a) => api.autoLinkKnowledge(a.knowledge_id as string),
+  },
 ]
 
 /** 构建 MCP 服务器实例（可注入以便测试）。 */

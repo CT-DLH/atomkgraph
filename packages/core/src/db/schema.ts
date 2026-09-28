@@ -1,7 +1,7 @@
 // AtomKGraph 数据层 Schema（依据计划书 5.1-5.7）
 // 采用 better-sqlite3 原生 SQL 建表，保持零 ORM 心智负担、便于向量扩展。
 
-export const SCHEMA_VERSION = 4
+export const SCHEMA_VERSION = 5
 
 /** 全部建表 DDL，按依赖顺序排列；使用 IF NOT EXISTS 保证幂等。 */
 export const SCHEMA_SQL = `
@@ -68,6 +68,18 @@ CREATE TABLE IF NOT EXISTS question (
   update_time         TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_question_hash ON question(content_hash);
+
+-- 题库-知识点多对多关联表（R6）：替代 relate_knowledge_ids JSON + LIKE 查询。
+-- 旧字段保留兜底（一次性迁移后代码不再读），关联查询改走本表 JOIN。
+CREATE TABLE IF NOT EXISTS question_knowledge (
+  question_id  TEXT NOT NULL REFERENCES question(question_id),
+  knowledge_id TEXT NOT NULL REFERENCES knowledge(knowledge_id),
+  source       TEXT NOT NULL DEFAULT 'manual', -- manual/vector（向量自动关联）
+  create_time  TEXT NOT NULL,
+  PRIMARY KEY (question_id, knowledge_id)
+);
+CREATE INDEX IF NOT EXISTS idx_qk_question  ON question_knowledge(question_id);
+CREATE INDEX IF NOT EXISTS idx_qk_knowledge ON question_knowledge(knowledge_id);
 
 -- 5.6 关联关系实体（relation）：网状图的多对多边
 CREATE TABLE IF NOT EXISTS relation (

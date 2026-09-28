@@ -141,7 +141,7 @@
 - **.env 加载**：`apps/server/src/index.ts` 用 Node 内置 `process.loadEnvFile` 加载项目根 `.env`（无 key 时向量检索优雅降级）。
 - **DB 路径基于文件位置**：`index.ts` 用 `import.meta.url` 解析到 `apps/server/data/atomkgraph.db`，不依赖 cwd（曾出现从根目录启动误连空库）。
 - **embedding query/passage**：`EmbeddingFn(text, role?)`；索引用 passage、检索用 query。NVIDIA 需 `input_type` 参数才能正确区分。
-- **MCP 现 25 个工具**（原 17，Phase 2/3/4 陆续加题库/图谱/导入/搜索/历史版本）。
+- **MCP 现 28 个工具**（原 17，Phase 2/3/4 加题库/图谱/导入/搜索/历史版本；R6 加题库语义搜题/重建/自动关联）。
 - **MCP `akg_update_knowledge` 支持 `tag_ids`**（schema 已声明；client 为 Record 透传，后端 PATCH 整体转发）。
 - **MCP 接入**：`apps/mcp/mcp_config.json`（客户端配置）+ `apps/mcp/SKILL.md`（工具速查 + 对话式构建工作流）。CLI 侧 `apps/cli/SKILL.md` 已同步至实际命令。
 
@@ -219,3 +219,22 @@
 - **tsx watch 可能卡住**：`pnpm --filter @atomkgraph/server dev` 的 tsx watch 偶发不监听，改用 `npx tsx <绝对路径>/src/index.ts` 异步启动更稳。
 - **两个数据库文件隐患**：项目根曾有误生成的空 `data/atomkgraph.db`；已修复 DB 路径为基于文件位置，并删除根目录空库。
 - **embedding 模型需看输入类型约定**：NVIDIA/E5/BGE 等常需 `query:`/`passage:` 前缀或 `input_type` 参数，否则检索区分度极低。
+
+## 三.7、R6 题库关联表 + 向量索引（2026-09-28）
+
+R6 分两子任务完成：
+
+**R6a 关联表**（`question_knowledge` 多对多，替代 JSON + LIKE）：
+- `schema.ts`：新增 `question_knowledge(question_id, knowledge_id, source, create_time)` + 双向索引；`SCHEMA_VERSION` 4→5
+- `connection.ts`：`migrateQuestionKnowledge()` 幂等回填（仅当关联表为空时从旧 `relate_knowledge_ids` JSON 一次性迁移；只回填仍存在知识点，避免悬空外键）
+- `question-repo.ts`：create/update 同步写关联表（整体替换）；新增 `addKnowledgeLink`（追加，向量关联用）、`findKnowledgeIds`、私有 `hydrate`（读取时从关联表填充 `relate_knowledge_ids`，关联表为事实源）；`findByKnowledge` 从 LIKE 全表扫改为 JOIN 索引。旧 JSON 字段保留兜底但不再读
+
+**R6b 题库向量索引 + 自动关联**：
+- 新建 `services/question-search-service.ts`：整题 embed（题干+选项），独立 `question_vec` / `question_vec_map` 表（不共用知识点 vec_map）；`indexMany`/`reindexAll`/`search`/`removeQuestion`/`autoLinkKnowledge`。阈值 `DEFAULT_LINK_THRESHOLD=0.6`（按真实 embedding 调参）
+- `autoLinkKnowledge`：新知识点入库时用向量匹配已有题目，经 `addKnowledgeLink(source='vector')` 建关联；幂等（INSERT OR IGNORE 不覆盖 manual）
+- HTTP：`GET /api/question-search`、`POST /api/question-search/reindex`、`POST /api/knowledge/:id/auto-link`；知识点 create 后自动 `autoLink`，题目 create/patch/delete 后自动 `qAutoIndex`
+- MCP：`akg_question_search`、`akg_reindex_questions`、`akg_auto_link`（共 28 工具）
+- 测试：`test-question-link.ts` 7/7、`test-question-search.ts` 6/6（mock embedding）；`scripts/run-r6-regression.mjs` 9 套件全绿
+- **真实库验证**：schema v5，33 题回填 34 关联；真实 embedding 重建 33 题索引成功，语义搜题精准命中信号题（distance 1.11）
+
+**注意**：mock embedding 的 L2 距离尺度（最大 √2≈1.414）与真实模型不同，测试需传宽松阈值（1.5）验证关联逻辑；生产默认 0.6 需按真实 embedding 调参。

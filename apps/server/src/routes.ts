@@ -8,6 +8,7 @@ import {
   QuizService,
   StatsService,
   SearchService,
+  QuestionSearchService,
   ExportService,
   ExplainService,
   createEmbeddingFn,
@@ -29,6 +30,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   const quiz = new QuizService(db, review)
   const stats = new StatsService(db, review)
   const search = new SearchService(db, createEmbeddingFn(), createEmbeddingBatchFn())
+  const qsearch = new QuestionSearchService(db, createEmbeddingFn(), createEmbeddingBatchFn())
   const exporter = new ExportService(db)
   const explain = new ExplainService(db)
 
@@ -43,6 +45,22 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     void search.indexMany(list).catch((e) => {
       app.log.warn(`[auto-index] 向量索引更新失败（${list.length} 个）：${(e as Error).message}`)
     })
+  }
+
+  /** 题目写入后自动更新题库向量索引（best-effort）。 */
+  const qAutoIndex = (ids: string | string[]): void => {
+    const list = Array.isArray(ids) ? ids : [ids]
+    if (list.length === 0) return
+    void qsearch.indexMany(list).catch((e) => {
+      app.log.warn(`[q-auto-index] 题库向量索引更新失败（${list.length} 个）：${(e as Error).message}`)
+    })
+  }
+
+  /** 知识点写入后自动关联语义相近的已有题目（R6，best-effort）。 */
+  const autoLink = (knowledgeId: string, title: string, content: string): void => {
+    void qsearch
+      .autoLinkKnowledge(knowledgeId, title, content)
+      .catch((e) => app.log.warn(`[auto-link] 自动关联失败：${(e as Error).message}`))
   }
 
   // ---- 健康检查 ----
@@ -65,6 +83,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
       source: body.source as never,
     })
     autoIndex(created.knowledge_id)
+    autoLink(created.knowledge_id, created.title, created.content)
     return created
   })
 
@@ -236,6 +255,45 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     }
   })
 
+  // ---- 题库向量检索（R6）：语义搜题 + 自动关联 ----
+  /** 语义搜题：按自然语言查最相近的题目。 */
+  app.get('/api/question-search', async (req, reply) => {
+    const q = req.query as { q?: string; limit?: string }
+    if (!q.q) return reply.code(400).send({ error: 'q 必填' })
+    if (!qsearch.available) {
+      return reply.code(503).send({ error: 'sqlite-vec 扩展不可用', results: [] })
+    }
+    try {
+      const hits = await qsearch.search(q.q, q.limit ? Number(q.limit) : 10)
+      return { results: hits }
+    } catch (e) {
+      return reply.code(503).send({ error: (e as Error).message, results: [] })
+    }
+  })
+
+  /** 重建全部题目向量索引（缓存重建，需 API key）。 */
+  app.post('/api/question-search/reindex', async (_req, reply) => {
+    try {
+      const n = await qsearch.reindexAll()
+      return { indexed: n }
+    } catch (e) {
+      return reply.code(503).send({ error: (e as Error).message })
+    }
+  })
+
+  /** 手动触发某知识点与语义相近题目的自动关联（返回新增关联数）。 */
+  app.post('/api/knowledge/:id/auto-link', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const k = knowledge.detail(id)?.knowledge
+    if (!k) return reply.code(404).send({ error: '知识点不存在' })
+    try {
+      const linked = await qsearch.autoLinkKnowledge(id, k.title, k.content)
+      return { linked }
+    } catch (e) {
+      return reply.code(503).send({ error: (e as Error).message })
+    }
+  })
+
   // ---- 图谱数据（模块2）：节点(含固定坐标与掌握度) + 边 ----
   app.get('/api/graph', async (req) => {
     const q = req.query as { withTags?: string }
@@ -323,7 +381,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     if (!body || typeof body.content !== 'string') {
       return reply.code(400).send({ error: 'content 必填' })
     }
-    return questions.create({
+    const created = questions.create({
       content: body.content as string,
       type: body.type as never,
       options: body.options as string[] | undefined,
@@ -335,6 +393,8 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
       pitfall: body.pitfall as string | undefined,
       source: body.source as never,
     })
+    qAutoIndex(created.question_id)
+    return created
   })
 
   app.get('/api/questions', async () => questions.findAll())
@@ -344,6 +404,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     const { id } = req.params as { id: string }
     const updated = questions.update(id, req.body as never)
     if (!updated) return reply.code(404).send({ error: '题目不存在' })
+    qAutoIndex(id)
     return updated
   })
 
@@ -352,6 +413,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     const { id } = req.params as { id: string }
     const ok = questions.softDelete(id)
     if (!ok) return reply.code(404).send({ error: '题目不存在或已删除' })
+    qsearch.removeQuestion(id)
     return { ok: true }
   })
 

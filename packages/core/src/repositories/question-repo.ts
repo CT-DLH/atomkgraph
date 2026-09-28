@@ -24,7 +24,7 @@ interface QuestionRow {
   update_time: string
 }
 
-function rowToQuestion(r: QuestionRow): Question {
+function rowToQuestion(r: QuestionRow, knowledgeIds?: string[]): Question {
   return {
     question_id: r.question_id,
     type: r.type as QuestionType,
@@ -33,7 +33,7 @@ function rowToQuestion(r: QuestionRow): Question {
     answer: r.answer,
     analysis: r.analysis,
     difficulty: r.difficulty,
-    relate_knowledge_ids: parseJsonArray(r.relate_knowledge_ids),
+    relate_knowledge_ids: knowledgeIds ?? parseJsonArray(r.relate_knowledge_ids),
     diagnosis_hint: r.diagnosis_hint ?? '',
     pitfall: r.pitfall ?? '',
     review_status: r.review_status as ReviewStatus,
@@ -95,29 +95,82 @@ export class QuestionRepository {
         create_time: now,
         update_time: now,
       })
+    this.syncKnowledgeLinks(entity.question_id, entity.relate_knowledge_ids, 'manual')
     return entity
+  }
+
+  /** 同步题目-知识点关联表（整体替换指定 question 的关联；source 默认 manual）。
+   *  只写入仍存在的知识点，避免悬空外键。 */
+  syncKnowledgeLinks(questionId: string, knowledgeIds: string[], source = 'manual'): void {
+    const exists = this.db.prepare(
+      'SELECT 1 FROM knowledge WHERE knowledge_id = ? AND deleted_at IS NULL',
+    )
+    const del = this.db.prepare('DELETE FROM question_knowledge WHERE question_id = ?')
+    const ins = this.db.prepare(
+      'INSERT OR IGNORE INTO question_knowledge (question_id, knowledge_id, source, create_time) VALUES (?, ?, ?, ?)',
+    )
+    const now = nowIso()
+    const run = this.db.transaction(() => {
+      del.run(questionId)
+      for (const kid of knowledgeIds) {
+        if (exists.get(kid)) ins.run(questionId, kid, source, now)
+      }
+    })
+    run()
+  }
+
+  /** 追加一条题目-知识点关联（不删除已有；用于向量自动关联）。 */
+  addKnowledgeLink(questionId: string, knowledgeId: string, source = 'vector'): boolean {
+    const exists = this.db
+      .prepare('SELECT 1 FROM knowledge WHERE knowledge_id = ? AND deleted_at IS NULL')
+      .get(knowledgeId)
+    if (!exists) return false
+    const r = this.db
+      .prepare(
+        'INSERT OR IGNORE INTO question_knowledge (question_id, knowledge_id, source, create_time) VALUES (?, ?, ?, ?)',
+      )
+      .run(questionId, knowledgeId, source, nowIso())
+    return r.changes > 0
+  }
+
+  /** 读取题目关联的知识点 ID（走关联表，非 JSON 字段）。 */
+  findKnowledgeIds(questionId: string): string[] {
+    const rows = this.db
+      .prepare('SELECT knowledge_id FROM question_knowledge WHERE question_id = ? ORDER BY create_time')
+      .all(questionId) as Array<{ knowledge_id: string }>
+    return rows.map((r) => r.knowledge_id)
+  }
+
+  /** 用关联表数据填充题目的 relate_knowledge_ids（关联表为事实源）。 */
+  private hydrate(q: Question): Question {
+    return { ...q, relate_knowledge_ids: this.findKnowledgeIds(q.question_id) }
   }
 
   findById(id: string): Question | null {
     const row = this.db
       .prepare('SELECT * FROM question WHERE question_id = ? AND deleted_at IS NULL')
       .get(id) as QuestionRow | undefined
-    return row ? rowToQuestion(row) : null
+    return row ? this.hydrate(rowToQuestion(row)) : null
   }
 
   findAll(): Question[] {
     const rows = this.db
       .prepare('SELECT * FROM question WHERE deleted_at IS NULL ORDER BY create_time')
       .all() as QuestionRow[]
-    return rows.map(rowToQuestion)
+    return rows.map((r) => this.hydrate(rowToQuestion(r)))
   }
 
-  /** 按知识点反查关联题目（多对多的一侧）。 */
+  /** 按知识点反查关联题目（多对多的一侧）：走关联表 JOIN 索引，替代 LIKE 全表扫。 */
   findByKnowledge(knowledgeId: string): Question[] {
     const rows = this.db
-      .prepare(`SELECT * FROM question WHERE deleted_at IS NULL AND relate_knowledge_ids LIKE ?`)
-      .all(`%"${knowledgeId}"%`) as QuestionRow[]
-    return rows.map(rowToQuestion).filter((q) => q.relate_knowledge_ids.includes(knowledgeId))
+      .prepare(
+        `SELECT q.* FROM question q
+         JOIN question_knowledge qk ON qk.question_id = q.question_id
+         WHERE qk.knowledge_id = ? AND q.deleted_at IS NULL
+         ORDER BY q.create_time`,
+      )
+      .all(knowledgeId) as QuestionRow[]
+    return rows.map((r) => this.hydrate(rowToQuestion(r)))
   }
 
   update(id: string, patch: UpdateQuestionInput): Question | null {
@@ -148,6 +201,9 @@ export class QuestionRepository {
           patch.content !== undefined ? contentHash(merged.content) : current.content_hash,
         update_time: nowIso(),
       })
+    if (patch.relate_knowledge_ids !== undefined) {
+      this.syncKnowledgeLinks(id, merged.relate_knowledge_ids, 'manual')
+    }
     return this.findById(id)
   }
 
