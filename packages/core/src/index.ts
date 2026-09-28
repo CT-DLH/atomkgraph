@@ -20,11 +20,13 @@ export * from './repositories/relation-repo.js'
 export * from './repositories/learning-repo.js'
 export * from './repositories/revision-repo.js'
 export * from './repositories/draft-repo.js'
+export * from './repositories/comment-repo.js'
 
 // LLM 交互（拆解 prompt + 客户端）
 export * from './llm/split-prompt.js'
 export * from './llm/explain-prompt.js'
 export * from './llm/explain-templates.js'
+export * from './llm/comment-prompt.js'
 export * from './llm/client.js'
 export * from './llm/embedding.js'
 
@@ -39,3 +41,4 @@ export * from './services/question-search-service.js'
 export * from './services/export-service.js'
 export * from './services/explain-service.js'
 export * from './services/draft-service.js'
+export * from './services/comment-service.js'

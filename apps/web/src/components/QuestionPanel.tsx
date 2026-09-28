@@ -4,6 +4,7 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api.js'
 import { MarkdownView } from './MarkdownView.js'
+import { CommentPanel } from './CommentPanel.js'
 import { Button } from './ui/button.js'
 import { Input } from './ui/input.js'
 import { Textarea } from './ui/textarea.js'
@@ -90,6 +91,8 @@ function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
   const [result, setResult] = useState<string | null>(null)
   const [graded, setGraded] = useState(false)
   const [editing, setEditing] = useState(false)
+  const [showComments, setShowComments] = useState(false)
+  const [commentCount, setCommentCount] = useState(0)
   const [eContent, setEContent] = useState(q.content)
   const [eAnswer, setEAnswer] = useState(q.answer)
   const [eAnalysis, setEAnalysis] = useState(q.analysis)
@@ -101,6 +104,14 @@ function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
   const [eErr, setEErr] = useState<string | null>(null)
   const nType = normalizeType(q.type)
   const inline = (q.options ?? []).length === 0 ? splitInlineOptions(q.content) : null
+
+  // R4：题目同样可挂学生提问（待处理数作角标）
+  useEffect(() => {
+    void api
+      .commentCount('question', q.question_id)
+      .then((c) => setCommentCount(c.open))
+      .catch(() => undefined)
+  }, [q.question_id, showComments])
   const opts = (q.options ?? []).length > 0 ? q.options : (inline?.options ?? [])
   const stem = inline ? inline.stem : q.content
   const isChoice = (nType === 'single' || nType === 'multiple') && opts.length > 0
@@ -188,6 +199,18 @@ function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
           </span>
           <span className="shrink-0 text-xs text-muted-foreground">{open ? '▾' : '▸'}</span>
         </span>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-7 px-2 text-xs"
+          onClick={() => {
+            setShowComments((v) => !v)
+            setOpen(true)
+          }}
+          title="模拟学生针对本题提问"
+        >
+          学生提问{commentCount > 0 ? ` (${commentCount})` : ''}
+        </Button>
         <Button
           variant="ghost"
           size="sm"
@@ -309,6 +332,9 @@ function QuestionCard({ q, onChanged }: { q: Q; onChanged: () => void }) {
               )}
             </div>
           </details>
+          {showComments && (
+            <CommentPanel targetType="question" targetId={q.question_id} onAdopt={() => setEditing(true)} />
+          )}
         </div>
       )}
     </div>
