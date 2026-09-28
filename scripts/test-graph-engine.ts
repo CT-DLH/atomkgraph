@@ -82,7 +82,7 @@ console.log('[7] 状态色 OK')
 
 // ---- 8) 数据装配 ----
 const now = new Date().toISOString()
-const k1: Knowledge = { knowledge_id: 'k1', title: 'A', content: '', parent_id: null, tag_ids: [], knowledge_type: 'fact', weight: 1, difficulty: 3, sort_order: 0, review_status: 'default', edit_count: 0, content_hash: '', deleted_at: null, pos_x: 10, pos_y: 20, pos_pinned: false, ease_factor: 2.5, interval_days: 0, last_review_at: null, repetitions: 0, source: 'manual', create_time: now, update_time: now }
+const k1: Knowledge = { knowledge_id: 'k1', title: 'A', content: '', parent_id: null, tag_ids: [], knowledge_type: 'fact', weight: 1, difficulty: 3, sort_order: 0, review_status: 'default', edit_count: 0, content_hash: '', deleted_at: null, pos_x: 10, pos_y: 20, pos_pinned: false, ease_factor: 2.5, interval_days: 0, last_review_at: null, repetitions: 0, source: 'manual', read_count: 0, last_read_at: null, read_duration_sec: 0, create_time: now, update_time: now }
 const k2: Knowledge = { ...k1, knowledge_id: 'k2', title: 'B', pos_x: 30, pos_y: 40 }
 const rel: Relation = { relation_id: 'r1', source_id: 'k1', target_id: 'k2', relation_type: 'prerequisite', weight: 1, source: 'ai', review_status: 'default', create_time: now }
 const data = buildGraphData([k1, k2], [rel], (id) => (id === 'k1' ? 90 : 30))

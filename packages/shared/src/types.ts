@@ -41,6 +41,12 @@ export interface Knowledge {
   last_review_at: string | null
   repetitions: number
   source: KnowledgeSource
+  /** R5 阅读次数（打开详情页计入，每小时冷却防刷一次） */
+  read_count: number
+  /** R5 最近一次阅读时间（null = 从未阅读） */
+  last_read_at: string | null
+  /** R5 累计停留秒数 */
+  read_duration_sec: number
   create_time: string
   update_time: string
 }
@@ -156,4 +162,42 @@ export interface DraftProcessResult {
   ids: string[]
   roots: Array<{ knowledge_id: string; title: string }>
   processed_at: string
+}
+
+// ---- R4 评论区（AI 模拟学生）----
+
+/** 评论挂载目标：知识点或题目。 */
+export type CommentTargetType = 'knowledge' | 'question'
+
+/** 评论状态：open = 待处理；adopted = 建议已采纳；dismissed = 已忽略。 */
+export type CommentStatus = 'open' | 'adopted' | 'dismissed'
+
+/** 评论（R4）：模拟学生提出的问题/挑刺 + AI 给出的讲解优化建议。 */
+export interface Comment {
+  comment_id: string
+  target_type: CommentTargetType
+  target_id: string
+  /** 模拟学生角色名（预设角色，如「基础薄弱的小明」） */
+  role: string
+  /** 角色特征描述，驱动提问风格 */
+  persona: string
+  /** 评论正文（学生视角的提问/挑刺） */
+  content: string
+  /** AI 给出的讲解优化建议（可为空，由老师模型采纳后自行编辑 content） */
+  suggestion: string
+  status: CommentStatus
+  /** ai = AI 模拟学生；manual = 真人（预留社区） */
+  source: 'ai' | 'manual'
+  /** 生成该评论的模型标识（追溯） */
+  model: string
+  create_time: string
+}
+
+/** 「让 AI 挑刺」的结果：本轮生成的多条学生评论。 */
+export interface CommentGenerationResult {
+  target_type: CommentTargetType
+  target_id: string
+  comments: Comment[]
+  /** 本轮调用的模型标识 */
+  model: string
 }

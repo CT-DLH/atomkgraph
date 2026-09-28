@@ -12,6 +12,7 @@ import {
   ExportService,
   ExplainService,
   DraftService,
+  CommentService,
   createEmbeddingFn,
   createEmbeddingBatchFn,
   TagRepository,
@@ -35,6 +36,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   const exporter = new ExportService(db)
   const explain = new ExplainService(db)
   const drafts = new DraftService(db)
+  const comments = new CommentService(db)
 
   /**
    * 写入后自动更新向量索引（best-effort，不阻塞主流程）。
@@ -157,12 +159,25 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     return updated
   })
 
+  /**
+   * 记录一次阅读（R5）：打开详情页时调用。
+   * 每小时冷却一次（防刷）；durationSec 回传本次停留秒数（始终累加）。
+   */
+  app.post('/api/knowledge/:id/read', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body ?? {}) as { durationSec?: number }
+    const r = knowledge.recordRead(id, { durationSec: body.durationSec })
+    if (!r) return reply.code(404).send({ error: '知识点不存在' })
+    return r
+  })
+
   app.delete('/api/knowledge/:id', async (req, reply) => {
     const { id } = req.params as { id: string }
     const ok = knowledge.remove(id)
     if (!ok) return reply.code(404).send({ error: '知识点不存在或已删除' })
-    // 知识点已删除：其向量索引是纯缓存，直接移除即可
+    // 知识点已删除：其向量索引是纯缓存，直接移除即可；评论随目标清理
     search.removeKnowledge(id)
+    comments.removeByTarget('knowledge', id)
     return { ok: true }
   })
 
@@ -416,6 +431,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     const ok = questions.softDelete(id)
     if (!ok) return reply.code(404).send({ error: '题目不存在或已删除' })
     qsearch.removeQuestion(id)
+    comments.removeByTarget('question', id)
     return { ok: true }
   })
 
@@ -559,6 +575,99 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
       if (msg === '草稿不存在') return reply.code(404).send({ error: msg })
       return reply.code(503).send({ error: msg })
     }
+  })
+
+  // ---- 评论区（R4）：AI 模拟学生挑刺 ----
+  const parseTarget = (q: Record<string, unknown>): { targetType: 'knowledge' | 'question'; targetId: string } | null => {
+    const tt = q.target_type
+    const ti = q.target_id
+    if ((tt !== 'knowledge' && tt !== 'question') || typeof ti !== 'string' || ti.length === 0) return null
+    return { targetType: tt, targetId: ti }
+  }
+
+  /** 列出某目标（知识点/题目）的评论；?status=open|adopted|dismissed 可选过滤。 */
+  app.get('/api/comments', async (req, reply) => {
+    const q = req.query as Record<string, unknown>
+    const t = parseTarget(q)
+    if (!t) return reply.code(400).send({ error: 'target_type(knowledge|question) 与 target_id 必填' })
+    const status = q.status as string | undefined
+    if (status && !['open', 'adopted', 'dismissed'].includes(status)) {
+      return reply.code(400).send({ error: 'status 仅支持 open/adopted/dismissed' })
+    }
+    return comments.list(t.targetType, t.targetId, status as never)
+  })
+
+  /** 目标评论计数（前端角标）。 */
+  app.get('/api/comments/count', async (req, reply) => {
+    const t = parseTarget(req.query as Record<string, unknown>)
+    if (!t) return reply.code(400).send({ error: 'target_type 与 target_id 必填' })
+    return comments.count(t.targetType, t.targetId)
+  })
+
+  /** 手动新增一条评论（人工补充）。 */
+  app.post('/api/comments', async (req, reply) => {
+    const body = req.body as {
+      target_type?: string
+      target_id?: string
+      content?: string
+      role?: string
+      persona?: string
+      suggestion?: string
+    }
+    if (
+      (body?.target_type !== 'knowledge' && body?.target_type !== 'question') ||
+      typeof body?.target_id !== 'string' ||
+      typeof body?.content !== 'string' ||
+      body.content.trim().length === 0
+    ) {
+      return reply.code(400).send({ error: 'target_type/target_id/content 必填' })
+    }
+    const c = comments.add({
+      targetType: body.target_type,
+      targetId: body.target_id,
+      content: body.content,
+      role: body.role,
+      persona: body.persona,
+      suggestion: body.suggestion,
+    })
+    if (!c) return reply.code(404).send({ error: '目标不存在' })
+    return c
+  })
+
+  /**
+   * 「让 AI 挑刺」：为某目标生成若干条模拟学生评论（手动触发）。
+   * 建议只入库不自动修改 content；采纳由用户决定。
+   */
+  app.post('/api/comments/generate', async (req, reply) => {
+    const body = req.body as { target_type?: string; target_id?: string; count?: number }
+    if (
+      (body?.target_type !== 'knowledge' && body?.target_type !== 'question') ||
+      typeof body?.target_id !== 'string'
+    ) {
+      return reply.code(400).send({ error: 'target_type 与 target_id 必填' })
+    }
+    try {
+      const r = await comments.generate(body.target_type, body.target_id, { count: body.count })
+      if (!r) return reply.code(404).send({ error: '目标不存在' })
+      return r
+    } catch (e) {
+      return reply.code(503).send({ error: (e as Error).message })
+    }
+  })
+
+  /** 更新评论（改状态实现「采纳/忽略」，或修正正文/建议）。 */
+  app.patch('/api/comments/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const updated = comments.update(id, req.body as never)
+    if (!updated) return reply.code(404).send({ error: '评论不存在' })
+    return updated
+  })
+
+  app.delete('/api/comments/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const ok = comments.remove(id)
+    if (!ok) return reply.code(404).send({ error: '评论不存在' })
+    return { ok: true }
   })
 
   // ---- 关联关系 ----

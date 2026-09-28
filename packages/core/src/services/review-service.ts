@@ -85,7 +85,7 @@ export class ReviewService {
   }
 
   /**
-   * 综合掌握度（计划书模块4）：难度加权正确率 + SM-2 + 学习投入修正。
+   * 综合掌握度（计划书模块4）：难度加权正确率 + SM-2 + 学习投入 + 阅读（R5）修正。
    * 无任何答题记录时退化为纯 SM-2 派生分。
    */
   deriveMasteryForKnowledge(knowledgeId: string, state: SM2State, difficulty = 3): Mastery {
@@ -99,11 +99,15 @@ export class ReviewService {
     const studyMinutes =
       recs.filter((r) => r.type === 'study').reduce((s, r) => s + (r.duration ?? 0), 0) / 60
     const askCount = recs.filter((r) => r.type === 'ask').length
+    // R5：阅读维度（次数 + 累计停留秒数）——单独一维，权重给低
+    const k = this.knowledge.findById(knowledgeId)
     return compositeMastery({
       sm2Score,
       accuracy,
       studyMinutes,
       askCount,
+      readCount: k?.read_count ?? 0,
+      readDurationSec: k?.read_duration_sec ?? 0,
       weakThreshold: this.thresholds.weak,
       masteredThreshold: this.thresholds.mastered,
     })

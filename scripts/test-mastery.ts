@@ -34,16 +34,17 @@ const m0 = compositeMastery({ sm2Score: 60, accuracy: null })
 assert(m0.score === 60, `退化应=SM-2 分，实际 ${m0.score}`)
 console.log('[4] 退化 OK ->', m0.score)
 
-// 有答题记录：accuracy=1, sm2=60, 零投入 → 1*100*0.5 + 60*0.3 + 0 = 68
+// 有答题记录：accuracy=1, sm2=60, 零投入/零阅读
+// → 1*100*0.45 + 60*0.25 + 0 + 0 = 60
 const m1 = compositeMastery({ sm2Score: 60, accuracy: 1 })
-assert(m1.score === 68, `综合应=68，实际 ${m1.score}`)
+assert(m1.score === 60, `综合应=60，实际 ${m1.score}`)
 console.log('[5] 综合计算 OK ->', m1.score)
 
-// 全对 + 高投入 → 高分
-const m2 = compositeMastery({ sm2Score: 80, accuracy: 1, studyMinutes: 120, askCount: 20 })
+// 全对 + 高投入 + 充分阅读 → 高分
+const m2 = compositeMastery({ sm2Score: 80, accuracy: 1, studyMinutes: 120, askCount: 20, readCount: 5, readDurationSec: 1800 })
 assert(m2.score >= 90, `高表现应≥90，实际 ${m2.score}`)
 assert(m2.status === 'mastered', '应判为已掌握')
-console.log('[6] 高分/状态 OK ->', m2.score, m2.status)
+console.log('[6] 高分/状态 OK ->', m2.score, m2.status, '(含阅读维度)')
 
 // 全错 → 低分/薄弱
 const m3 = compositeMastery({ sm2Score: 20, accuracy: 0 })

@@ -28,6 +28,9 @@ interface KnowledgeRow {
   last_review_at: string | null
   repetitions: number
   source: string
+  read_count: number
+  last_read_at: string | null
+  read_duration_sec: number
   create_time: string
   update_time: string
 }
@@ -55,6 +58,9 @@ function rowToKnowledge(r: KnowledgeRow): Knowledge {
     last_review_at: r.last_review_at,
     repetitions: r.repetitions,
     source: r.source as KnowledgeSource,
+    read_count: r.read_count,
+    last_read_at: r.last_read_at,
+    read_duration_sec: r.read_duration_sec,
     create_time: r.create_time,
     update_time: r.update_time,
   }
@@ -113,6 +119,9 @@ export class KnowledgeRepository {
       last_review_at: null,
       repetitions: 0,
       source: input.source ?? 'manual',
+      read_count: 0,
+      last_read_at: null,
+      read_duration_sec: 0,
       create_time: now,
       update_time: now,
     }
@@ -207,6 +216,32 @@ export class KnowledgeRepository {
         update_time: nowIso(),
       })
     return this.findById(id)
+  }
+
+  /**
+   * 标记一次阅读（R5）：read_count+1、刷新 last_read_at、累加停留秒数。
+   * 冷却判定由服务层负责（本方法只做无条件计数）。
+   */
+  markRead(id: string, at: string, durationSec = 0): boolean {
+    const r = this.db
+      .prepare(
+        `UPDATE knowledge SET read_count = read_count + 1, last_read_at = ?, read_duration_sec = read_duration_sec + ?
+         WHERE knowledge_id = ? AND deleted_at IS NULL`,
+      )
+      .run(at, Math.max(0, Math.round(durationSec)), id)
+    return r.changes > 0
+  }
+
+  /** 只累加停留时长（不增加阅读次数，用于同一阅读会话内的续时报数）。 */
+  addReadDuration(id: string, durationSec: number): boolean {
+    const sec = Math.max(0, Math.round(durationSec))
+    if (sec === 0) return false
+    const r = this.db
+      .prepare(
+        'UPDATE knowledge SET read_duration_sec = read_duration_sec + ? WHERE knowledge_id = ? AND deleted_at IS NULL',
+      )
+      .run(sec, id)
+    return r.changes > 0
   }
 
   /** 更新 SM-2 遗忘曲线参数（掌握度的事实源，由 ReviewService 调用）。 */

@@ -28,6 +28,9 @@ function gen(count: number): Knowledge[] {
       last_review_at: null,
       repetitions: 0,
       source: 'import',
+      read_count: 0,
+      last_read_at: null,
+      read_duration_sec: 0,
       create_time: now,
       update_time: now,
     })

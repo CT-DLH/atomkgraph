@@ -26,6 +26,19 @@ export interface CreateKnowledgeWithLayoutInput {
   source?: KnowledgeSource
 }
 
+/** 阅读计数冷却窗口：同一知识点每小时最多计入一次（防刷）。 */
+export const READ_COOLDOWN_MS = 60 * 60 * 1000
+
+/** 一次阅读上报的结果。 */
+export interface ReadResult {
+  knowledge_id: string
+  /** 本次是否计入阅读次数（冷却窗口内为 false，仅累加时长） */
+  counted: boolean
+  read_count: number
+  last_read_at: string | null
+  read_duration_sec: number
+}
+
 export class KnowledgeService {
   private repo: KnowledgeRepository
   private tags: TagRepository
@@ -137,6 +150,36 @@ export class KnowledgeService {
     if (!current) return null
     this.revisions.create(current, `edit #${current.edit_count + 1}`)
     return this.repo.update(id, patch)
+  }
+
+  /**
+   * 记录一次阅读（R5）：打开详情页时调用。
+   * - 冷却机制：距上次阅读不足 1 小时只累加停留时长，不增加次数（防刷）。
+   * - durationSec：本次停留秒数（前端离开页面/定时上报时回传）。
+   */
+  recordRead(id: string, opts: { durationSec?: number; now?: Date } = {}): ReadResult | null {
+    const current = this.repo.findById(id)
+    if (!current) return null
+    const now = opts.now ?? new Date()
+    const durationSec = Math.max(0, Math.round(opts.durationSec ?? 0))
+    const lastMs = current.last_read_at ? Date.parse(current.last_read_at) : NaN
+    const withinCooldown = Number.isFinite(lastMs) && now.getTime() - lastMs < READ_COOLDOWN_MS
+
+    if (withinCooldown) {
+      this.repo.addReadDuration(id, durationSec)
+    } else {
+      this.repo.markRead(id, now.toISOString(), durationSec)
+    }
+    const after = this.repo.findById(id)
+    return after
+      ? {
+          knowledge_id: id,
+          counted: !withinCooldown,
+          read_count: after.read_count,
+          last_read_at: after.last_read_at,
+          read_duration_sec: after.read_duration_sec,
+        }
+      : null
   }
 
   /** 某知识点的历史版本（最近优先）。 */

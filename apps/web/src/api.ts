@@ -1,6 +1,6 @@
 // 前端 API 客户端（薄封装，开发时经 Vite 代理到 server）
 
-import type { Knowledge, Tag, Draft, DraftProcessResult } from '@atomkgraph/shared'
+import type { Knowledge, Tag, Draft, DraftProcessResult, Comment, CommentGenerationResult, CommentTargetType } from '@atomkgraph/shared'
 
 export interface TreeNode {
   knowledge: Knowledge
@@ -149,4 +149,27 @@ export const api = {
       `/api/drafts/${encodeURIComponent(id)}/process`,
       json('POST', payload ?? {}),
     ),
+  // ---- R5 阅读计数 ----
+  /** 打开详情页时上报一次阅读；durationSec 为本次停留秒数。 */
+  recordRead: (id: string, durationSec?: number) =>
+    req<{ knowledge_id: string; counted: boolean; read_count: number; last_read_at: string | null; read_duration_sec: number }>(
+      `/api/knowledge/${encodeURIComponent(id)}/read`,
+      json('POST', durationSec != null ? { durationSec } : {}),
+    ),
+  // ---- R4 评论区（AI 模拟学生）----
+  comments: (targetType: CommentTargetType, targetId: string) =>
+    req<Comment[]>(
+      `/api/comments?target_type=${targetType}&target_id=${encodeURIComponent(targetId)}`,
+    ),
+  commentCount: (targetType: CommentTargetType, targetId: string) =>
+    req<{ open: number; total: number }>(
+      `/api/comments/count?target_type=${targetType}&target_id=${encodeURIComponent(targetId)}`,
+    ),
+  /** 让 AI 模拟学生挑刺（可选指定角色数）。 */
+  generateComments: (payload: { target_type: CommentTargetType; target_id: string; count?: number }) =>
+    req<CommentGenerationResult>('/api/comments/generate', json('POST', payload)),
+  updateComment: (id: string, patch: { status?: 'open' | 'adopted' | 'dismissed'; content?: string; suggestion?: string }) =>
+    req<Comment>(`/api/comments/${encodeURIComponent(id)}`, json('PATCH', patch)),
+  deleteComment: (id: string) =>
+    req<{ ok: boolean }>(`/api/comments/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 }

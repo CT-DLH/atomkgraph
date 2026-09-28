@@ -15,9 +15,21 @@ export interface MasteryWeights {
   sm2: number
   /** 学习时长/提问次数修正权重 */
   effort: number
+  /** R5 阅读维度权重（单独一维，权重给低：只反映"读过/看过几遍"） */
+  reading: number
 }
 
-export const DEFAULT_MASTERY_WEIGHTS: MasteryWeights = { accuracy: 0.5, sm2: 0.3, effort: 0.2 }
+/**
+ * 默认权重（R5 调整）。
+ * 原 50/30/20 无阅读维度；加入「阅读」后按 45/25/18/12 重分：
+ * 阅读是弱信号（看了不等于学会），故只占 12，且从各主因子等比让出。
+ */
+export const DEFAULT_MASTERY_WEIGHTS: MasteryWeights = {
+  accuracy: 0.45,
+  sm2: 0.25,
+  effort: 0.18,
+  reading: 0.12,
+}
 
 /**
  * 难度加权正确率（0-1）。
@@ -49,8 +61,20 @@ export function effortFactor(studyMinutes: number, askCount: number): number {
 }
 
 /**
+ * R5 阅读维度（0-1）：阅读次数与停留时长各占一半，均设饱和上限。
+ * 次数 5 次、时长 30 分钟即饱和——阅读是弱信号，不宜无限叠加。
+ * 从未阅读（次数 0）返回 0。
+ */
+export function readingFactor(readCount: number, readDurationSec: number): number {
+  if (readCount <= 0) return 0
+  const countPart = Math.min(1, readCount / 5)
+  const timePart = Math.min(1, Math.max(0, readDurationSec) / 60 / 30)
+  return 0.5 * countPart + 0.5 * timePart
+}
+
+/**
  * 综合掌握度（0-100）。
- * - 有答题记录：正确率×w.accuracy + sm2×w.sm2 + effort×100×w.effort
+ * - 有答题记录：正确率×wa + sm2×ws + effort×100×we + reading×100×wr
  * - 无答题记录：退化为纯 SM-2 派生分（保持与旧行为一致）
  */
 export function compositeMastery(input: {
@@ -58,6 +82,10 @@ export function compositeMastery(input: {
   accuracy: number | null
   studyMinutes?: number
   askCount?: number
+  /** R5：阅读次数（打开详情页计入） */
+  readCount?: number
+  /** R5：累计停留秒数 */
+  readDurationSec?: number
   weakThreshold?: number
   masteredThreshold?: number
   weights?: MasteryWeights
@@ -71,7 +99,12 @@ export function compositeMastery(input: {
     score = input.sm2Score
   } else {
     const effort = effortFactor(input.studyMinutes ?? 0, input.askCount ?? 0)
-    score = input.accuracy * 100 * w.accuracy + input.sm2Score * w.sm2 + effort * 100 * w.effort
+    const reading = readingFactor(input.readCount ?? 0, input.readDurationSec ?? 0)
+    score =
+      input.accuracy * 100 * w.accuracy +
+      input.sm2Score * w.sm2 +
+      effort * 100 * w.effort +
+      reading * 100 * w.reading
   }
   score = Math.max(0, Math.min(100, Math.round(score)))
   let status: Mastery['status'] = 'learning'

@@ -2,6 +2,7 @@
 // 运行：npx tsx scripts/test-db.ts
 
 import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
+import { SCHEMA_VERSION } from '../packages/core/src/db/schema.js'
 import { KnowledgeRepository } from '../packages/core/src/repositories/knowledge-repo.js'
 
 function assert(cond: unknown, msg: string): void {
@@ -65,9 +66,9 @@ try {
 assert(fkOk, '外键约束应阻止悬挂引用')
 console.log('[6] 外键约束 OK')
 
-// 7) 元信息版本
+// 7) 元信息版本（与 schema.ts 的 SCHEMA_VERSION 对齐，随迁移递增）
 const ver = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string }
-assert(ver.value === '1', 'schema_version 应为 1')
+assert(ver.value === String(SCHEMA_VERSION), `schema_version 应为 ${SCHEMA_VERSION}，实际 ${ver.value}`)
 console.log('[7] meta OK -> schema_version =', ver.value)
 
 closeDatabase()

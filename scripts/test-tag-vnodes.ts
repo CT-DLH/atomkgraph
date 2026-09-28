@@ -16,6 +16,7 @@ const K = (id: string, title: string, x: number, y: number, mastery: number, tag
   review_status: 'default', edit_count: 0, content_hash: '', deleted_at: null,
   pos_x: x, pos_y: y, pos_pinned: false, ease_factor: 2.5, interval_days: 0,
   last_review_at: null, repetitions: 0, source: 'manual',
+  read_count: 0, last_read_at: null, read_duration_sec: 0,
   create_time: '', update_time: '',
 })
 

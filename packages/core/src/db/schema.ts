@@ -1,7 +1,7 @@
 // AtomKGraph 数据层 Schema（依据计划书 5.1-5.7）
 // 采用 better-sqlite3 原生 SQL 建表，保持零 ORM 心智负担、便于向量扩展。
 
-export const SCHEMA_VERSION = 6
+export const SCHEMA_VERSION = 8
 
 /** 全部建表 DDL，按依赖顺序排列；使用 IF NOT EXISTS 保证幂等。 */
 export const SCHEMA_SQL = `
@@ -41,6 +41,10 @@ CREATE TABLE IF NOT EXISTS knowledge (
   last_review_at TEXT,
   repetitions    INTEGER NOT NULL DEFAULT 0,
   source         TEXT NOT NULL DEFAULT 'manual', -- dialog/import/manual/inferred
+  -- R5 阅读统计：打开详情页计数（每小时冷却防刷）+ 累计停留秒数
+  read_count        INTEGER NOT NULL DEFAULT 0,
+  last_read_at      TEXT,
+  read_duration_sec INTEGER NOT NULL DEFAULT 0,
   create_time    TEXT NOT NULL,
   update_time    TEXT NOT NULL
 );
@@ -158,6 +162,26 @@ CREATE TABLE IF NOT EXISTS draft (
   update_time  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_draft_status  ON draft(status, update_time DESC);
+
+-- R4 评论区（AI 模拟学生）：模拟学生向知识点/题目提问挑刺，暴露讲解不足。
+-- 目标是「建议」而非自动改写：建议由老师模型采纳后走正常 update 流程（存历史版本）。
+-- target_type = knowledge（知识点）/ question（题目）。
+-- status = open（待处理）/ adopted（已采纳，指建议已被应用）/ dismissed（已忽略）。
+CREATE TABLE IF NOT EXISTS comment (
+  comment_id  TEXT PRIMARY KEY,
+  target_type TEXT NOT NULL,                 -- knowledge/question
+  target_id   TEXT NOT NULL,                 -- 知识点 ID 或题目 ID
+  role        TEXT NOT NULL DEFAULT '学生',   -- 模拟学生角色名（预设角色）
+  persona     TEXT NOT NULL DEFAULT '',      -- 角色特征描述（"基础薄弱/爱钻牛角尖/跳步质疑"）
+  content     TEXT NOT NULL,                 -- 评论正文（提问/挑刺）
+  suggestion  TEXT NOT NULL DEFAULT '',      -- AI 给出的讲解优化建议（可为空）
+  status      TEXT NOT NULL DEFAULT 'open',  -- open/adopted/dismissed
+  source      TEXT NOT NULL DEFAULT 'ai',    -- ai/manual（预留真人社区）
+  model       TEXT NOT NULL DEFAULT '',      -- 生成该评论的模型（追溯）
+  create_time TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_comment_target ON comment(target_type, target_id, create_time DESC);
+CREATE INDEX IF NOT EXISTS idx_comment_status ON comment(status);
 
 -- 元信息表：记录 schema 版本，便于后续迁移
 CREATE TABLE IF NOT EXISTS meta (

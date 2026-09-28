@@ -56,6 +56,11 @@ function migrate(db: DB): void {
   // v5：question_knowledge 关联表（R6）——从旧 relate_knowledge_ids JSON 幂等迁移
   migrateQuestionKnowledge(db)
   // v6：draft 缓存区表由 SCHEMA_SQL 的 CREATE TABLE IF NOT EXISTS 建立，无需列迁移
+  // v7：R5 阅读统计列（read_count 起始全 0，last_read_at 为 NULL = 从未阅读）
+  addColumn('knowledge', 'read_count', 'INTEGER NOT NULL DEFAULT 0')
+  addColumn('knowledge', 'last_read_at', 'TEXT')
+  addColumn('knowledge', 'read_duration_sec', 'INTEGER NOT NULL DEFAULT 0')
+  // v8：comment 评论区表（R4）由 SCHEMA_SQL 的 CREATE TABLE IF NOT EXISTS 建立，无需列迁移
 }
 
 /**
