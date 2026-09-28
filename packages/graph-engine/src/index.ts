@@ -4,6 +4,7 @@
 
 export * from './types.js'
 export * from './viewport.js'
+export * from './partition.js'
 export * from './lod.js'
 export * from './status.js'
 export * from './build.js'

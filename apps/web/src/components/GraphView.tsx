@@ -11,6 +11,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   cullNodes,
   clusterNodes,
+  assignPartitions,
   colorForMastery,
   worldToScreen,
   screenToWorld,
@@ -79,7 +80,10 @@ export function GraphView({
 
     const lod = lodForZoom(vp.zoom)
     const visible = cullNodes(data.nodes, vp, size, 100)
-    const units = clusterNodes(visible, vp.zoom)
+    // R3 地基：父子感知聚合——按 parent_id 分区，只有同分区节点才允许合并。
+    // 分区由可见节点现算（分区边界依赖父链，裁剪后仍自洽）。
+    const { partitions, of: partOf } = assignPartitions(visible)
+    const units = clusterNodes(visible, vp.zoom, { partitionOf: partOf, partitions })
     const posOf = new Map(data.nodes.map((n) => [n.id, n]))
     const kindOf = new Map(data.nodes.map((n) => [n.id, n.kind ?? 'knowledge']))
     const isTag = (id: string) => kindOf.get(id) === 'tag'
