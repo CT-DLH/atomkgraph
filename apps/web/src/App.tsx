@@ -12,6 +12,7 @@ import { ReviewPanel } from './components/ReviewPanel.js'
 import { TagPanel } from './components/TagPanel.js'
 import { RevisionPanel } from './components/RevisionPanel.js'
 import { PathFinder } from './components/PathFinder.js'
+import { DraftPanel } from './components/DraftPanel.js'
 import { applyTheme, getInitialTheme, type Theme } from './theme.js'
 import { getLang, setLang, translate, type Lang } from './i18n.js'
 import type { Knowledge, Tag } from '@atomkgraph/shared'
@@ -19,7 +20,7 @@ import type { Knowledge, Tag } from '@atomkgraph/shared'
 /** UI 状态持久化：刷新后保留视图/选中/模式。 */
 const UI_KEY = 'akg-ui-state'
 interface UiState {
-  mode?: 'tree' | 'graph' | 'dashboard' | 'review' | 'tags' | 'path'
+  mode?: 'tree' | 'graph' | 'dashboard' | 'review' | 'tags' | 'path' | 'drafts'
   selectedId?: string | null
   readMode?: 'read' | 'cloze' | 'flip'
   showTagLayer?: boolean
@@ -203,6 +204,10 @@ export function App() {
       {mode === 'tags' ? (
         <main className="detail">
           <TagPanel />
+        </main>
+      ) : mode === 'drafts' ? (
+        <main className="detail">
+          <DraftPanel onImported={() => void reload()} />
         </main>
       ) : mode === 'path' ? (
         <main className="detail">

@@ -1,6 +1,6 @@
 ---
 name: atomkgraph-mcp
-description: 通过 AtomKGraph MCP 工具（akg_*）操作原子知识图谱学习系统——查/建知识点、导入拆解、讲解生成、题库练习、答题、掌握度与复习、语义搜索、历史版本。当用户在对话中要求构建/查询知识图谱、知识点、题库、复习、掌握度，或进行对话式知识构建（提到某主题、要求拆分/补充知识点）时使用。
+description: 通过 AtomKGraph MCP 工具（akg_*）操作原子知识图谱学习系统——查/建知识点、导入拆解、讲解生成、题库练习与语义搜题、答题、掌握度与复习、语义搜索、历史版本、缓存区草稿。当用户在对话中要求构建/查询知识图谱、知识点、题库、复习、掌握度、暂存未处理材料，或进行对话式知识构建（提到某主题、要求拆分/补充知识点）时使用。
 ---
 
 # AtomKGraph MCP
@@ -17,7 +17,7 @@ pnpm --filter @atomkgraph/server dev
 
 后端地址可用环境变量 `AKG_API_BASE` 覆盖。
 
-## 工具速查（25 个）
+## 工具速查（36 个）
 
 ### 知识库
 | 工具 | 说明 |
@@ -64,6 +64,27 @@ pnpm --filter @atomkgraph/server dev
 | `akg_knowledge_revisions` | 某知识点的历史版本列表（最近优先，含快照）|
 | `akg_rollback_knowledge` | 回滚到指定历史版本（回滚前先存当前状态）|
 
+### 题库向量检索（R6）
+| 工具 | 说明 |
+|------|------|
+| `akg_question_search` | 语义搜题（按自然语言查最相近题目，需 embedding key）|
+| `akg_reindex_questions` | 重建题目向量索引 |
+| `akg_auto_link` | 触发某知识点与语义相近题目的自动关联 |
+
+### 缓存区 / 草稿区（R1）
+> 用于暂存**未处理的原始材料**（跨学科、格式混乱皆可），再由固定模型 + 固定拆解规范统一入库。
+
+| 工具 | 说明 |
+|------|------|
+| `akg_draft_create` | 存草稿（不触发拆解）；`content` 必填，`title` 可选 |
+| `akg_draft_list` | 列草稿；`status` = `active`（活动）/ `archived`（归档），省略为全部 |
+| `akg_draft_get` | 读草稿全文（含上次处理结果摘要）——**AI 消费材料内容用这个** |
+| `akg_draft_update` | 编辑草稿内容/标题/备注 |
+| `akg_draft_process` | **处理并入库**：固定拆解管线 → 原子知识点树；`parent_id` 省略则由 AI 判断顶级 |
+| `akg_draft_archive` | 归档（移出活动区，材料保留）|
+| `akg_draft_unarchive` | 归档区转回活动区 |
+| `akg_draft_delete` | 删除草稿（已入库的知识点不受影响）|
+
 ## 对话式知识构建工作流（本系统核心用途）
 
 当用户在对话中**提到一个主题**（如「复合函数泰勒展开」）时：
@@ -77,6 +98,18 @@ pnpm --filter @atomkgraph/server dev
 5. **可选出题**：用 `akg_create_question` 挂配套题，或 `akg_draw_questions` 抽题练习。
 
 > 注意：`import` 是**批量**拆解（一次一段文本 → 一棵树）；`create_knowledge` 是**单点**增量录入。对话中逐个补充用后者更可控。
+
+## 缓存区工作流（R1）：先存后处理
+
+当用户**粘贴一大段材料但当下不处理**，或材料**跨学科/格式混乱**时，走缓存区而非直接 import：
+
+1. `akg_draft_create` 存入草稿（原样保留，不做任何加工）。
+2. 事后（或用户要求时）`akg_draft_get` 读全文 → 确认要处理的材料。
+3. `akg_draft_process` 处理入库——**无需重述拆解规范**，后端已内置固定模型 + 固定 prompt。
+4. 需要挂到某主题下时传 `parent_id`；省略则 AI 自行判断顶级。
+5. 处理完用 `akg_draft_archive` 归档（材料保留，可 `akg_draft_unarchive` 转回或再次处理）。
+
+> 关键区别：**处理不消耗草稿**（content 保留、状态不变，只记 `processed_at`）；**归档**是独立的第二动作。因此可重复处理、可追溯「这条材料生成过哪些知识点」。
 
 ## 讲解生成（通过 HTTP 或 Web）
 
@@ -96,6 +129,7 @@ pnpm --filter @atomkgraph/server dev
 9. **选择题**：选项存 `options` 数组，`answer` 存选项字母（如 `B` 或 `ABC`）。
 10. **跨分支概念用标签**：标签作为虚拟节点连接分散知识点（如 #中值定理 连微分/积分两形式）。
 11. 断网时 AI 拆解/出题/讲解不可用（依赖在线 API），但**已有数据读写仍可用**。
+12. **缓存区三态**：`active`（活动，待处理）→ 处理（记 `processed_at`，不消耗草稿）→ `archived`（归档，可转回）。删除草稿**不影响**已入库的知识点。
 
 ## 排错
 
@@ -104,6 +138,7 @@ pnpm --filter @atomkgraph/server dev
 | 工具返回「后端返回 404」 | 知识点/题目不存在或已软删除 |
 | 工具返回「后端返回 500」 | 常见于关系两端传了非知识点 ID（外键）|
 | `akg_health` 报错 | 后端未启动 → `pnpm --filter @atomkgraph/server dev` |
-| 导入报「超过 200 个原子点」 | 拆分文本后分次导入 |
+| 导入报「超过 200 个原子点」 | 拆分文本后分次导入；缓存区处理同理
 | explain 返回 503 | LLM 超时（推理模型慢）；换非推理模型或加超时 |
 | `akg_search` 返回 503 | 未配 embedding API key |
+| `akg_draft_process` 返回 503 | 同上（拆解依赖 LLM）；草稿内容不受影响，可配好 key 后重试 |

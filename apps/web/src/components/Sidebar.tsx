@@ -8,6 +8,7 @@ import {
   RotateCcw,
   Tags,
   Route,
+  StickyNote,
   PanelLeftClose,
   PanelLeftOpen,
   Sun,
@@ -23,7 +24,7 @@ import type { Theme } from '../theme.js'
 import type { Lang } from '../i18n.js'
 import { ImportPanel } from './ImportPanel.js'
 
-export type ViewMode = 'tree' | 'graph' | 'dashboard' | 'review' | 'tags' | 'path'
+export type ViewMode = 'tree' | 'graph' | 'dashboard' | 'review' | 'tags' | 'path' | 'drafts'
 
 const COLLAPSE_KEY = 'akg-sidebar-collapsed'
 
@@ -43,6 +44,7 @@ const VIEWS: { mode: ViewMode; icon: typeof Network; key: string }[] = [
   { mode: 'review', icon: RotateCcw, key: 'view.review' },
   { mode: 'tags', icon: Tags, key: 'view.tags' },
   { mode: 'path', icon: Route, key: 'view.path' },
+  { mode: 'drafts', icon: StickyNote, key: 'view.drafts' },
 ]
 
 /** 递归渲染树节点，可展开/收起。 */

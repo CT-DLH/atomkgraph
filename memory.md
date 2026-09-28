@@ -15,6 +15,8 @@
 | Phase 2 图谱与题库 | ✅ 完成 | 图谱引擎 + 题库 + 掌握度 + Web 集成 |
 | Phase 3 复习/仪表盘/向量 | ✅ 完成 | 复习提醒 + 仪表盘 + sqlite-vec 向量检索（**已用 NVIDIA embedding 真实验证**）|
 | Phase 4 进阶 | 🔶 部分 | ✅ 导入导出 + i18n；⬜ PDF/Word/飞书解析（长期重活）、多人协作预留 |
+| R1 缓存区（草稿区） | ✅ 完成 | draft 表 + DraftService + HTTP/MCP/Web；测试 11/11 + 端到端 9/9 |
+| R6 题库向量索引 + 关联表 | ✅ 完成 | 关联表 + 题库向量 + 自动关联；回归 10 套件全绿 |
 
 **唯一遗留阻塞**：Phase 0 的 P0（AI 拆解质量）需配 **LLM key** 才能验证——这是当前唯一未验证项。其余（含 Phase 3 语义检索）均已用真实 API 验证通过。
 
@@ -141,7 +143,7 @@
 - **.env 加载**：`apps/server/src/index.ts` 用 Node 内置 `process.loadEnvFile` 加载项目根 `.env`（无 key 时向量检索优雅降级）。
 - **DB 路径基于文件位置**：`index.ts` 用 `import.meta.url` 解析到 `apps/server/data/atomkgraph.db`，不依赖 cwd（曾出现从根目录启动误连空库）。
 - **embedding query/passage**：`EmbeddingFn(text, role?)`；索引用 passage、检索用 query。NVIDIA 需 `input_type` 参数才能正确区分。
-- **MCP 现 28 个工具**（原 17，Phase 2/3/4 加题库/图谱/导入/搜索/历史版本；R6 加题库语义搜题/重建/自动关联）。
+- **MCP 现 36 个工具**（原 17，Phase 2/3/4 加题库/图谱/导入/搜索/历史版本；R6 加题库语义搜题/重建/自动关联；R1 加草稿区 8 个）。
 - **MCP `akg_update_knowledge` 支持 `tag_ids`**（schema 已声明；client 为 Record 透传，后端 PATCH 整体转发）。
 - **MCP 接入**：`apps/mcp/mcp_config.json`（客户端配置）+ `apps/mcp/SKILL.md`（工具速查 + 对话式构建工作流）。CLI 侧 `apps/cli/SKILL.md` 已同步至实际命令。
 
@@ -206,6 +208,8 @@
 - 2026-09-22：**写入即索引（auto-index）**——`search-service` 抽出 `collectChunks`/`embedChunks`/`writeVectors`；新增 `indexMany(ids)`（先 embed 成功再清旧行，避免 API 失败丢索引）与 `removeKnowledge(id)`；`routes.ts` 加 `autoIndex()`（best-effort fire-and-forget，失败只记 warn 不阻塞写入），挂到 create/update/delete/import/rollback/explain-save 六路径；`ImportResult` 加 `ids` 字段。验证：创建测试点 5s 后搜索以 0.923 排第一，删除后索引行归 0
 - 2026-09-22：**删除子节点上提**——`knowledge-repo` 加 `reparentChildren(from, to)`；`KnowledgeService.remove()` 先查节点 → 直接子节点挂到其父 → 再软删除自身，避免孤儿节点。向量只编码 title+content（不含 parent_id），上提无需重建索引。验证：A→B→C 三级删 B，C 的 parent_id 从 B 变为 A
 - 2026-09-22：**2.3 同步与互斥知识点整理**（教材 PDF 扫描版，书 99–148）——新建 14 节点（软/硬件互斥实现 7、记录型信号量、信号量三应用、苹果橘子、自旋锁、管程 4）；增量更新 5 节点（生产者-消费者补 P 顺序死锁推演、读者-写者补两套完整代码、哲学家补伪代码、互斥锁补 acquire/release、解题方法补三步法）；建 6 条 related 关系
+- 2026-09-28：**R6 提交**（commit f45cca6）——题库关联表 + 题库向量索引 + 自动关联，15 文件
+- 2026-09-28：**R1 缓存区完成**——draft 表（schema v6）+ DraftRepository + DraftService（复用 ImportService 拆解管线）+ HTTP /api/drafts* + MCP 8 工具（共 36）+ Web DraftPanel「缓存区」视图。test-draft 11/11、verify-r1 9/9、回归 10 套件全绿。顺带修复 `scripts/test-question-search.ts` 两处类型/语法错误（根级 `tsc -b` 恢复全绿）
 
 ## 七、工具链教训
 
@@ -219,6 +223,31 @@
 - **tsx watch 可能卡住**：`pnpm --filter @atomkgraph/server dev` 的 tsx watch 偶发不监听，改用 `npx tsx <绝对路径>/src/index.ts` 异步启动更稳。
 - **两个数据库文件隐患**：项目根曾有误生成的空 `data/atomkgraph.db`；已修复 DB 路径为基于文件位置，并删除根目录空库。
 - **embedding 模型需看输入类型约定**：NVIDIA/E5/BGE 等常需 `query:`/`passage:` 前缀或 `input_type` 参数，否则检索区分度极低。
+
+## 三.8、R1 缓存区（草稿区）（2026-09-28）
+
+> 需求见 `docs/13-功能需求.md` R1 节；R6 提交 `f45cca6` 之后开始。
+
+**数据层**：`schema.ts` 新增 `draft` 表（**schema v5→v6**：draft_id/title/content/status(active|archived)/processed_at/result_json/note）；`repositories/draft-repo.ts`（create/findById/findAll(status)/countActive/update/markProcessed/setStatus/delete；`result_json` 脏数据容错返回 null）
+
+**服务层** `services/draft-service.ts`：
+- CRUD + `archive`/`unarchive` + `deriveDraftLabel`（无 title 时取内容首行去 `#`，截 40 字）
+- **`process(id, {parentId, tagIds})`**：复用 `ImportService`（SplitFn 依赖注入，默认 LLM 拆解管线），固定 prompt 无需调用方重述；处理**不消耗**草稿（content 保留、status 不变，仅记 `processed_at`+`result_json`）→ 可重复处理/追溯
+
+**HTTP**：`POST/GET /api/drafts`、`GET /api/drafts/count`、`GET/PATCH/DELETE /api/drafts/:id`、`POST /api/drafts/:id/{archive,unarchive,process}`。process 路径挂 `autoIndex`（向量索引）+ `autoLink`（题库自动关联），>200 点返回 413
+
+**MCP**：`akg_draft_create/list/get/update/process/archive/unarchive/delete`（8 个，**共 36 工具**）
+
+**Web**：`components/DraftPanel.tsx`（活动区/归档区 Tab + 列表 + 编辑 textarea + 处理入库 + 归档/删除）；`Sidebar` 新增 `drafts` 视图（StickyNote 图标）；i18n 加 `view.drafts`
+
+**测试**：`scripts/test-draft.ts` **11/11**；`apps/mcp/verify-r1.mjs` **9/9**（真实 HTTP + InMemory MCP 端到端，含处理入库/重复处理/归档流转/404）；回归 `scripts/run-r6-regression.mjs` 加入 test-draft 后 **10 套件全绿**
+
+**关键约定**：
+- 草稿处理与归档是**两个独立动作**：处理不自动归档，由用户手动归档（可再转回）
+- 待定细节已解决：拆解错误 → 走「入库后手动删 + `result_json` 追溯」（知识库已有历史版本机制）；「作为补充挂到已有知识点」→ 传 `parent_id` 即可
+- **verify 脚本放 `apps/mcp/`**：`@modelcontextprotocol/sdk` 只在 apps/mcp 的 node_modules 可解析，放根 `scripts/` 会 ERR_MODULE_NOT_FOUND（与 test-mcp.ts 同因）
+
+---
 
 ## 三.7、R6 题库关联表 + 向量索引（2026-09-28）
 

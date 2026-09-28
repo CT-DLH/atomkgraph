@@ -11,6 +11,7 @@ import {
   QuestionSearchService,
   ExportService,
   ExplainService,
+  DraftService,
   createEmbeddingFn,
   createEmbeddingBatchFn,
   TagRepository,
@@ -33,6 +34,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   const qsearch = new QuestionSearchService(db, createEmbeddingFn(), createEmbeddingBatchFn())
   const exporter = new ExportService(db)
   const explain = new ExplainService(db)
+  const drafts = new DraftService(db)
 
   /**
    * 写入后自动更新向量索引（best-effort，不阻塞主流程）。
@@ -464,6 +466,99 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
       return reply.code(400).send({ error: '无效的 bundle（缺 knowledge 数组）' })
     }
     return exporter.importJson(body as never)
+  })
+
+  // ---- 缓存区 / 草稿区（R1）----
+  /** 新建草稿（暂存原始材料，不触发拆解）。 */
+  app.post('/api/drafts', async (req, reply) => {
+    const body = req.body as { content?: string; title?: string; note?: string }
+    if (!body || typeof body.content !== 'string' || body.content.trim().length === 0) {
+      return reply.code(400).send({ error: 'content 必填' })
+    }
+    try {
+      return drafts.create({ content: body.content, title: body.title, note: body.note })
+    } catch (e) {
+      return reply.code(400).send({ error: (e as Error).message })
+    }
+  })
+
+  /** 列出草稿；?status=active|archived 过滤（省略返回全部）。 */
+  app.get('/api/drafts', async (req, reply) => {
+    const q = req.query as { status?: string }
+    if (q.status && q.status !== 'active' && q.status !== 'archived') {
+      return reply.code(400).send({ error: 'status 仅支持 active/archived' })
+    }
+    return drafts.list(q.status as never)
+  })
+
+  /** 活动草稿数量（侧栏角标）。 */
+  app.get('/api/drafts/count', async () => ({ active: drafts.countActive() }))
+
+  app.get('/api/drafts/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const d = drafts.get(id)
+    if (!d) return reply.code(404).send({ error: '草稿不存在' })
+    return d
+  })
+
+  /** 编辑草稿（内容/标题/备注；可改 status 实现归档/转回）。 */
+  app.patch('/api/drafts/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    try {
+      const updated = drafts.update(id, req.body as never)
+      if (!updated) return reply.code(404).send({ error: '草稿不存在' })
+      return updated
+    } catch (e) {
+      return reply.code(400).send({ error: (e as Error).message })
+    }
+  })
+
+  app.delete('/api/drafts/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const ok = drafts.remove(id)
+    if (!ok) return reply.code(404).send({ error: '草稿不存在' })
+    return { ok: true }
+  })
+
+  /** 归档（处理完的材料移出活动区）。 */
+  app.post('/api/drafts/:id/archive', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const d = drafts.archive(id)
+    if (!d) return reply.code(404).send({ error: '草稿不存在' })
+    return d
+  })
+
+  /** 归档区转回活动区。 */
+  app.post('/api/drafts/:id/unarchive', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const d = drafts.unarchive(id)
+    if (!d) return reply.code(404).send({ error: '草稿不存在' })
+    return d
+  })
+
+  /**
+   * 处理草稿：固定 AI 拆解 → 原子知识点树入库（无审核环节）。
+   * 可传 parent_id 指定挂载点；省略则由 AI 自行判断（顶级）。
+   */
+  app.post('/api/drafts/:id/process', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body ?? {}) as { parent_id?: string | null; tag_ids?: string[] }
+    try {
+      const r = await drafts.process(id, { parentId: body.parent_id ?? null, tagIds: body.tag_ids })
+      if (r.import.created > 200) {
+        return reply.code(413).send({
+          error: `单次处理超过 200 个原子点（实际 ${r.import.created}），请拆分草稿后再处理`,
+          created: r.import.created,
+        })
+      }
+      autoIndex(r.import.ids)
+      for (const root of r.import.roots) autoLink(root.knowledge_id, root.title, root.content)
+      return { draft: r.draft, result: r.result }
+    } catch (e) {
+      const msg = (e as Error).message
+      if (msg === '草稿不存在') return reply.code(404).send({ error: msg })
+      return reply.code(503).send({ error: msg })
+    }
   })
 
   // ---- 关联关系 ----

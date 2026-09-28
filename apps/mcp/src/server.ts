@@ -350,6 +350,103 @@ export const TOOLS: ToolDef[] = [
     },
     handler: (a) => api.autoLinkKnowledge(a.knowledge_id as string),
   },
+  {
+    name: 'akg_draft_create',
+    description:
+      '缓存区（R1）：把一段未处理的原始材料存入草稿区（不触发拆解）。适合从其他对话/来源粘贴的、跨学科或格式混乱的文本。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        content: str('原始材料（Markdown，必填）'),
+        title: str('可选标题（缺省时由内容首行推导）'),
+        note: str('可选备注'),
+      },
+      required: ['content'],
+    },
+    handler: (a) => api.createDraft(a),
+  },
+  {
+    name: 'akg_draft_list',
+    description: '缓存区（R1）：列出草稿。status 可选 active（活动）/ archived（归档区）；省略则全部。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['active', 'archived'], description: '过滤状态，省略返回全部' },
+      },
+      required: [],
+    },
+    handler: (a) => api.listDrafts(a.status as 'active' | 'archived' | undefined),
+  },
+  {
+    name: 'akg_draft_get',
+    description: '缓存区（R1）：读取单条草稿全文（含处理结果摘要），供 AI 直接消费材料内容。',
+    inputSchema: {
+      type: 'object',
+      properties: { draft_id: str('草稿 ID（必填）') },
+      required: ['draft_id'],
+    },
+    handler: (a) => api.getDraft(a.draft_id as string),
+  },
+  {
+    name: 'akg_draft_update',
+    description: '缓存区（R1）：编辑草稿内容/标题/备注。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        draft_id: str('草稿 ID（必填）'),
+        content: str('新内容'),
+        title: str('新标题'),
+        note: str('新备注'),
+      },
+      required: ['draft_id'],
+    },
+    handler: ({ draft_id, ...patch }) => api.updateDraft(draft_id as string, patch),
+  },
+  {
+    name: 'akg_draft_process',
+    description:
+      '缓存区（R1）：处理草稿——用固定模型 + 固定拆解规范把材料拆解为原子知识点树并直接入库（无审核环节）。多学科由 AI 自动判断；parent_id 省略则建为顶级。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        draft_id: str('草稿 ID（必填）'),
+        parent_id: str('可选，挂到已有父节点下；省略则由 AI 自行判断'),
+        tag_ids: { type: 'array', items: { type: 'string' }, description: '标签 ID 数组' },
+      },
+      required: ['draft_id'],
+    },
+    handler: ({ draft_id, ...payload }) => api.processDraft(draft_id as string, payload),
+  },
+  {
+    name: 'akg_draft_archive',
+    description: '缓存区（R1）：归档草稿（移出活动区，材料保留，可再转回或重新处理）。',
+    inputSchema: {
+      type: 'object',
+      properties: { draft_id: str('草稿 ID（必填）') },
+      required: ['draft_id'],
+    },
+    handler: (a) => api.archiveDraft(a.draft_id as string),
+  },
+  {
+    name: 'akg_draft_unarchive',
+    description: '缓存区（R1）：把归档区草稿转回活动区。',
+    inputSchema: {
+      type: 'object',
+      properties: { draft_id: str('草稿 ID（必填）') },
+      required: ['draft_id'],
+    },
+    handler: (a) => api.unarchiveDraft(a.draft_id as string),
+  },
+  {
+    name: 'akg_draft_delete',
+    description: '缓存区（R1）：删除草稿（材料已入库或不再需要）。',
+    inputSchema: {
+      type: 'object',
+      properties: { draft_id: str('草稿 ID（必填）') },
+      required: ['draft_id'],
+    },
+    handler: (a) => api.deleteDraft(a.draft_id as string),
+  },
 ]
 
 /** 构建 MCP 服务器实例（可注入以便测试）。 */

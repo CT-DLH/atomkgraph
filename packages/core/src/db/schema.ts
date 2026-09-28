@@ -1,7 +1,7 @@
 // AtomKGraph 数据层 Schema（依据计划书 5.1-5.7）
 // 采用 better-sqlite3 原生 SQL 建表，保持零 ORM 心智负担、便于向量扩展。
 
-export const SCHEMA_VERSION = 5
+export const SCHEMA_VERSION = 6
 
 /** 全部建表 DDL，按依赖顺序排列；使用 IF NOT EXISTS 保证幂等。 */
 export const SCHEMA_SQL = `
@@ -142,6 +142,22 @@ CREATE TABLE IF NOT EXISTS review_history (
 );
 CREATE INDEX IF NOT EXISTS idx_revhist_kid  ON review_history(knowledge_id);
 CREATE INDEX IF NOT EXISTS idx_revhist_date ON review_history(reviewed_at);
+
+-- R1 缓存区（草稿区）：暂存从其他来源粘贴的原始材料，再由固定 AI 统一拆解入库。
+-- 状态流转：active（活动，待处理/未处理）→ archived（已归档，可转回）。
+-- 处理结果记录在 processed_at / result_* 字段，便于追溯「这条草稿生成了哪些知识点」。
+CREATE TABLE IF NOT EXISTS draft (
+  draft_id     TEXT PRIMARY KEY,
+  title        TEXT NOT NULL DEFAULT '',      -- 可选标题（缺省时由内容首行生成）
+  content      TEXT NOT NULL,                 -- 原始材料（Markdown，可编辑）
+  status       TEXT NOT NULL DEFAULT 'active',-- active/archived
+  processed_at TEXT,                          -- 最近一次处理时间（null = 从未处理）
+  result_json  TEXT NOT NULL DEFAULT '{}',    -- 处理结果摘要 JSON（created/ids/roots）
+  note         TEXT NOT NULL DEFAULT '',      -- 备注
+  create_time  TEXT NOT NULL,
+  update_time  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_draft_status  ON draft(status, update_time DESC);
 
 -- 元信息表：记录 schema 版本，便于后续迁移
 CREATE TABLE IF NOT EXISTS meta (

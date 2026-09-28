@@ -1,6 +1,6 @@
 // 前端 API 客户端（薄封装，开发时经 Vite 代理到 server）
 
-import type { Knowledge, Tag } from '@atomkgraph/shared'
+import type { Knowledge, Tag, Draft, DraftProcessResult } from '@atomkgraph/shared'
 
 export interface TreeNode {
   knowledge: Knowledge
@@ -131,4 +131,22 @@ export const api = {
       length: number
       chain: string[]
     }>(`/api/mainline/${encodeURIComponent(parentId)}`),
+  // ---- 缓存区 / 草稿区（R1）----
+  drafts: (status?: 'active' | 'archived') =>
+    req<Draft[]>(`/api/drafts${status ? `?status=${status}` : ''}`),
+  createDraft: (payload: { content: string; title?: string; note?: string }) =>
+    req<Draft>('/api/drafts', json('POST', payload)),
+  updateDraft: (id: string, patch: { content?: string; title?: string; note?: string }) =>
+    req<Draft>(`/api/drafts/${encodeURIComponent(id)}`, json('PATCH', patch)),
+  deleteDraft: (id: string) =>
+    req<{ ok: boolean }>(`/api/drafts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  archiveDraft: (id: string) =>
+    req<Draft>(`/api/drafts/${encodeURIComponent(id)}/archive`, { method: 'POST' }),
+  unarchiveDraft: (id: string) =>
+    req<Draft>(`/api/drafts/${encodeURIComponent(id)}/unarchive`, { method: 'POST' }),
+  processDraft: (id: string, payload?: { parent_id?: string | null; tag_ids?: string[] }) =>
+    req<{ draft: Draft; result: DraftProcessResult }>(
+      `/api/drafts/${encodeURIComponent(id)}/process`,
+      json('POST', payload ?? {}),
+    ),
 }

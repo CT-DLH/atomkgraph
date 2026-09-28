@@ -11,6 +11,7 @@ const tests = [
   'test-revision.ts',
   'test-question-link.ts',
   'test-question-search.ts',
+  'test-draft.ts',
 ]
 
 let failed = 0

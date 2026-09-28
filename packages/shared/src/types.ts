@@ -128,3 +128,32 @@ export interface KnowledgeRevision {
   change_note: string
   create_time: string
 }
+
+/** 草稿状态（R1 缓存区）：active = 活动待处理；archived = 已归档。 */
+export type DraftStatus = 'active' | 'archived'
+
+/** 缓存区草稿（R1）：暂存未处理的原始材料，由固定 AI 统一拆解入库。 */
+export interface Draft {
+  draft_id: string
+  /** 可选标题；为空时由内容首行推导展示名 */
+  title: string
+  /** 原始材料（Markdown，可编辑） */
+  content: string
+  status: DraftStatus
+  /** 最近一次处理时间（null = 从未处理） */
+  processed_at: string | null
+  /** 处理结果摘要（created 数量 / ids / roots），未处理时为空对象 */
+  result: DraftProcessResult | null
+  note: string
+  create_time: string
+  update_time: string
+}
+
+/** 草稿处理（AI 拆解入库）结果摘要。 */
+export interface DraftProcessResult {
+  created: number
+  totalNodes: number
+  ids: string[]
+  roots: Array<{ knowledge_id: string; title: string }>
+  processed_at: string
+}

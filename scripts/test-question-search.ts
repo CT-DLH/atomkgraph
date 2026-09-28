@@ -20,7 +20,7 @@ function mockEmbed(text: string): number[] {
     const bg = s.slice(i, i + 2)
     let h = 0
     for (let j = 0; j < bg.length; j++) h = (h * 31 + bg.charCodeAt(j)) >>> 0
-    v[h % DIM] += 1
+    v[h % DIM] = (v[h % DIM] ?? 0) + 1
   }
   const norm = Math.sqrt(v.reduce((a, b) => a + b * b, 0)) || 1
   return v.map((x) => x / norm)

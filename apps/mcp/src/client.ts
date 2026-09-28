@@ -127,6 +127,29 @@ export const api = {
     if (payload.maxDifficulty != null) params.set('maxDifficulty', String(payload.maxDifficulty))
     return request<unknown[]>('GET', `/api/quiz/draw?${params.toString()}`)
   },
+
+  // 缓存区 / 草稿区（R1）
+  createDraft: (payload: Record<string, unknown>) =>
+    request<Record<string, unknown>>('POST', '/api/drafts', payload),
+  listDrafts: (status?: 'active' | 'archived') =>
+    request<unknown[]>('GET', `/api/drafts${status ? `?status=${status}` : ''}`),
+  draftCount: () => request<{ active: number }>('GET', '/api/drafts/count'),
+  getDraft: (id: string) =>
+    request<Record<string, unknown>>('GET', `/api/drafts/${encodeURIComponent(id)}`),
+  updateDraft: (id: string, patch: Record<string, unknown>) =>
+    request<Record<string, unknown>>('PATCH', `/api/drafts/${encodeURIComponent(id)}`, patch),
+  deleteDraft: (id: string) =>
+    request<{ ok: boolean }>('DELETE', `/api/drafts/${encodeURIComponent(id)}`),
+  archiveDraft: (id: string) =>
+    request<Record<string, unknown>>('POST', `/api/drafts/${encodeURIComponent(id)}/archive`),
+  unarchiveDraft: (id: string) =>
+    request<Record<string, unknown>>('POST', `/api/drafts/${encodeURIComponent(id)}/unarchive`),
+  processDraft: (id: string, payload: Record<string, unknown>) =>
+    request<Record<string, unknown>>(
+      'POST',
+      `/api/drafts/${encodeURIComponent(id)}/process`,
+      payload,
+    ),
 }
 
 export type Api = typeof api

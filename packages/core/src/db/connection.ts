@@ -55,6 +55,7 @@ function migrate(db: DB): void {
   addColumn('question', 'options', "TEXT NOT NULL DEFAULT '[]'")
   // v5：question_knowledge 关联表（R6）——从旧 relate_knowledge_ids JSON 幂等迁移
   migrateQuestionKnowledge(db)
+  // v6：draft 缓存区表由 SCHEMA_SQL 的 CREATE TABLE IF NOT EXISTS 建立，无需列迁移
 }
 
 /**
