@@ -310,8 +310,14 @@ button.link {
   min-height: 0;
   cursor: grab;
   display: block;
+  /* 关键：接管全部手势，禁止浏览器默认的整页缩放/滚动/双击放大 */
+  touch-action: none;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .graph-canvas:active { cursor: grabbing; }
+.graph-hint { margin-left: auto; color: var(--fg-dim); }
 
 /* ---- 题目卡片（模块4） ---- */
 .q-panel { margin-top: 32px; border-top: 1px solid var(--border); padding-top: 16px; }

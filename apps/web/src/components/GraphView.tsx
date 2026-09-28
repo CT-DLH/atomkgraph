@@ -1,17 +1,30 @@
 // 图谱视图（模块2）：Canvas 渲染 + 视口/裁剪/LOD，复用 @atomkgraph/graph-engine 纯逻辑。
 // 节点位置来自知识点的固定坐标（pos_x/pos_y）；颜色编码掌握度。
+//
+// 交互统一走 Pointer Events：
+// - 单指/鼠标拖动 → 平移
+// - 双指捏合 → 缩放（以两指中点为锚点，始终保持该点世界坐标不动）
+// - 滚轮 / Ctrl+滚轮 → 缩放；触控板双指滚动 → 平移
+// 关键：canvas 必须 touch-action:none，否则浏览器会拦截手势并对整页做缩放（原来的 bug）。
 
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   cullNodes,
   clusterNodes,
   colorForMastery,
   worldToScreen,
+  screenToWorld,
   zoomAt,
   lodForZoom,
+  MIN_ZOOM,
+  MAX_ZOOM,
   type GraphData,
   type Viewport,
 } from '@atomkgraph/graph-engine'
+
+/** 求两指距离 */
+const distance = (a: { x: number; y: number }, b: { x: number; y: number }): number =>
+  Math.hypot(a.x - b.x, a.y - b.y)
 
 export function GraphView({
   data,
@@ -22,7 +35,14 @@ export function GraphView({
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const [vp, setVp] = useState<Viewport>({ cx: 0, cy: 0, zoom: 0.6 })
+  /** 激活的指针（id → 屏幕坐标，相对 canvas 左上角） */
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map())
+  /** 单指拖动起点（同时保存视口快照，避免拖动中依赖陈旧 vp） */
   const dragRef = useRef<{ x: number; y: number; cx: number; cy: number } | null>(null)
+  /** 双指捏合起点（距离 + 中点 + 视口快照） */
+  const pinchRef = useRef<{ dist: number; cx: number; cy: number; zoom: number } | null>(null)
+  /** 点击命中判定：拖动超过阈值则不触发选节点 */
+  const movedRef = useRef(false)
 
   // 首次加载时把视口对准节点质心
   useEffect(() => {
@@ -125,38 +145,128 @@ export function GraphView({
     }
   }, [data, vp])
 
-  // 交互：拖拽平移 + 滚轮缩放 + 点击选节点
-  const onWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+  /** 指针相对 canvas 的坐标 */
+  const localPoint = (e: { clientX: number; clientY: number }): { x: number; y: number } => {
+    const canvas = canvasRef.current!
+    const rect = canvas.getBoundingClientRect()
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top }
+  }
+
+  const canvasSize = (): { width: number; height: number } => ({
+    width: canvasRef.current?.clientWidth ?? 0,
+    height: canvasRef.current?.clientHeight ?? 0,
+  })
+
+  /**
+   * 滚轮 / 触控板（non-passive 注册，故可 preventDefault）。
+   * - ctrlKey/metaKey：浏览器把触控板「捏合」合成为 Ctrl+wheel → 缩放
+   * - 普通 wheel：触控板双指滑动 → 平移
+   */
+  const onWheel = useCallback((e: WheelEvent) => {
+    e.preventDefault()
     const canvas = canvasRef.current
     if (!canvas) return
-    const rect = canvas.getBoundingClientRect()
-    const size = { width: canvas.clientWidth, height: canvas.clientHeight }
-    const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1
-    setVp((v) => zoomAt(v, size, e.clientX - rect.left, e.clientY - rect.top, factor))
+    const p = localPoint(e)
+    const size = canvasSize()
+    if (e.ctrlKey || e.metaKey) {
+      // 捏合 / Ctrl+滚轮：以光标为锚点缩放
+      const factor = Math.exp(-e.deltaY * 0.01)
+      setVp((v) => zoomAt(v, size, p.x, p.y, factor))
+    } else {
+      // 触控板双指滑动：平移（按当前缩放折算世界位移）
+      setVp((v) => ({ ...v, cx: v.cx + e.deltaX / v.zoom, cy: v.cy + e.deltaY / v.zoom }))
+    }
+  }, [])
+
+  // wheel 需 non-passive 才能 preventDefault（阻止浏览器对整页缩放）
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    canvas.addEventListener('wheel', onWheel, { passive: false })
+    return () => canvas.removeEventListener('wheel', onWheel)
+  }, [onWheel])
+
+  const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = e.currentTarget
+    canvas.setPointerCapture(e.pointerId)
+    const p = localPoint(e)
+    pointersRef.current.set(e.pointerId, p)
+    movedRef.current = false
+
+    const pts = [...pointersRef.current.values()]
+    if (pts.length === 1) {
+      // 单指/鼠标：开始平移
+      dragRef.current = { x: p.x, y: p.y, cx: vp.cx, cy: vp.cy }
+      pinchRef.current = null
+    } else if (pts.length === 2) {
+      // 双指：开始捏合
+      const [a, b] = pts as [{ x: number; y: number }, { x: number; y: number }]
+      dragRef.current = null
+      pinchRef.current = {
+        dist: Math.max(1, distance(a, b)),
+        cx: (a.x + b.x) / 2,
+        cy: (a.y + b.y) / 2,
+        zoom: vp.zoom,
+      }
+    }
   }
 
-  const onMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    dragRef.current = { x: e.clientX, y: e.clientY, cx: vp.cx, cy: vp.cy }
-  }
+  const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!pointersRef.current.has(e.pointerId)) return
+    const p = localPoint(e)
+    pointersRef.current.set(e.pointerId, p)
+    const pts = [...pointersRef.current.values()]
 
-  const onMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (pts.length >= 2 && pinchRef.current) {
+      const [a, b] = pts as [{ x: number; y: number }, { x: number; y: number }]
+      const start = pinchRef.current
+      const dist = Math.max(1, distance(a, b))
+      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
+      movedRef.current = true
+      const scale = dist / start.dist
+      const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, start.zoom * scale))
+      // 以「起始视口 + 起始中点」为基准换算，保证捏合中点世界坐标稳定：
+      // 先求起始中点对应的世界坐标，再令新视口使该世界点落在当前中点。
+      const size = canvasSize()
+      const startVp: Viewport = { cx: start.cx, cy: start.cy, zoom: start.zoom }
+      const anchor = screenToWorld(start.cx, start.cy, startVp, size)
+      const cx = anchor.x - (mid.x - size.width / 2) / newZoom
+      const cy = anchor.y - (mid.y - size.height / 2) / newZoom
+      setVp({ cx, cy, zoom: newZoom })
+      return
+    }
+
     const d = dragRef.current
     if (!d) return
-    setVp((v) => ({ ...v, cx: d.cx - (e.clientX - d.x) / v.zoom, cy: d.cy - (e.clientY - d.y) / v.zoom }))
+    const dx = p.x - d.x
+    const dy = p.y - d.y
+    if (Math.hypot(dx, dy) > 3) movedRef.current = true
+    setVp((v) => ({ ...v, cx: d.cx - dx / v.zoom, cy: d.cy - dy / v.zoom }))
   }
 
-  const onMouseUp = () => {
-    dragRef.current = null
+  const endPointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    pointersRef.current.delete(e.pointerId)
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    }
+    const pts = [...pointersRef.current.values()]
+    if (pts.length === 0) {
+      dragRef.current = null
+      pinchRef.current = null
+    } else if (pts.length === 1) {
+      // 捏合中松开一指 → 平滑转为平移，避免跳变
+      pinchRef.current = null
+      dragRef.current = { x: pts[0].x, y: pts[0].y, cx: vp.cx, cy: vp.cy }
+    }
   }
 
   const onClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!onSelect) return
+    if (!onSelect || movedRef.current) return
     const canvas = canvasRef.current
     if (!canvas) return
-    const rect = canvas.getBoundingClientRect()
-    const size = { width: canvas.clientWidth, height: canvas.clientHeight }
-    const sx = e.clientX - rect.left
-    const sy = e.clientY - rect.top
+    const size = canvasSize()
+    const sx = e.clientX - canvas.getBoundingClientRect().left
+    const sy = e.clientY - canvas.getBoundingClientRect().top
     // 命中检测：找最近且在半径内的节点
     let hit: string | null = null
     let best = 14 * 14
@@ -171,25 +281,33 @@ export function GraphView({
     if (hit) onSelect(hit)
   }
 
+  const zoomBy = (factor: number) => {
+    const size = canvasSize()
+    setVp((v) => zoomAt(v, size, size.width / 2, size.height / 2, factor))
+  }
+
   return (
     <div className="graph-view">
       <div className="graph-toolbar">
         <span>节点 {data.nodes.length} · 边 {data.edges.length}</span>
         <span>掌握 {data.stats?.mastered ?? 0} · 薄弱 {data.stats?.weak ?? 0}</span>
         <span>缩放 {vp.zoom.toFixed(2)}（{lodForZoom(vp.zoom)}）</span>
-        <button onClick={() => setVp((v) => ({ ...v, zoom: Math.min(8, v.zoom * 1.3) }))}>放大</button>
-        <button onClick={() => setVp((v) => ({ ...v, zoom: Math.max(0.05, v.zoom / 1.3) }))}>缩小</button>
+        <button onClick={() => zoomBy(1.3)}>放大</button>
+        <button onClick={() => zoomBy(1 / 1.3)}>缩小</button>
+        <button onClick={() => setVp((v) => ({ ...v, zoom: 1 }))}>重置</button>
+        <span className="graph-hint">拖动平移 · 双指捏合/滚轮缩放</span>
       </div>
       <canvas
         ref={canvasRef}
         className="graph-canvas"
-        onWheel={onWheel}
-        onMouseDown={onMouseDown}
-        onMouseMove={onMouseMove}
-        onMouseUp={onMouseUp}
-        onMouseLeave={onMouseUp}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={endPointer}
+        onPointerCancel={endPointer}
+        onPointerLeave={endPointer}
         onClick={onClick}
       />
     </div>
   )
 }
+
