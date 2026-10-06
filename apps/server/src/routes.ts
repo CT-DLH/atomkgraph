@@ -13,8 +13,14 @@ import {
   ExplainService,
   DraftService,
   CommentService,
-  createEmbeddingFn,
-  createEmbeddingBatchFn,
+  SettingsService,
+  RecallService,
+  JudgeService,
+  createEmbedder,
+  type Embedder,
+  type EmbeddingFn,
+  type EmbeddingBatchFn,
+  type SettingsPatch,
   TagRepository,
   QuestionRepository,
   RelationRepository,
@@ -31,8 +37,29 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   const importer = new ImportService(db)
   const quiz = new QuizService(db, review)
   const stats = new StatsService(db, review)
-  const search = new SearchService(db, createEmbeddingFn(), createEmbeddingBatchFn())
-  const qsearch = new QuestionSearchService(db, createEmbeddingFn(), createEmbeddingBatchFn())
+  const settings = new SettingsService(db)
+
+  // 占位后端：真实实现由下面的 applyEmbedder 按设置页配置注入（启动时立即执行一次）。
+  // 这样可以热切换 provider 而无需重启服务 —— 索引本身是可重建缓存，换后端只需重建。
+  const placeholderEmbed: EmbeddingFn = () =>
+    Promise.reject(new Error('embedding 后端尚未初始化'))
+  const search = new SearchService(db, placeholderEmbed)
+  const qsearch = new QuestionSearchService(db, placeholderEmbed)
+
+  /** 按当前设置构造 embedding 后端，并接到两个检索服务上；返回新后端实例。 */
+  const applyEmbedder = (): Embedder => {
+    const s = settings.get().embedding
+    const embedder = createEmbedder(s, settings.resolveApiKey(s))
+    const fn: EmbeddingFn = (text, role) => embedder.embed(text, role)
+    const batch: EmbeddingBatchFn = (texts, role) => embedder.embedBatch(texts, role)
+    search.setEmbedder(fn, batch)
+    qsearch.setEmbedder(fn, batch)
+    return embedder
+  }
+
+  const recall = new RecallService(db, settings, search)
+  const judge = new JudgeService(recall, settings)
+  applyEmbedder()
   const exporter = new ExportService(db)
   const explain = new ExplainService(db)
   const drafts = new DraftService(db)
@@ -85,6 +112,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
       weight: body.weight as number | undefined,
       difficulty: body.difficulty as number | undefined,
       source: body.source as never,
+      is_orphan: body.is_orphan === true,
     })
     autoIndex(created.knowledge_id)
     autoLink(created.knowledge_id, created.title, created.content)
@@ -93,11 +121,55 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
 
   app.get('/api/knowledge', async () => knowledge.list())
 
-  /** 树视图（列表/树视图接口，Phase 1 核心）。 */
+  /**
+   * 未归档的孤立知识点（R10「未归档岛」）：渐进式建树的暂存区。
+   *
+   * ⚠️ 必须注册在 `/api/knowledge/:id` **之前**，否则 `:id` 会把
+   * `orphans` 当成知识点 id 吃掉、返回 404。
+   */
+  app.get('/api/knowledge/orphans', async () => knowledge.orphans())
+
+  /** 树视图（列表/树视图接口，Phase 1 核心）。含讲解正文，给 Web 前端用。 */
   app.get('/api/knowledge/tree', async (req) => {
     const q = req.query as { rootId?: string }
     return knowledge.tree(q.rootId ?? null)
   })
+
+  /**
+   * 树视图「瘦身版」（上下文友好）：只返回节点名 + 结构 + 标签，**不含讲解正文**。
+   *
+   * 与 `/api/knowledge/tree` 的分工：后者是给 Web 渲染用的完整实体；这里的
+   * 每个节点只有 id/title/child_count/knowledge_type/tags 五个短字段——因为
+   * 这个返回值会被 AI 直接读进上下文，正文占了 95% 以上的体积却往往用不上。
+   *
+   * 查询参数：`rootId` `depth`（默认 2）`children`（默认 20）`filter`（标题关键词）
+   * `content=1`（附带截断正文）`contentChars`（默认 200）。
+   */
+  app.get('/api/knowledge/outline', async (req) => {
+    const q = req.query as {
+      rootId?: string
+      depth?: string
+      children?: string
+      filter?: string
+      content?: string
+      contentChars?: string
+    }
+    const num = (v: string | undefined): number | undefined => {
+      if (v === undefined || v === '') return undefined
+      const n = Number(v)
+      return Number.isFinite(n) ? n : undefined
+    }
+    return knowledge.outline(q.rootId ?? null, {
+      maxDepth: num(q.depth),
+      maxChildren: num(q.children),
+      filter: q.filter,
+      includeContent: q.content === '1' || q.content === 'true',
+      contentChars: num(q.contentChars),
+    })
+  })
+
+  /** 列表瘦身版：只给 id/title/parent/标签/正文长度，不含正文。 */
+  app.get('/api/knowledge/brief', async () => knowledge.listBrief())
 
   app.get('/api/knowledge/:id', async (req, reply) => {
     const { id } = req.params as { id: string }
@@ -245,6 +317,70 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
 
   // ---- 仪表盘统计（模块5） ----
   app.get('/api/dashboard', async () => stats.dashboard())
+
+  // ---- 设置（embedding 后端 / 召回通道 / 判定层）----
+  /** 读取设置。API key 只回传「有没有」，不回传明文。 */
+  app.get('/api/settings', async () => settings.publicView())
+
+  /**
+   * 修改设置。改完立即热切换 embedding 后端。
+   * 换了后端（或模型）后向量维度可能变化，旧索引不可用，需重建。
+   */
+  app.patch('/api/settings', async (req, reply) => {
+    const body = req.body as SettingsPatch
+    if (!body || typeof body !== 'object') {
+      return reply.code(400).send({ error: 'body 必填' })
+    }
+    settings.save(body)
+    const embedder = applyEmbedder()
+    return {
+      settings: settings.publicView(),
+      backend: embedder.label,
+      reindex_required: true,
+    }
+  })
+
+  /** 测试 embedding 连通性（不落库，用完即弃）。 */
+  app.post('/api/settings/embedding/test', async () => {
+    const s = settings.get().embedding
+    const embedder = createEmbedder(s, settings.resolveApiKey(s))
+    return { backend: embedder.label, ...(await embedder.probe()) }
+  })
+
+  // ---- 召回层（R7）：多路融合，只给候选不做判定 ----
+  /** 关键词召回：不调 LLM，纯本地多路融合，用于搜索框等即时场景。 */
+  app.get('/api/recall', async (req, reply) => {
+    const q = req.query as { q?: string; content?: string; limit?: string }
+    if (!q.q) return reply.code(400).send({ error: 'q 必填' })
+    return recall.recall(
+      { title: q.q, content: q.content },
+      q.limit ? Number(q.limit) : undefined,
+    )
+  })
+
+  /**
+   * R7 智能归并：召回候选 + LLM 判定（新增 / 合并 / 补充 / 关联）。
+   * action=recall 时只召回不判定，便于前端先出候选再决定要不要调模型。
+   */
+  app.post('/api/knowledge/propose', async (req, reply) => {
+    const body = req.body as {
+      title?: string
+      content?: string
+      tag_ids?: string[]
+      exclude_id?: string
+      limit?: number
+      skip_judge?: boolean
+    }
+    if (!body?.title) return reply.code(400).send({ error: 'title 必填' })
+    return judge.propose({
+      title: body.title,
+      content: body.content,
+      tag_ids: body.tag_ids,
+      exclude_id: body.exclude_id,
+      limit: body.limit,
+      skipJudge: body.skip_judge === true,
+    })
+  })
 
   // ---- 向量语义检索（模块6） ----
   /** 语义搜索：需配置 embedding API key，否则返回空并提示。 */

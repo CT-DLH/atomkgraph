@@ -24,7 +24,7 @@ export function toBool(v: unknown): boolean {
   return v === 1 || v === true
 }
 
-export function fromBool(v: boolean): number {
+export function fromBool(v: boolean | undefined): number {
   return v ? 1 : 0
 }
 

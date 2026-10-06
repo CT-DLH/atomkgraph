@@ -4,6 +4,45 @@
 
 const BASE = process.env.AKG_API_BASE ?? 'http://127.0.0.1:3939'
 
+/**
+ * 树视图瘦身节点的本地类型声明。
+ *
+ * 刻意**不** `@atomkgraph/core` 导类型：本包只依赖 shared（薄客户端约定），
+ * 这里按 HTTP 契约手写一份最小结构。字段与 core 的 `KnowledgeOutlineNode` 一致。
+ */
+export interface OutlineNode {
+  id: string
+  title: string
+  child_count: number
+  knowledge_type: string
+  is_orphan?: true
+  tags?: string[]
+  content?: string
+  content_truncated?: true
+  children?: OutlineNode[]
+  truncated?: true
+}
+
+export interface KnowledgeOutline {
+  roots: OutlineNode[]
+  total_nodes: number
+  returned_nodes: number
+  depth_limit: number | null
+  children_limit: number | null
+  filter: string | null
+}
+
+/** 列表瘦身节点（对应 core 的 `KnowledgeBrief`）。 */
+export interface KnowledgeBrief {
+  id: string
+  title: string
+  parent_id: string | null
+  knowledge_type: string
+  is_orphan: boolean
+  tags: string[]
+  content_length: number
+}
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -46,6 +85,35 @@ export const api = {
       'GET',
       `/api/knowledge/tree${rootId ? `?rootId=${encodeURIComponent(rootId)}` : ''}`,
     ),
+  /**
+   * 树视图瘦身版（上下文友好）：只含 id/title/child_count/knowledge_type/tags。
+   * 刻意不取 content——浏览结构时正文用不上，取回来只是浪费模型上下文。
+   */
+  knowledgeOutline: (
+    opts: {
+      rootId?: string
+      maxDepth?: number
+      maxChildren?: number
+      filter?: string
+      includeContent?: boolean
+      contentChars?: number
+    } = {},
+  ) => {
+    const p = new URLSearchParams()
+    if (opts.rootId) p.set('rootId', opts.rootId)
+    if (opts.maxDepth != null) p.set('depth', String(opts.maxDepth))
+    if (opts.maxChildren != null) p.set('children', String(opts.maxChildren))
+    if (opts.filter) p.set('filter', opts.filter)
+    if (opts.includeContent) p.set('content', '1')
+    if (opts.contentChars != null) p.set('contentChars', String(opts.contentChars))
+    const qs = p.toString()
+    return request<KnowledgeOutline>(
+      'GET',
+      `/api/knowledge/outline${qs ? `?${qs}` : ''}`,
+    )
+  },
+  /** 列表瘦身版（不含正文）。 */
+  knowledgeBrief: () => request<KnowledgeBrief[]>('GET', '/api/knowledge/brief'),
   knowledgeDetail: (id: string) =>
     request<Record<string, unknown>>('GET', `/api/knowledge/${encodeURIComponent(id)}`),
   knowledgePath: (id: string) =>

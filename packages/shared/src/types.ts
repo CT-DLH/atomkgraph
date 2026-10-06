@@ -35,6 +35,16 @@ export interface Knowledge {
   pos_x: number
   pos_y: number
   pos_pinned: boolean
+  /**
+   * R10 孤立标记：true = 渐进式建树的「未归档」暂存点（录入时不必决定父节点，
+   * 后续通过标签建议或手动挂接升级为树中节点）。false/缺失 = 正式节点。
+   *
+   * 与 `parent_id === null` 的区别：`parent_id` 为空且**未**标记为孤立时，
+   * 它就是**顶层根**（如 数学 / 计算机）；两者同时成立才是未归档的孤立点。
+   *
+   * 可选字段：存量数据与测试夹具无需补齐（缺失即视为正式节点）。
+   */
+  is_orphan?: boolean
   // SM-2 参数（掌握度的事实源）
   ease_factor: number
   interval_days: number

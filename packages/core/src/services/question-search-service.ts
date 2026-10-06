@@ -43,6 +43,12 @@ export class QuestionSearchService {
     db.exec(`CREATE INDEX IF NOT EXISTS idx_qvecmap_qid ON ${MAP_TABLE}(question_id)`)
   }
 
+  /** 运行时替换 embedding 后端（设置页切换后调用，与 SearchService 保持一致）。 */
+  setEmbedder(embed: EmbeddingFn, batchEmbed?: EmbeddingBatchFn): void {
+    this.embed = embed
+    this.batchEmbed = batchEmbed
+  }
+
   get available(): boolean {
     return vecAvailable
   }

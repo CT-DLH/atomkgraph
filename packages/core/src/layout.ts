@@ -16,6 +16,8 @@ export interface PositionedNode {
   parent_id: string | null
   pos_x: number
   pos_y: number
+  /** R10：未归档的孤立点。与「顶层根」（parent_id 为空但 is_orphan=false）区分。 */
+  is_orphan?: boolean
 }
 
 const RING_STEP = 90
@@ -118,6 +120,84 @@ export function buildGrid(nodes: PositionedNode[]): SpatialGrid {
   const g = new SpatialGrid()
   for (const n of nodes) g.add({ x: n.pos_x, y: n.pos_y })
   return g
+}
+
+/** 孤立点簇的环绕间距（世界单位）——新孤立点落在簇外围，避免与已有孤立点重叠。 */
+const ORPHAN_ORBIT = 78
+
+/**
+ * 孤立节点（parent_id = null）的落位（R10）。
+ *
+ * 为什么不能直接用 `assignPosition(null, ...)`：它的中心是**原点**，于是所有
+ * 新孤立点都会在 (0,0) 附近反复碰撞、螺旋外推，最终在树旁边散成一圈噪声——
+ * 既不成「岛」，又压住了真实根节点的位置。
+ *
+ * 这里的做法：把**已有孤立节点**当作一个簇，取其质心作为「岛心」，
+ * 新孤立点从**簇外围**开始螺旋落位。于是孤立点自然自聚成一个紧凑小簇，
+ * 视觉上就是「未归档岛」——与有树区域明确分离。
+ *
+ * 首个孤立节点（簇还不存在）落在**原点之外的固定方位**，避让 (0,0)：
+ * 树的首个根节点默认也从原点起步，两者需要分开。
+ */
+export function assignOrphanPosition(
+  existing: PositionedNode[],
+  grid?: SpatialGrid,
+  opts?: { angleOffset?: number },
+): Point {
+  const g = grid ?? buildGrid(existing)
+  // 岛内成员 = 已被标记为未归档的孤立点。
+  // 注意不能按 `parent_id == null` 筛——那会把「数学 / 计算机」这类顶层根也算进来，
+  // 导致岛心漂到树的重心，孤立点反被吸到树中央。
+  const members = existing.filter((n) => n.is_orphan === true)
+
+  if (members.length > 0) {
+    // 岛心 = 已有孤立点的质心
+    let sx = 0
+    let sy = 0
+    for (const m of members) {
+      sx += m.pos_x
+      sy += m.pos_y
+    }
+    const center: Point = { x: sx / members.length, y: sy / members.length }
+    // 自簇心向外螺旋（从已有成员数之后继续，避免落回原处）
+    for (let k = members.length + 1; k <= members.length + MAX_ATTEMPTS; k++) {
+      const radius = ORPHAN_ORBIT * Math.sqrt(k)
+      const angle = k * GOLDEN_ANGLE
+      const cand: Point = {
+        x: Math.round(center.x + radius * Math.cos(angle)),
+        y: Math.round(center.y + radius * Math.sin(angle)),
+      }
+      if (!g.collides(cand)) return cand
+    }
+    const fb = ORPHAN_ORBIT * Math.sqrt(members.length + MAX_ATTEMPTS + 1)
+    const fa = (members.length + MAX_ATTEMPTS) * GOLDEN_ANGLE
+    return {
+      x: Math.round(center.x + fb * Math.cos(fa)),
+      y: Math.round(center.y + fb * Math.sin(fa)),
+    }
+  }
+
+  // 首个孤立点：摆在原点外围一个固定方位，与树的首根错开
+  const a = opts?.angleOffset ?? GOLDEN_ANGLE
+  const first: Point = {
+    x: Math.round(ORPHAN_ORBIT * Math.cos(a)),
+    y: Math.round(ORPHAN_ORBIT * Math.sin(a)),
+  }
+  if (!g.collides(first)) return first
+  for (let k = 1; k <= MAX_ATTEMPTS; k++) {
+    const radius = ORPHAN_ORBIT * Math.sqrt(k)
+    const angle = k * GOLDEN_ANGLE + a
+    const cand: Point = {
+      x: Math.round(radius * Math.cos(angle)),
+      y: Math.round(radius * Math.sin(angle)),
+    }
+    if (!g.collides(cand)) return cand
+  }
+  const fb = ORPHAN_ORBIT * Math.sqrt(MAX_ATTEMPTS + 1)
+  return {
+    x: Math.round(fb * Math.cos(a)),
+    y: Math.round(fb * Math.sin(a)),
+  }
 }
 
 /** 批量增量布局：按创建顺序为无坐标节点分配，不重排已有节点。

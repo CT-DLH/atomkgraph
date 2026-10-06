@@ -53,8 +53,19 @@ const json = (method: string, body: unknown): RequestInit => ({
 export const api = {
   tree: (rootId?: string) =>
     req<TreeNode[]>(`/api/knowledge/tree${rootId ? `?rootId=${encodeURIComponent(rootId)}` : ''}`),
-  create: (payload: { title: string; parent_id?: string | null; content?: string }) =>
-    req<Knowledge>('/api/knowledge', json('POST', payload)),
+  create: (payload: {
+    title: string
+    parent_id?: string | null
+    content?: string
+    tag_ids?: string[]
+    /** R10：存为未归档的孤立点（渐进式建树，不必决定父节点）。 */
+    is_orphan?: boolean
+  }) => req<Knowledge>('/api/knowledge', json('POST', payload)),
+  /** 未归档的孤立知识点（R10「未归档岛」），附其标签名。 */
+  orphans: () =>
+    req<Array<{ knowledge: Knowledge; tags: Array<{ tag_id: string; name: string }> }>>(
+      '/api/knowledge/orphans',
+    ),
   detail: (id: string) =>
     req<{ knowledge: Knowledge; relations: unknown[]; tags: Tag[] }>(
       `/api/knowledge/${encodeURIComponent(id)}`,
@@ -81,8 +92,21 @@ export const api = {
       '/api/quiz/answer',
       json('POST', { question_id: questionId, answer }),
     ),
-  updateKnowledge: (id: string, patch: { title?: string; content?: string; difficulty?: number; weight?: number; tag_ids?: string[] }) =>
-    req<Knowledge>(`/api/knowledge/${encodeURIComponent(id)}`, json('PATCH', patch)),
+  updateKnowledge: (
+    id: string,
+    patch: {
+      title?: string
+      content?: string
+      difficulty?: number
+      weight?: number
+      tag_ids?: string[]
+      /**
+       * R10 挂接：设了 parent_id 即自动升级为树中节点（后端清 is_orphan），
+       * 位置保持不变。传 null 表示移回顶层。
+       */
+      parent_id?: string | null
+    },
+  ) => req<Knowledge>(`/api/knowledge/${encodeURIComponent(id)}`, json('PATCH', patch)),
   updateQuestion: (id: string, patch: { content?: string; options?: string[]; answer?: string; analysis?: string; difficulty?: number; diagnosis_hint?: string; pitfall?: string }) =>
     req<unknown>(`/api/questions/${encodeURIComponent(id)}`, json('PATCH', patch)),
   removeQuestion: (id: string) =>
@@ -172,4 +196,90 @@ export const api = {
     req<Comment>(`/api/comments/${encodeURIComponent(id)}`, json('PATCH', patch)),
   deleteComment: (id: string) =>
     req<{ ok: boolean }>(`/api/comments/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  // ---- 设置（embedding 后端 / 召回通道 / 判定层）----
+  settings: () => req<PublicSettings>('/api/settings'),
+  updateSettings: (patch: SettingsPatch) =>
+    req<{ settings: PublicSettings; backend: string; reindex_required: boolean }>(
+      '/api/settings',
+      json('PATCH', patch),
+    ),
+  testEmbedding: () =>
+    req<{ backend: string; ok: boolean; dim?: number; ms?: number; error?: string }>(
+      '/api/settings/embedding/test',
+      { method: 'POST' },
+    ),
+  reindex: () => req<{ indexed: number }>('/api/search/reindex', { method: 'POST' }),
+  /** 召回层：多路融合候选（不调 LLM）。 */
+  recall: (q: string, limit?: number) =>
+    req<RecallResult>(
+      `/api/recall?q=${encodeURIComponent(q)}${limit ? `&limit=${limit}` : ''}`,
+    ),
+  /** R7 智能归并：召回 + LLM 判定。 */
+  propose: (payload: {
+    title: string
+    content?: string
+    tag_ids?: string[]
+    exclude_id?: string
+    limit?: number
+    skip_judge?: boolean
+  }) => req<ProposeResult>('/api/knowledge/propose', json('POST', payload)),
+}
+
+// ---------------------------------------------------------------- 检索与设置类型
+
+/** Embedding 后端。off = 显式关闭（检索降级为纯词法）。 */
+export type EmbedBackend = 'off' | 'online' | 'local-http' | 'local-builtin'
+
+export interface PublicEmbeddingSettings {
+  backend: EmbedBackend
+  provider: 'dashscope' | 'openai' | 'nvidia'
+  model: string
+  localBaseUrl: string
+  localModel: string
+  builtinModel: string
+  /** 是否已配置 key（明文不回传）。 */
+  hasApiKey: boolean
+  /** key 来自 .env 而非设置页。 */
+  apiKeyFromEnv: boolean
+}
+
+export type RecallChannelName = 'hash' | 'title' | 'lexical' | 'vector' | 'tag'
+
+export interface PublicSettings {
+  embedding: PublicEmbeddingSettings
+  recall: { channels: Record<RecallChannelName, boolean>; limit: number }
+  judge: { enabled: boolean }
+}
+
+export interface SettingsPatch {
+  embedding?: Partial<Omit<PublicEmbeddingSettings, 'hasApiKey' | 'apiKeyFromEnv'> & { apiKey: string }>
+  recall?: { channels?: Partial<Record<RecallChannelName, boolean>>; limit?: number }
+  judge?: { enabled?: boolean }
+}
+
+export interface RecallHit {
+  knowledge_id: string
+  title: string
+  path: string
+  tags: string[]
+  excerpt: string
+  sources: RecallChannelName[]
+  score: number
+}
+
+export interface RecallResult {
+  candidates: RecallHit[]
+  diagnostics: Array<{ channel: string; ok: boolean; hits: number; error?: string }>
+  merged: number
+}
+
+export interface ProposeResult extends RecallResult {
+  decision: {
+    action: 'new' | 'merge' | 'supplement' | 'relate'
+    target_id: string | null
+    parent_id: string | null
+    rationale: string
+    confidence: number
+  } | null
+  judge_error?: string
 }

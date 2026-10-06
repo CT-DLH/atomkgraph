@@ -14,6 +14,8 @@ import {
   Sun,
   Moon,
   Languages,
+  Inbox,
+  Settings,
 } from 'lucide-react'
 import { Button } from './ui/button.js'
 import { Tooltip } from './ui/tooltip.js'
@@ -24,7 +26,21 @@ import type { Theme } from '../theme.js'
 import type { Lang } from '../i18n.js'
 import { ImportPanel } from './ImportPanel.js'
 
-export type ViewMode = 'tree' | 'graph' | 'dashboard' | 'review' | 'tags' | 'path' | 'drafts'
+/** 未归档的孤立知识点（R10「未归档岛」），附标签名。 */
+export interface OrphanItem {
+  knowledge: Knowledge
+  tags: Array<{ tag_id: string; name: string }>
+}
+
+export type ViewMode =
+  | 'tree'
+  | 'graph'
+  | 'dashboard'
+  | 'review'
+  | 'tags'
+  | 'path'
+  | 'drafts'
+  | 'settings'
 
 const COLLAPSE_KEY = 'akg-sidebar-collapsed'
 
@@ -45,6 +61,7 @@ const VIEWS: { mode: ViewMode; icon: typeof Network; key: string }[] = [
   { mode: 'tags', icon: Tags, key: 'view.tags' },
   { mode: 'path', icon: Route, key: 'view.path' },
   { mode: 'drafts', icon: StickyNote, key: 'view.drafts' },
+  { mode: 'settings', icon: Settings, key: 'view.settings' },
 ]
 
 /** 递归渲染树节点，可展开/收起。 */
@@ -143,6 +160,18 @@ export interface SidebarProps {
   newTitle: string
   setNewTitle: (v: string) => void
   onCreate: () => void
+  /**
+   * R10 渐进式建树：新建意图。
+   * - `orphan`（默认）：存为未归档孤立点 —— 录入零结构负担，归属稍后再定；
+   * - `child`：挂在当前选中节点下（未选中时退化为顶级根）。
+   *
+   * 默认给 `orphan` 是刻意的：先记下来比先想清楚挂哪儿更符合真实学习节奏。
+   */
+  createAs: 'orphan' | 'child'
+  setCreateAs: (v: 'orphan' | 'child') => void
+  /** 未归档列表（由父组件拉取）。 */
+  orphans: OrphanItem[]
+  onAdoptOrphan: (id: string) => void
   onReload: () => void
   onDeselect: () => void
   showImport: boolean
@@ -178,6 +207,7 @@ export function Sidebar(props: SidebarProps) {
   const {
     mode, setMode, tree, selected, expandPath, onSelect,
     newTitle, setNewTitle, onCreate, onReload, onDeselect,
+    createAs, setCreateAs, orphans, onAdoptOrphan,
     showImport, setShowImport, error,
     theme, toggleTheme, lang, toggleLang,
     collapsed, setCollapsed, t,
@@ -267,15 +297,17 @@ export function Sidebar(props: SidebarProps) {
       {/* 折叠时隐藏下方内容 */}
       {!collapsed && (
         <div className="flex min-h-0 flex-1 flex-col px-2 pb-2">
-          {/* 新建 */}
+          {/* 新建（R10：默认「存为未归档」——先记下，归属稍后再定） */}
           <div className="flex gap-1 pb-1">
             <input
               className="h-8 flex-1 rounded-md border border-input bg-background px-2 text-sm"
               value={newTitle}
               placeholder={
-                selected
-                  ? t('new.placeholderChild', { title: selected.title })
-                  : t('new.placeholderTop')
+                createAs === 'orphan'
+                  ? t('new.placeholderOrphan')
+                  : selected
+                    ? t('new.placeholderChild', { title: selected.title })
+                    : t('new.placeholderTop')
               }
               onChange={(e) => setNewTitle(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && onCreate()}
@@ -284,6 +316,83 @@ export function Sidebar(props: SidebarProps) {
               {t('new.button')}
             </Button>
           </div>
+          {/* 录入意图二选一：未归档 / 挂在选中节点下 */}
+          <div className="mb-1 flex gap-1">
+            <button
+              className={cn(
+                'flex-1 rounded-md border px-2 py-1 text-[11px] transition-colors',
+                createAs === 'orphan'
+                  ? 'border-primary/50 bg-primary/10 text-primary'
+                  : 'border-border text-muted-foreground hover:bg-accent',
+              )}
+              title={t('orphan.hint')}
+              onClick={() => setCreateAs('orphan')}
+            >
+              {t('new.asOrphan')}
+            </button>
+            <button
+              className={cn(
+                'flex-1 rounded-md border px-2 py-1 text-[11px] transition-colors',
+                createAs === 'child'
+                  ? 'border-primary/50 bg-primary/10 text-primary'
+                  : 'border-border text-muted-foreground hover:bg-accent',
+              )}
+              onClick={() => setCreateAs('child')}
+            >
+              {t('new.asChild')}
+            </button>
+          </div>
+          {/* 未归档岛（R10）：孤立知识点列表 + 一键归位入口 */}
+          {orphans.length > 0 && (
+            <div className="mb-1 rounded-md border border-dashed border-border">
+              <div className="flex items-center gap-1 px-2 pt-1.5 pb-0.5 text-[11px] text-muted-foreground">
+                <Inbox className="h-3 w-3" />
+                <span className="font-medium">{t('orphan.title')}</span>
+                <span className="ml-auto">{t('orphan.count', { n: String(orphans.length) })}</span>
+              </div>
+              <div className="max-h-32 overflow-auto px-1 pb-1">
+                {orphans.map((o) => (
+                  <div
+                    key={o.knowledge.knowledge_id}
+                    className={cn(
+                      'group flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 text-xs hover:bg-accent',
+                      selected?.knowledge_id === o.knowledge.knowledge_id && 'bg-accent',
+                    )}
+                    onClick={() => onSelect(o.knowledge)}
+                  >
+                    <span className="min-w-0 flex-1 truncate" title={o.knowledge.title}>
+                      {o.knowledge.title}
+                    </span>
+                    {o.tags.length > 0 && (
+                      <span className="hidden shrink-0 gap-0.5 group-hover:flex">
+                        {o.tags.map((tg) => (
+                          <span
+                            key={tg.tag_id}
+                            className="rounded bg-secondary px-1 text-[10px] text-muted-foreground"
+                          >
+                            #{tg.name}
+                          </span>
+                        ))}
+                      </span>
+                    )}
+                    {/* 归位：挂到当前选中节点下（后端自动清除 is_orphan，位置不变） */}
+                    {selected && selected.knowledge_id !== o.knowledge.knowledge_id && (
+                      <button
+                        className="hidden shrink-0 rounded border border-border px-1 text-[10px] text-primary hover:bg-primary/10 group-hover:block"
+                        title={`${t('new.asChild')}：${selected.title}`}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          onAdoptOrphan(o.knowledge.knowledge_id)
+                        }}
+                      >
+                        {t('new.asChild')}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
           {selected && (
             <button
               className="self-start pb-1 text-xs text-primary hover:underline"

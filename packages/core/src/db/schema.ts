@@ -1,7 +1,7 @@
 // AtomKGraph 数据层 Schema（依据计划书 5.1-5.7）
 // 采用 better-sqlite3 原生 SQL 建表，保持零 ORM 心智负担、便于向量扩展。
 
-export const SCHEMA_VERSION = 8
+export const SCHEMA_VERSION = 9
 
 /** 全部建表 DDL，按依赖顺序排列；使用 IF NOT EXISTS 保证幂等。 */
 export const SCHEMA_SQL = `
@@ -35,6 +35,9 @@ CREATE TABLE IF NOT EXISTS knowledge (
   pos_x          REAL NOT NULL DEFAULT 0,
   pos_y          REAL NOT NULL DEFAULT 0,
   pos_pinned     INTEGER NOT NULL DEFAULT 0,  -- 0/1 布尔
+  -- R10 孤立标记：1 = 渐进式建树的「未归档」暂存点（parent_id 为空且尚未归位）
+  -- 0 = 正式节点（parent_id 为空时表示它就是顶层根，如 数学 / 计算机）
+  is_orphan      INTEGER NOT NULL DEFAULT 0,
   -- SM-2 遗忘曲线参数（掌握度的事实源）
   ease_factor    REAL NOT NULL DEFAULT 2.5,
   interval_days  INTEGER NOT NULL DEFAULT 0,

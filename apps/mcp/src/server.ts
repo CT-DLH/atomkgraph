@@ -19,6 +19,105 @@ interface ToolDef {
 
 const str = (desc: string) => ({ type: 'string', description: desc })
 
+// ---------------------------------------------------------------------------
+// 上下文友好的文本渲染
+//
+// 为什么不用 JSON：树形结构里 JSON 的键名（`"knowledge_id"`、`"children"`…）
+// 与缩进空白会重复上千次，通常比数据本身还大。缩进文本用「层级前缀 + 名称」
+// 表达同样的信息，体积约为 JSON 的 1/3～1/5。
+// ---------------------------------------------------------------------------
+
+/** 单个节点的尾注：标签 / 未归档 / 计数 / 截断提示。 */
+function outlineSuffix(n: {
+  child_count: number
+  is_orphan?: true
+  tags?: string[]
+  truncated?: true
+}): string {
+  const parts: string[] = []
+  if (n.tags && n.tags.length > 0) parts.push(`#${n.tags.join(' #')}`)
+  if (n.is_orphan) parts.push('[未归档]')
+  if (n.truncated) parts.push('…')
+  return parts.length > 0 ? `  ${parts.join(' ')}` : ''
+}
+
+/**
+ * 渲染骨架树为缩进文本。
+ *
+ * 例：
+ * ```
+ * 数学  #数学 (7)
+ *   级数  (3)
+ *     正项级数
+ *     幂级数
+ * ```
+ * 叶子节点不重复标注子节点数（0 是默认值，省字符）；非叶子标出总数，
+ * 让调用方知道「下面还有多少、是不是被截断了」。
+ */
+function renderOutlineText(o: {
+  roots: Array<{
+    id: string
+    title: string
+    child_count: number
+    is_orphan?: true
+    tags?: string[]
+    truncated?: true
+    children?: Array<{
+      id: string
+      title: string
+      child_count: number
+      is_orphan?: true
+      tags?: string[]
+      truncated?: true
+      children?: unknown[]
+    }>
+  }>
+  total_nodes: number
+  returned_nodes: number
+}): string {
+  if (o.roots.length === 0) return '（知识图谱为空，或 rootId 不存在）'
+  const lines: string[] = []
+  const walk = (
+    nodes: NonNullable<typeof o.roots[number]['children']>,
+    depth: number,
+  ): void => {
+    const pad = '  '.repeat(depth)
+    for (const n of nodes) {
+      const count = n.child_count > 0 ? ` (${n.child_count})` : ''
+      lines.push(`${pad}${n.title}${count}${outlineSuffix(n)}`)
+      if (n.children) walk(n.children, depth + 1)
+    }
+  }
+  walk(o.roots, 0)
+  const footer =
+    o.returned_nodes < o.total_nodes
+      ? `\n\n共 ${o.total_nodes} 个知识点，本次返回 ${o.returned_nodes} 个。` +
+        `如需更多：调大 depth / children，或用 filter 定位特定主题。`
+      : `\n\n共 ${o.total_nodes} 个知识点，已全部列出。`
+  return lines.join('\n') + footer
+}
+
+/** 渲染扁平骨架列表为文本（一行一个知识点）。 */
+function renderBriefText(
+  list: Array<{
+    id: string
+    title: string
+    parent_id: string | null
+    is_orphan: boolean
+    tags: string[]
+    content_length: number
+  }>,
+): string {
+  if (list.length === 0) return '（知识图谱为空）'
+  const lines = list.map((k) => {
+    const tags = k.tags.length > 0 ? ` #${k.tags.join(' #')}` : ''
+    const mark = k.is_orphan ? ' [未归档]' : ''
+    const body = k.content_length === 0 ? ' [无讲解]' : ''
+    return `${k.title}${tags}${mark}${body}  ${k.id}`
+  })
+  return `${lines.join('\n')}\n\n共 ${list.length} 个知识点。id 用于 akg_knowledge_detail / akg_update_knowledge。`
+}
+
 /** 工具清单：每个工具就是对 HTTP API 的一层薄封装。 */
 export const TOOLS: ToolDef[] = [
   {
@@ -29,13 +128,19 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'akg_create_knowledge',
-    description: '创建原子知识点（自动分配图谱固定坐标）。parent_id 为空表示顶级节点。',
+    description:
+      '创建原子知识点（自动分配图谱固定坐标）。parent_id 为空表示顶级节点；' +
+      'is_orphan=true 表示先存为「未归档」孤立点（渐进式建树，不必立刻决定父节点）。',
     inputSchema: {
       type: 'object',
       properties: {
         title: str('知识点名称（必填）'),
         content: str('详细讲解内容（Markdown）'),
         parent_id: str('父节点 ID，省略则为顶级'),
+        is_orphan: {
+          type: 'boolean',
+          description: 'true = 存为未归档孤立点（进入未归档岛，后续可归位）；默认 false',
+        },
         tag_ids: { type: 'array', items: { type: 'string' }, description: '标签 ID 数组' },
         knowledge_type: {
           type: 'string',
@@ -67,19 +172,59 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'akg_list_knowledge',
-    description: '列出全部未删除的知识点（扁平数组）',
+    description:
+      '列出全部未删除的知识点（扁平数组，**含完整讲解正文**）。仅在确实需要全文时使用；' +
+      '只想看结构请用 akg_knowledge_tree（不含正文，更省）。',
     inputSchema: { type: 'object', properties: {}, required: [] },
     handler: () => api.listKnowledge(),
   },
   {
     name: 'akg_knowledge_tree',
-    description: '以树形结构返回知识体系（列表/树视图）',
+    description:
+      '浏览知识体系结构（骨架视图）。只返回节点名称/层级/子节点数/标签，不含讲解正文——' +
+      '正文请用 akg_knowledge_detail 单独取。默认展开 2 层、每节点最多 20 个子节点，' +
+      '可用 depth / children / filter / rootId 逐层下钻。',
     inputSchema: {
       type: 'object',
-      properties: { rootId: str('可选，指定根节点 ID') },
+      properties: {
+        rootId: str('可选，从指定节点开始看（默认从顶层根开始）'),
+        depth: { type: 'number', description: '展开层数，默认 2；传 0 表示不限深度（慎用）' },
+        children: { type: 'number', description: '每个节点最多返回的子节点数，默认 20；0 = 不限' },
+        filter: str('可选，标题关键词过滤（大小写不敏感）：只返回标题命中的节点及其祖先链'),
+        format: {
+          type: 'string',
+          enum: ['text', 'json'],
+          description: '输出格式，默认 text（更省）；json 便于程序化处理',
+        },
+      },
       required: [],
     },
-    handler: (a) => api.knowledgeTree(a.rootId as string | undefined),
+    handler: async (a) => {
+      const o = await api.knowledgeOutline({
+        rootId: a.rootId as string | undefined,
+        maxDepth: a.depth as number | undefined,
+        maxChildren: a.children as number | undefined,
+        filter: a.filter as string | undefined,
+      })
+      return a.format === 'json' ? o : renderOutlineText(o)
+    },
+  },
+  {
+    name: 'akg_knowledge_skeleton',
+    description:
+      '扁平列出全部知识点的骨架信息（id/标题/父节点/标签/正文长度），用于快速扫描全图谱。' +
+      '同样不含讲解正文。要层级结构用 akg_knowledge_tree，要正文用 akg_knowledge_detail。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        format: { type: 'string', enum: ['text', 'json'], description: '默认 text' },
+      },
+      required: [],
+    },
+    handler: async (a) => {
+      const list = await api.knowledgeBrief()
+      return a.format === 'json' ? list : renderBriefText(list)
+    },
   },
   {
     name: 'akg_knowledge_detail',
@@ -93,13 +238,23 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'akg_knowledge_path',
-    description: '从指定知识点向上回溯到根的路径（面包屑）',
+    description:
+      '从指定知识点向上回溯到根的路径（面包屑）。只返回标题与 id，不含正文。',
     inputSchema: {
       type: 'object',
       properties: { knowledge_id: str('知识点 ID') },
       required: ['knowledge_id'],
     },
-    handler: (a) => api.knowledgePath(a.knowledge_id as string),
+    handler: async (a) => {
+      const path = (await api.knowledgePath(a.knowledge_id as string)) as Array<{
+        knowledge_id: string
+        title: string
+      }>
+      return {
+        path: path.map((k) => ({ id: k.knowledge_id, title: k.title })),
+        text: path.map((k) => k.title).join(' > '),
+      }
+    },
   },
   {
     name: 'akg_update_knowledge',

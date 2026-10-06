@@ -61,6 +61,9 @@ function migrate(db: DB): void {
   addColumn('knowledge', 'last_read_at', 'TEXT')
   addColumn('knowledge', 'read_duration_sec', 'INTEGER NOT NULL DEFAULT 0')
   // v8：comment 评论区表（R4）由 SCHEMA_SQL 的 CREATE TABLE IF NOT EXISTS 建立，无需列迁移
+  // v9：R10 孤立知识点标记——区分「parent_id 为空但它是顶层根」与「未归档的孤立点」。
+  // 存量数据默认 0：已有的 parent_id IS NULL 节点都按正式顶层根对待，不误判为孤立。
+  addColumn('knowledge', 'is_orphan', 'INTEGER NOT NULL DEFAULT 0')
 }
 
 /**

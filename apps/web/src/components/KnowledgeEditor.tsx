@@ -2,10 +2,10 @@
 // 保存走 PATCH /api/knowledge/:id，后端自动累加 edit_count（隐式审核标记）。
 // UI 使用 shadcn/ui + Tailwind（R2 迁移）。
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ImagePlus } from 'lucide-react'
 import type { Knowledge, Tag } from '@atomkgraph/shared'
-import { api, uploadImage } from '../api.js'
+import { api, uploadImage, type TreeNode } from '../api.js'
 import { Button } from './ui/button.js'
 import { Input } from './ui/input.js'
 import { Textarea } from './ui/textarea.js'
@@ -29,6 +29,13 @@ export function KnowledgeEditor({
   const [difficulty, setDifficulty] = useState(knowledge.difficulty)
   const [weight, setWeight] = useState(knowledge.weight)
   const [tagIds, setTagIds] = useState<string[]>(knowledge.tag_ids)
+  /**
+   * R10 渐进式建树：父节点可事后调整。
+   * 空串 = 无父节点（结合 is_orphan 决定是「顶层根」还是「未归档孤立点」）。
+   */
+  const [parentId, setParentId] = useState<string>(knowledge.parent_id ?? '')
+  /** 候选父节点（扁平化当前树，缩进显示层级）。 */
+  const [candidates, setCandidates] = useState<TreeNode[]>([])
   const [allTags, setAllTags] = useState<Tag[]>([])
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
@@ -38,6 +45,14 @@ export function KnowledgeEditor({
 
   useEffect(() => {
     void api.tagList().then(setAllTags).catch(() => setAllTags([]))
+  }, [])
+
+  /** 拉取全树作为父节点候选；失败时静默（用户仍可不选父节点）。 */
+  useEffect(() => {
+    void api
+      .tree()
+      .then(setCandidates)
+      .catch(() => setCandidates([]))
   }, [])
 
   /** 上传图片并在光标处插入 Markdown 图片语法。 */
@@ -74,6 +89,32 @@ export function KnowledgeEditor({
     setTagIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
   }
 
+  /**
+   * 展平树为「缩进 + 标题」的候选列表。
+   * 排除自身及其全部后代——把节点挂到自己的子孙下会成环，后端树遍历虽有 guard，
+   * 但这里直接不给选项更安全、也更好理解。
+   */
+  const parentOptions = useMemo(() => {
+    const selfAndDescendants = new Set<string>([knowledge.knowledge_id])
+    const mark = (n: TreeNode): void => {
+      for (const c of n.children) {
+        selfAndDescendants.add(c.knowledge.knowledge_id)
+        mark(c)
+      }
+    }
+    const out: Array<{ id: string; label: string }> = []
+    const walk = (list: TreeNode[], depth: number): void => {
+      for (const n of list) {
+        if (!selfAndDescendants.has(n.knowledge.knowledge_id)) {
+          out.push({ id: n.knowledge.knowledge_id, label: `${'　'.repeat(depth)}${n.knowledge.title}` })
+        }
+        walk(n.children, depth + 1)
+      }
+    }
+    walk(candidates, 0)
+    return out
+  }, [candidates, knowledge.knowledge_id])
+
   const save = async () => {
     if (!title.trim()) {
       setErr('标题不能为空')
@@ -88,6 +129,10 @@ export function KnowledgeEditor({
         difficulty,
         weight,
         tag_ids: tagIds,
+        // R10：显式传 parent_id（含 null = 移回顶层）。
+        // 后端规则：设了 parent_id 且未显式给 is_orphan 时，自动清 is_orphan——
+        // 即「挂接即升级为树中节点」。
+        parent_id: parentId === '' ? null : parentId,
       })
       onSaved(updated)
     } catch (e) {
@@ -103,6 +148,22 @@ export function KnowledgeEditor({
       <Input className="h-8" value={title} onChange={(e) => setTitle(e.target.value)} disabled={busy} />
 
       <div className="flex flex-wrap gap-3">
+        <div>
+          <label className={LABEL}>父节点（R10 可事后归位）</label>
+          <select
+            className="h-8 max-w-56 rounded-md border border-input bg-background px-2 text-sm disabled:opacity-50"
+            value={parentId}
+            onChange={(e) => setParentId(e.target.value)}
+            disabled={busy}
+          >
+            <option value="">（无父节点）</option>
+            {parentOptions.map((o) => (
+              <option key={o.id} value={o.id}>
+                {o.label}
+              </option>
+            ))}
+          </select>
+        </div>
         <div>
           <label className={LABEL}>类型</label>
           <select

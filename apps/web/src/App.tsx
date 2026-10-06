@@ -3,7 +3,13 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, type TreeNode } from './api.js'
 import { MarkdownView } from './components/MarkdownView.js'
-import { Sidebar, getInitialCollapsed, getInitialWidth, type ViewMode } from './components/Sidebar.js'
+import {
+  Sidebar,
+  getInitialCollapsed,
+  getInitialWidth,
+  type ViewMode,
+  type OrphanItem,
+} from './components/Sidebar.js'
 import { GraphView } from './components/GraphView.js'
 import { QuestionPanel } from './components/QuestionPanel.js'
 import { KnowledgeEditor } from './components/KnowledgeEditor.js'
@@ -14,6 +20,7 @@ import { RevisionPanel } from './components/RevisionPanel.js'
 import { PathFinder } from './components/PathFinder.js'
 import { DraftPanel } from './components/DraftPanel.js'
 import { CommentPanel } from './components/CommentPanel.js'
+import { SettingsPanel } from './components/SettingsPanel.js'
 import { applyTheme, getInitialTheme, type Theme } from './theme.js'
 import { getLang, setLang, translate, type Lang } from './i18n.js'
 import type { Knowledge, Tag } from '@atomkgraph/shared'
@@ -21,7 +28,7 @@ import type { Knowledge, Tag } from '@atomkgraph/shared'
 /** UI 状态持久化：刷新后保留视图/选中/模式。 */
 const UI_KEY = 'akg-ui-state'
 interface UiState {
-  mode?: 'tree' | 'graph' | 'dashboard' | 'review' | 'tags' | 'path' | 'drafts'
+  mode?: 'tree' | 'graph' | 'dashboard' | 'review' | 'tags' | 'path' | 'drafts' | 'settings'
   selectedId?: string | null
   readMode?: 'read' | 'cloze' | 'flip'
   showTagLayer?: boolean
@@ -53,7 +60,7 @@ function readSession(): { mode?: ViewMode; selectedId?: string | null } {
     const q = new URLSearchParams(window.location.search)
     const m = q.get('view')
     const nid = q.get('node')
-    const MODES = ['tree', 'graph', 'dashboard', 'review', 'tags', 'path', 'drafts']
+    const MODES = ['tree', 'graph', 'dashboard', 'review', 'tags', 'path', 'drafts', 'settings']
     if (m && MODES.includes(m)) out.mode = m as ViewMode
     if (nid) out.selectedId = nid
     if (m || nid) {
@@ -110,6 +117,13 @@ export function App() {
   const [selected, setSelected] = useState<Knowledge | null>(null)
   const [progress, setProgress] = useState<Record<string, number>>({})
   const [newTitle, setNewTitle] = useState('')
+  /**
+   * R10 渐进式建树：新建意图。默认 `orphan` —— 录入零结构负担，
+   * 「先记下，归属稍后再定」比「先想清楚挂哪儿」更贴近真实学习节奏。
+   */
+  const [createAs, setCreateAs] = useState<'orphan' | 'child'>('orphan')
+  /** 未归档的孤立知识点（R10「未归档岛」）。 */
+  const [orphans, setOrphans] = useState<OrphanItem[]>([])
   const [feedback, setFeedback] = useState<string | null>(null)
   const [showImport, setShowImport] = useState(() => loadUi().showImport ?? false)
   const [mode, setMode] = useState<ViewMode>(() => session.mode ?? 'tree')
@@ -156,10 +170,17 @@ export function App() {
 
   const reload = useCallback(async () => {
     try {
-      const [t, p, tg] = await Promise.all([api.tree(), api.progress(), api.tagList()])
+      // orphans 单独容错：它是 R10 的增强功能，接口不可用时不应拖垮整个侧栏
+      const [t, p, tg, orph] = await Promise.all([
+        api.tree(),
+        api.progress(),
+        api.tagList(),
+        api.orphans().catch(() => [] as OrphanItem[]),
+      ])
       setTree(t)
       setProgress(p)
       setAllTags(tg)
+      setOrphans(orph)
       setError(null)
     } catch (e) {
       setError((e as Error).message + '（后端是否已启动？pnpm --filter @atomkgraph/server dev）')
@@ -279,8 +300,30 @@ export function App() {
     const title = newTitle.trim()
     if (!title) return
     try {
-      await api.create({ title, parent_id: selected?.knowledge_id ?? null })
+      // R10 两种录入意图：
+      // - orphan：不传 parent_id 且标记 is_orphan → 落在「未归档岛」
+      // - child ：挂在当前选中节点下（未选中则作为顶级根）
+      const asOrphan = createAs === 'orphan'
+      await api.create({
+        title,
+        parent_id: asOrphan ? null : (selected?.knowledge_id ?? null),
+        is_orphan: asOrphan,
+      })
       setNewTitle('')
+      await reload()
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+
+  /**
+   * R10「挂接即升级」：把未归档知识点挂到当前选中节点下。
+   * 后端 update 在收到 parent_id 时自动清除 is_orphan，位置保持不变。
+   */
+  const onAdoptOrphan = async (id: string) => {
+    if (!selected) return
+    try {
+      await api.updateKnowledge(id, { parent_id: selected.knowledge_id })
       await reload()
     } catch (e) {
       setError((e as Error).message)
@@ -316,6 +359,10 @@ export function App() {
         newTitle={newTitle}
         setNewTitle={setNewTitle}
         onCreate={() => void onCreate()}
+        createAs={createAs}
+        setCreateAs={setCreateAs}
+        orphans={orphans}
+        onAdoptOrphan={(id) => void onAdoptOrphan(id)}
         onReload={() => void reload()}
         onDeselect={() => setSelected(null)}
         showImport={showImport}
@@ -366,6 +413,10 @@ export function App() {
       ) : mode === 'dashboard' ? (
         <main className="detail">
           <Dashboard />
+        </main>
+      ) : mode === 'settings' ? (
+        <main className="detail">
+          <SettingsPanel />
         </main>
       ) : mode === 'graph' ? (
         <main className="detail graph-main">

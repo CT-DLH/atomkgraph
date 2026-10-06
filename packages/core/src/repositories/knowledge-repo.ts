@@ -23,6 +23,7 @@ interface KnowledgeRow {
   pos_x: number
   pos_y: number
   pos_pinned: number
+  is_orphan: number
   ease_factor: number
   interval_days: number
   last_review_at: string | null
@@ -53,6 +54,7 @@ function rowToKnowledge(r: KnowledgeRow): Knowledge {
     pos_x: r.pos_x,
     pos_y: r.pos_y,
     pos_pinned: toBool(r.pos_pinned),
+    is_orphan: toBool(r.is_orphan),
     ease_factor: r.ease_factor,
     interval_days: r.interval_days,
     last_review_at: r.last_review_at,
@@ -79,6 +81,8 @@ export interface CreateKnowledgeInput {
   pos_x?: number
   pos_y?: number
   source?: KnowledgeSource
+  /** R10：是否标记为「未归档」孤立点（默认 false = 正式顶层根）。 */
+  is_orphan?: boolean
 }
 
 /** 可更新字段（编辑时自动累加 edit_count）。 */
@@ -87,7 +91,7 @@ export type UpdateKnowledgeInput = Partial<
     Knowledge,
     | 'title' | 'content' | 'parent_id' | 'tag_ids' | 'knowledge_type'
     | 'weight' | 'difficulty' | 'sort_order' | 'review_status'
-    | 'pos_x' | 'pos_y' | 'pos_pinned'
+    | 'pos_x' | 'pos_y' | 'pos_pinned' | 'is_orphan'
   >
 >
 
@@ -114,6 +118,7 @@ export class KnowledgeRepository {
       pos_x: input.pos_x ?? 0,
       pos_y: input.pos_y ?? 0,
       pos_pinned: false,
+      is_orphan: input.is_orphan ?? false,
       ease_factor: 2.5,
       interval_days: 0,
       last_review_at: null,
@@ -130,12 +135,12 @@ export class KnowledgeRepository {
         `INSERT INTO knowledge (
           knowledge_id, title, content, parent_id, tag_ids, knowledge_type,
           weight, difficulty, sort_order, review_status, edit_count, content_hash,
-          deleted_at, pos_x, pos_y, pos_pinned, ease_factor, interval_days,
+          deleted_at, pos_x, pos_y, pos_pinned, is_orphan, ease_factor, interval_days,
           last_review_at, repetitions, source, create_time, update_time
         ) VALUES (
           @knowledge_id, @title, @content, @parent_id, @tag_ids, @knowledge_type,
           @weight, @difficulty, @sort_order, @review_status, @edit_count, @content_hash,
-          @deleted_at, @pos_x, @pos_y, @pos_pinned, @ease_factor, @interval_days,
+          @deleted_at, @pos_x, @pos_y, @pos_pinned, @is_orphan, @ease_factor, @interval_days,
           @last_review_at, @repetitions, @source, @create_time, @update_time
         )`,
       )
@@ -143,6 +148,7 @@ export class KnowledgeRepository {
         ...entity,
         tag_ids: JSON.stringify(entity.tag_ids),
         pos_pinned: fromBool(entity.pos_pinned),
+        is_orphan: fromBool(entity.is_orphan),
       })
     return entity
   }
@@ -177,6 +183,21 @@ export class KnowledgeRepository {
     return rows.map(rowToKnowledge)
   }
 
+  /**
+   * 列出未归档的孤立知识点（R10「未归档岛」）：`is_orphan = 1`。
+   *
+   * 与 `findChildren(null)` 的区别：后者返回**所有**顶级节点，包括
+   * 「数学 / 计算机」这类正式顶层根；这里只要真正的孤立点。
+   */
+  findOrphans(): Knowledge[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM knowledge WHERE is_orphan = 1 AND deleted_at IS NULL ORDER BY create_time',
+      )
+      .all() as KnowledgeRow[]
+    return rows.map(rowToKnowledge)
+  }
+
   /** 更新字段；未提供的字段保持原值，edit_count 自动 +1。 */
   update(id: string, patch: UpdateKnowledgeInput): Knowledge | null {
     const current = this.findById(id)
@@ -192,6 +213,7 @@ export class KnowledgeRepository {
           sort_order = @sort_order, review_status = @review_status,
           edit_count = @edit_count, content_hash = @content_hash,
           pos_x = @pos_x, pos_y = @pos_y, pos_pinned = @pos_pinned,
+          is_orphan = @is_orphan,
           update_time = @update_time
         WHERE knowledge_id = @knowledge_id`,
       )
@@ -213,6 +235,7 @@ export class KnowledgeRepository {
         pos_x: merged.pos_x,
         pos_y: merged.pos_y,
         pos_pinned: fromBool(merged.pos_pinned),
+        is_orphan: fromBool(merged.is_orphan),
         update_time: nowIso(),
       })
     return this.findById(id)

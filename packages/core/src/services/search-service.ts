@@ -66,6 +66,16 @@ export class SearchService {
     this.db.prepare(`DELETE FROM meta WHERE key = ?`).run(META_DIM)
   }
 
+  /**
+   * 运行时替换 embedding 后端（设置页切换 provider / 模型后调用）。
+   * 索引本身是「可重建缓存」，换后端后旧向量维度可能不匹配 ——
+   * ensureTable 检测到维度变化会自动重建表，之后需要 reindexAll 重新灌数据。
+   */
+  setEmbedder(embed: EmbeddingFn, batchEmbed?: EmbeddingBatchFn): void {
+    this.embed = embed
+    this.batchEmbed = batchEmbed
+  }
+
   get available(): boolean {
     return vecAvailable
   }
