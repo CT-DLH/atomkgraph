@@ -28,3 +28,9 @@ scripts/backup-*.json
 
 # 本机工作记忆（含每日工作日志），非项目代码
 .workbuddy/
+
+# 内置 embedding 的模型权重缓存（transformers.js / onnx，约 24MB，可重新下载）
+.cache/
+
+# 临时探针脚本与产物（_ 前缀：一次性诊断用，不该进版本库）
+scripts/_*

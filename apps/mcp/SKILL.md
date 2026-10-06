@@ -17,20 +17,44 @@ pnpm --filter @atomkgraph/server dev
 
 后端地址可用环境变量 `AKG_API_BASE` 覆盖。
 
-## 工具速查（42 个）
+## 工具速查（43 个）
 
 ### 知识库
 | 工具 | 说明 |
 |------|------|
 | `akg_health` | 后端可用性检查 |
-| `akg_create_knowledge` | 新建知识点（**自动分配图谱固定坐标**）；`parent_id` 省略为顶级 |
+| `akg_create_knowledge` | 新建知识点（**自动分配图谱固定坐标**）；`parent_id` 省略为顶级，`is_orphan:true` 存为未归档孤立点 |
 | `akg_import_knowledge` | 导入 Markdown/文本，AI 拆解为原子知识点树入库（单次 ≤200 点）|
-| `akg_list_knowledge` | 全部知识点（扁平）|
-| `akg_knowledge_tree` | 树视图（可指定 rootId）|
-| `akg_knowledge_detail` | 单点详情（含关联与标签）|
-| `akg_knowledge_path` | 面包屑（到根的路径）|
+| `akg_knowledge_tree` | **浏览结构的首选**：骨架树，只含名称/层级/子节点数/标签，**不含讲解正文** |
+| `akg_knowledge_skeleton` | 扁平扫描全图谱（id/标题/父节点/标签/正文长度），同样无正文 |
+| `akg_list_knowledge` | 全部知识点**含完整正文**——仅在确实需要全文时用 |
+| `akg_knowledge_detail` | 单点详情（含正文、关联关系与标签）——要正文用这个 |
+| `akg_knowledge_path` | 面包屑（到根的路径，只含标题与 id）|
 | `akg_update_knowledge` | 更新字段（自动累加 edit_count）；支持 `tag_ids` |
 | `akg_delete_knowledge` | 软删除（可恢复）|
+
+#### 上下文预算：浏览 ≠ 阅读
+`akg_knowledge_tree` 默认**只给节点名称**。完整实体里 95% 以上的体积是 `content`
+（Markdown 讲解），而判断「这个知识点该挂到哪」根本不需要正文——实测同样数据下
+骨架视图比完整实体树小 **84%~92%**。
+
+| 想做什么 | 用什么 | 不要用 |
+|----------|--------|--------|
+| 看图谱长什么样、节点怎么组织 | `akg_knowledge_tree` | `akg_list_knowledge` |
+| 找某个主题在哪 | `akg_knowledge_tree({filter:"级数"})` | 全量遍历 |
+| 看某个节点的讲解 | `akg_knowledge_detail` | 一次性拉整棵树 |
+| 逐层下钻 | `tree(rootId=…)` → `tree(rootId=子节点id, depth:0)` | `depth:0` 一次拉到底 |
+
+参数速查：
+- `depth` —— 展开层数，默认 **2**；`0` = 不限（慎用，图谱大时会很贵）
+- `children` —— 每个节点最多几个子节点，默认 **20**；`0` = 不限
+- `filter` —— 标题关键词（大小写不敏感），只返回**命中节点 + 它们的祖先链**
+- `rootId` —— 从指定节点开始看
+- `format` —— `text`（默认，更省）/ `json`（便于程序化处理）
+
+节点后的 `(7)` 是子节点总数，`…` 表示该分支**被截断了、还有没列出来的**——
+需要看全就加 `depth` / `children`，或对那个节点用 `rootId` 下钻。
+
 
 ### 学习 / 复习
 | 工具 | 说明 |
@@ -106,15 +130,23 @@ pnpm --filter @atomkgraph/server dev
 
 当用户在对话中**提到一个主题**（如「复合函数泰勒展开」）时：
 
-1. **先查**：`akg_knowledge_tree` 或 `akg_list_knowledge`，看是否已有相关知识点。
+1. **先查**：`akg_knowledge_tree`（结构）或 `akg_knowledge_skeleton`（扁平全扫），
+   看是否已有相关知识点。**不要**用 `akg_list_knowledge` 来查——它带全文正文，
+   在这一步纯属浪费上下文。
+2. **定位**：已知大概位置就用 `akg_knowledge_tree({filter:"关键词"})` 直接剪枝，
+   只拿命中节点和它的祖先链。
 2. **判断**：
    - 已有父主题（如「泰勒展开」）→ 把新主题用 `akg_create_knowledge(parent_id=<已有节点>)` **挂为其子节点**。
+   - 有相关节点但不确定归属 → 用 `akg_create_knowledge({is_orphan:true, tag_ids:[…]})` **先存为未归档**，
+     带上标签（如 #数学 #级数），后续再归位（R10 渐进式建树）。
    - 无相关节点 → 建为顶级或挂到合适位置。
 3. **增量补充**：再次提到同一主题时，先查已有子节点，**只补没提过的新知识点**，不重复生成。
 4. **可选关联**：用 `akg_create_relation` 建前置/相关/易混关系（前置为有向边）。
 5. **可选出题**：用 `akg_create_question` 挂配套题，或 `akg_draw_questions` 抽题练习。
 
 > 注意：`import` 是**批量**拆解（一次一段文本 → 一棵树）；`create_knowledge` 是**单点**增量录入。对话中逐个补充用后者更可控。
+>
+> **要讲解正文时**用 `akg_knowledge_detail({knowledge_id})` 单点取，而不是回头拉整棵树。
 
 ## 缓存区工作流（R1）：先存后处理
 
