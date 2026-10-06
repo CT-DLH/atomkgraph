@@ -16,10 +16,13 @@ const tests = [
   'test-db.ts',
   'test-graph-engine.ts',
   'test-tag-vnodes.ts',
-  // R5 阅读计数 / R4 AI 学生评论 / R3 分区层
+  // R5 阅读计数 / R4 AI 学生评论 / R3 分区层 + 领土
   'test-read.ts',
   'test-comment.ts',
   'test-partition.ts',
+  'test-territory.ts',
+  // R3-b3 语义噪声地形（树布局 + 有机领土）
+  'test-terrain.ts',
 ]
 
 let failed = 0

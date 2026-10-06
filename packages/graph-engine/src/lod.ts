@@ -11,12 +11,24 @@
 import type { GraphNode, RenderUnit } from './types.js'
 import { assignPartitions, type ParentMap } from './partition.js'
 
-/** 聚合网格大小（世界单位）。越大聚合越狠。 */
+/** 聚合 zoom 分档：把连续 zoom 量化到 ~12% 间隔的档位。
+ *  档内网格尺寸恒定 ⇒ 连续缩放时不再逐帧重排桶（节点闪烁/跳动的根因），
+ *  只在跨档瞬间重排一次。纯函数、确定性。 */
+export function clusterZoomBand(zoom: number, step = 1.12): number {
+  const z = Math.max(0.05, zoom)
+  const logStep = Math.log(step)
+  return Math.exp(Math.round(Math.log(z) / logStep) * logStep)
+}
+
+/** 聚合网格大小（世界单位）。越大聚合越狠。
+ *  注意：输入 zoom 先经 clusterZoomBand 分档，网格尺寸只在跨档时变化。 */
 export function gridSizeForZoom(zoom: number): number {
   // 缩放越小（看得越远），格子越大、聚合越强
   if (zoom >= 1.5) return 0 // detail 层不聚合
-  if (zoom >= 0.3) return 120 / zoom
-  return 400 / zoom
+  const zq = clusterZoomBand(zoom)
+  if (zq >= 1.5) return 0 // 分档四舍五入跨过 1.5 时同样不聚合，避免临界抖动
+  if (zq >= 0.3) return 120 / zq
+  return 400 / zq
 }
 
 /** clusterNodes 的可选配置。 */
@@ -34,6 +46,20 @@ export interface ClusterOptions {
    * 提供后簇的 label 会带上分区名，便于「城市」层辨认。
    */
   partitions?: Array<{ id: string; title: string }>
+  /**
+   * 只显示「原子节点」（叶子）的 id 集合。
+   * R3-b4 分档揭示要求：最深层展示的是**原子知识点**，而容器节点
+   * （操作系统 / 进程管理等有子节点的知识）此时正以「块」的形式呈现，
+   * 不应再作为圆点冒出来压住真正的知识点。提供此集合后，非叶节点被剔除。
+   */
+  leafIds?: Set<string>
+  /**
+   * 是否启用网格聚合（默认 true）。
+   * R3-b4c：原子节点视图下应传 false——用户已深入到知识点层面，
+   * 聚合圆（「计算机 · N 项」这类粗粒度簇）只剩误导。深层展示的
+   * 应是未经聚合的原子知识点本身。
+   */
+  aggregate?: boolean
 }
 
 /**
@@ -51,15 +77,17 @@ export function clusterNodes(
   const clusterThreshold = opts.clusterThreshold ?? 3
   const partOf = opts.partitionOf
   const titleOf = opts.partitions ? new Map(opts.partitions.map((p) => [p.id, p.title])) : null
+  // 只要原子知识点：容器节点（有子节点）已经在「块」里表达了自己，不该再画点。
+  const src = opts.leafIds ? nodes.filter((n) => opts.leafIds!.has(n.id)) : nodes
 
-  const cell = gridSizeForZoom(zoom)
+  const cell = opts.aggregate === false ? 0 : gridSizeForZoom(zoom)
   if (cell <= 0) {
-    return nodes.map(nodeToUnit)
+    return src.map(nodeToUnit)
   }
 
   // 桶键 = 网格坐标 [+ 分区 id]：加入分区维度后，跨分区节点自然落进不同桶
   const buckets = new Map<string, GraphNode[]>()
-  for (const n of nodes) {
+  for (const n of src) {
     const gx = Math.floor(n.x / cell)
     const gy = Math.floor(n.y / cell)
     const pid = partOf?.get(n.id)
@@ -85,11 +113,16 @@ export function clusterNodes(
       mastery += m.mastery
     }
     const c = members.length
-    const pid = partOf?.get(members[0]!.id)
+    const first = members[0]!
+    const pid = partOf?.get(first.id)
     const partTitle = pid && titleOf ? titleOf.get(pid) : undefined
+    // **稳定身份**：按「网格格子 + 分区」命名，而非按成员列表。
+    // 成员增减时 id 不变，上层补间动画才能认出「这还是同一个簇」。
+    const gx = Math.floor(first.x / cell)
+    const gy = Math.floor(first.y / cell)
     units.push({
       kind: 'cluster',
-      id: 'cluster:' + members.map((m) => m.id).sort().join('|'),
+      id: pid ? `cluster:${gx},${gy}@${pid}` : `cluster:${gx},${gy}`,
       x: sx / c,
       y: sy / c,
       memberIds: members.map((m) => m.id),
