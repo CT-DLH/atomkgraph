@@ -14,7 +14,7 @@ function gen(count: number): Knowledge[] {
       tag_ids: [],
       knowledge_type: 'fact',
       weight: 1,
-      difficulty: 1,
+      difficulty: 0.6,
       sort_order: i,
       review_status: 'default',
       edit_count: 0,

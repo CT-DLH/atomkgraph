@@ -33,7 +33,7 @@ const N = (id: string, parentId: string | null, x: number, y: number, title = id
   y,
   parentId,
   mastery: 50,
-  difficulty: 3,
+  difficulty: 0.6,
   type: 'fact',
 })
 

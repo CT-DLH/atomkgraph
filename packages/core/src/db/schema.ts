@@ -1,7 +1,7 @@
 // AtomKGraph 数据层 Schema（依据计划书 5.1-5.7）
 // 采用 better-sqlite3 原生 SQL 建表，保持零 ORM 心智负担、便于向量扩展。
 
-export const SCHEMA_VERSION = 9
+export const SCHEMA_VERSION = 23
 
 /** 全部建表 DDL，按依赖顺序排列；使用 IF NOT EXISTS 保证幂等。 */
 export const SCHEMA_SQL = `
@@ -26,7 +26,9 @@ CREATE TABLE IF NOT EXISTS knowledge (
   tag_ids        TEXT NOT NULL DEFAULT '[]',   -- JSON 数组
   knowledge_type TEXT NOT NULL DEFAULT 'fact', -- mechanism/derivation/fact/argument/skill
   weight         REAL NOT NULL DEFAULT 1.0,
-  difficulty     INTEGER NOT NULL DEFAULT 3,
+  -- R22 难度系数 = **得分期望比例**（0-1，越大越简单；0.9 = 送分题，0.3 = 难题）。
+  -- 老库的 1-5 等级由 db/connection.ts 的幂等迁移换算过来。
+  difficulty     REAL NOT NULL DEFAULT 0.6,
   sort_order     INTEGER NOT NULL DEFAULT 0,
   review_status  TEXT NOT NULL DEFAULT 'default', -- default/reviewed/rejected
   edit_count     INTEGER NOT NULL DEFAULT 0,
@@ -44,6 +46,22 @@ CREATE TABLE IF NOT EXISTS knowledge (
   last_review_at TEXT,
   repetitions    INTEGER NOT NULL DEFAULT 0,
   source         TEXT NOT NULL DEFAULT 'manual', -- dialog/import/manual/inferred
+  -- R24 参考文献（引用来源清单）：JSON 字符串数组。刻意**不并入 content**——
+  -- content_hash 只代表正文，改文献不该让它变；正文里混入文献块的话，
+  -- 下一次改正文极容易把它删掉或复制一份。展示时追加在正文最后。
+  --
+  -- ⚠️ 列名必须是 refs 而**不能**叫 references：REFERENCES 是 SQL 保留字
+  -- （外键子句 REFERENCES knowledge(...)），裸写会直接
+  -- SqliteError: near "references": syntax error —— 而且是**启动即崩**（建表就失败）。
+  -- 实体/接口层仍叫 references（对调用方更自然），映射见 knowledge-repo 的 rowToKnowledge。
+  refs           TEXT NOT NULL DEFAULT '[]',
+  -- R53 交互可视化（正文下方的可执行 HTML 区）：JSON 数组，每项
+  -- { id, title, html, height?, description? }。
+  --
+  -- 与 refs 同一个理由**不并入 content**：可视化是一次性生成的交互件，
+  -- 改它不该让 content_hash（正文指纹）变，正文也不该混进 <style>/<script>。
+  -- 列名叫 viz 是短名约定（同 refs），不必写成 html / visualizations。
+  viz            TEXT NOT NULL DEFAULT '[]',
   -- R5 阅读统计：打开详情页计数（每小时冷却防刷）+ 累计停留秒数
   read_count        INTEGER NOT NULL DEFAULT 0,
   last_read_at      TEXT,
@@ -63,25 +81,85 @@ CREATE TABLE IF NOT EXISTS question (
   options             TEXT NOT NULL DEFAULT '[]', -- 选择题选项 JSON 数组
   answer              TEXT NOT NULL DEFAULT '',
   analysis            TEXT NOT NULL DEFAULT '',
-  difficulty          INTEGER NOT NULL DEFAULT 3,
+  -- 一句话考点概述（AI 生成，列表折叠行显示）。空 = 未生成，前端回退到智能截断。
+  summary             TEXT NOT NULL DEFAULT '',
+  -- 一题多解：JSON 数组 [{ title, content }]；空数组表示只有 analysis 单一解析。
+  analyses            TEXT NOT NULL DEFAULT '[]',
+  -- 一题多问（R29）：JSON 数组 [{ label, content, type?, options?, answer?, analysis?, analyses? }]。
+  -- 与 analyses **正交**：那个是「同一问题多种解法」，这个是「同一题干多个小问」。
+  -- 空数组 = 普通单问题，读取路径与从前完全一致（零回归）。
+  sub_questions       TEXT NOT NULL DEFAULT '[]',
+  -- 母题满分（v21，R41）：**只在一题多问时**参与判分——给没写 score 的小问做均分。
+  -- 0 = 未声明（各小问按 1 分等权）。与 difficulty 是两个维度：
+  -- 那个是「得分期望比例 0-1」，这个是「这道大题共多少分」。
+  full_score          REAL NOT NULL DEFAULT 0,
+  -- R22 难度系数 = 得分期望比例（0-1，越大越简单），与 knowledge.difficulty 同语义
+  difficulty          REAL NOT NULL DEFAULT 0.6,
   relate_knowledge_ids TEXT NOT NULL DEFAULT '[]', -- JSON 数组（多对多）
   diagnosis_hint      TEXT NOT NULL DEFAULT '', -- 错因预判（学生答错大概率是什么误区）
   pitfall             TEXT NOT NULL DEFAULT '', -- 易错点提醒
   review_status       TEXT NOT NULL DEFAULT 'default',
   content_hash        TEXT NOT NULL DEFAULT '',
+  -- 题干骨架（v19，R39）：数字抹成 § 后归一化的题干，用于召回「疑似同一道题」的候选。
+  -- 与 content_hash 的分工：那个是逐字指纹（相同 = 确定重复），这个是骨架
+  -- （相同 = 只差数字或排版，**可能是变式**，必须交模型判定）。空串 = 未计算。
+  content_skeleton    TEXT NOT NULL DEFAULT '',
+  -- 变式关联（v19，R39）：本题材是从哪道题变出来的（改数字/改条件的变式）。
+  -- 空串 = 非变式。不建外键约束：原题被删后这里留着一个失效 id 比级联删除更安全
+  -- （变式本身是独立题目，不该跟着消失）。
+  variant_of          TEXT NOT NULL DEFAULT '',
   deleted_at          TEXT,
   source              TEXT NOT NULL DEFAULT 'manual', -- ai/manual
+  -- 来源说明（R20）：自由文本，如「高数期末卷 A·第 3 题」「MIT 6.824 2017 Final」「AI 生成」
+  -- 与 source 的分工：source 是「怎么来的」（枚举），source_detail 是「具体出处」（给人看）
+  source_detail       TEXT NOT NULL DEFAULT '',
+  -- 导入批次号（v18，docs/15 §7.3）：一次 apply 落库的题共用一个 batch_id，
+  -- 导错了能整批撤销。空串 = 非批量导入（手工/单条创建）。
+  -- 之所以单独加列而不是复用 source_detail 前缀：回滚按前缀匹配要 LIKE 扫全表。
+  import_batch        TEXT NOT NULL DEFAULT '',
   create_time         TEXT NOT NULL,
   update_time         TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_question_hash ON question(content_hash);
+-- ⚠️ idx_question_batch 不在这里建：SCHEMA_SQL 早于 migrate() 执行，
+-- 而老库的 question 表还没有 import_batch 列（CREATE TABLE IF NOT EXISTS 是空操作）
+-- → 在这里建会让老库 openDatabase 直接抛 "no such column"，server 起不来。
+-- 它由 connection.ts 的 migrate() 在 addColumn 之后创建。
+
+-- 作答历史（R20）：同一道题可以反复做，每次都留痕。
+-- 与 learning_record 的分工：那里记的是「对掌握度的影响」（grade），这里记的是「作答本身」
+-- （用户填了什么、对不对、花了多久），用于「再做一次」后的历史回看。
+CREATE TABLE IF NOT EXISTS question_attempt (
+  attempt_id  TEXT PRIMARY KEY,
+  question_id TEXT NOT NULL REFERENCES question(question_id),
+  answer      TEXT NOT NULL DEFAULT '',   -- 用户当次作答原文
+  correct     INTEGER,                    -- 1/0；不可判分（简答/计算）为 NULL
+  grade       INTEGER,                    -- SM-2 grade 0-5（可判分时）
+  duration    INTEGER NOT NULL DEFAULT 0, -- 秒
+  create_time TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_qattempt_q ON question_attempt(question_id, create_time DESC);
+
+-- 题目版本历史（R22）：与 knowledge_revision 同构，把「改错能退回去」补齐到题库侧。
+-- 用独立表而不是复用 knowledge_revision：那张表的外键指向 knowledge，混用会破坏引用完整性，
+-- 且按 knowledge_id 建索引的查询模式与题库完全不同。
+CREATE TABLE IF NOT EXISTS question_revision (
+  revision_id TEXT PRIMARY KEY,
+  question_id TEXT NOT NULL REFERENCES question(question_id),
+  snapshot    TEXT NOT NULL,          -- JSON 快照
+  change_note TEXT NOT NULL DEFAULT '',
+  create_time TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_qrevision_qid ON question_revision(question_id, create_time DESC);
 
 -- 题库-知识点多对多关联表（R6）：替代 relate_knowledge_ids JSON + LIKE 查询。
 -- 旧字段保留兜底（一次性迁移后代码不再读），关联查询改走本表 JOIN。
 CREATE TABLE IF NOT EXISTS question_knowledge (
   question_id  TEXT NOT NULL REFERENCES question(question_id),
   knowledge_id TEXT NOT NULL REFERENCES knowledge(knowledge_id),
-  source       TEXT NOT NULL DEFAULT 'manual', -- manual/vector（向量自动关联）
+  source       TEXT NOT NULL DEFAULT 'manual', -- manual/vector/ai（模型挂载）
+  -- 关联把握（0-1）。手工关联恒为 1；模型挂载记它给的 confidence，便于筛出「机器也不太确定」的边。
+  confidence   REAL NOT NULL DEFAULT 1.0,
   create_time  TEXT NOT NULL,
   PRIMARY KEY (question_id, knowledge_id)
 );
@@ -166,6 +244,58 @@ CREATE TABLE IF NOT EXISTS draft (
 );
 CREATE INDEX IF NOT EXISTS idx_draft_status  ON draft(status, update_time DESC);
 
+-- R49 草稿节点：一篇草稿拆出的**逐条候选知识点**（R1 草稿区的升级）。
+-- draft 的粒度是「一篇材料」，这里是材料交给 LLM 整理后的候选清单——
+-- 每条单独定位、单独比对、单独决定动作，落库前可以逐条改、逐条丢。
+-- 与 draft.result_json 的区别：那个只记「处理完生成了哪些 id」，是事后流水账；
+-- 这里是**落库前的工作集**，可以停在 pending 上等人看。
+CREATE TABLE IF NOT EXISTS draft_node (
+  node_id        TEXT PRIMARY KEY,
+  draft_id       TEXT NOT NULL REFERENCES draft(draft_id),
+  seq            INTEGER NOT NULL DEFAULT 0,    -- 材料里出现的顺序
+  title          TEXT NOT NULL,
+  content        TEXT NOT NULL DEFAULT '',
+  -- 定位结果（LLM 填，代码校验）：
+  -- create=库里没有 / update=命中且正文要动 / link=命中但只缺关联 / skip=考点已被覆盖
+  action         TEXT NOT NULL DEFAULT 'create',
+  target_id      TEXT,                          -- update/link 命中库里哪个节点
+  parent_id      TEXT,                          -- create 挂谁下面
+  -- 命中后正文怎么处理：skip(一字不动) / replace(覆盖) / append(末尾追加) / merge(合并)
+  content_policy TEXT NOT NULL DEFAULT 'skip',
+  reason         TEXT NOT NULL DEFAULT '',      -- LLM 的判断理由（出问题先看这个）
+  evidence_json  TEXT NOT NULL DEFAULT '{}',    -- 搜索命中 + 邻居探查的原始记录，便于复查
+  status         TEXT NOT NULL DEFAULT 'pending', -- pending/located/applied/rejected
+  create_time    TEXT NOT NULL,
+  update_time    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_draft_node_draft ON draft_node(draft_id, seq);
+CREATE INDEX IF NOT EXISTS idx_draft_node_status ON draft_node(status);
+
+-- R49 落库批次：一次 apply = 一个 batch，**整批可逆**。
+-- knowledge_revision 只能回单个节点；一次录入建 20 个改 5 个，没办法整批撤。
+CREATE TABLE IF NOT EXISTS apply_batch (
+  batch_id       TEXT PRIMARY KEY,
+  draft_id       TEXT,
+  source         TEXT NOT NULL DEFAULT 'ingest', -- ingest/draft/manual
+  note           TEXT NOT NULL DEFAULT '',
+  stats_json     TEXT NOT NULL DEFAULT '{}',
+  rolled_back_at TEXT,
+  create_time    TEXT NOT NULL
+);
+
+-- R49 批次明细：回滚的唯一依据。
+-- 刻意**不走 revision 链**：revision 的 before 快照是按知识点存的，
+-- 一个批次要逆序撤多条，靠它拼不出「这一批到底动了什么」。
+CREATE TABLE IF NOT EXISTS apply_batch_item (
+  item_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id     TEXT NOT NULL REFERENCES apply_batch(batch_id),
+  action       TEXT NOT NULL,   -- create/update/link/skip
+  knowledge_id TEXT NOT NULL,
+  before_json  TEXT NOT NULL DEFAULT '{}', -- 动作前快照（create 为空对象）
+  after_json   TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_batch_item_batch ON apply_batch_item(batch_id);
+
 -- R4 评论区（AI 模拟学生）：模拟学生向知识点/题目提问挑刺，暴露讲解不足。
 -- 目标是「建议」而非自动改写：建议由老师模型采纳后走正常 update 流程（存历史版本）。
 -- target_type = knowledge（知识点）/ question（题目）。
@@ -185,6 +315,32 @@ CREATE TABLE IF NOT EXISTS comment (
 );
 CREATE INDEX IF NOT EXISTS idx_comment_target ON comment(target_type, target_id, create_time DESC);
 CREATE INDEX IF NOT EXISTS idx_comment_status ON comment(status);
+
+-- R50 侧边对话 Agent：会话 + 消息（含工具调用轨迹）。
+-- 会话可锚定一个知识点（anchor_id），供上下文按「工作集」裁剪（见 chat-service）。
+CREATE TABLE IF NOT EXISTS chat_session (
+  session_id  TEXT PRIMARY KEY,
+  title       TEXT NOT NULL DEFAULT '',
+  anchor_id   TEXT,
+  create_time TEXT NOT NULL,
+  update_time TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_session_update ON chat_session(update_time DESC);
+
+-- role = user / assistant / tool。
+-- assistant 行 tool_calls 存本轮发起的工具调用（JSON 数组）；tool 行存对应结果。
+CREATE TABLE IF NOT EXISTS chat_message (
+  message_id   TEXT PRIMARY KEY,
+  session_id   TEXT NOT NULL REFERENCES chat_session(session_id),
+  role         TEXT NOT NULL,
+  content      TEXT NOT NULL DEFAULT '',
+  tool_calls   TEXT NOT NULL DEFAULT '[]',
+  tool_call_id TEXT,
+  tool_name    TEXT,
+  meta         TEXT NOT NULL DEFAULT '{}',
+  create_time  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_message_session ON chat_message(session_id, create_time);
 
 -- 元信息表：记录 schema 版本，便于后续迁移
 CREATE TABLE IF NOT EXISTS meta (

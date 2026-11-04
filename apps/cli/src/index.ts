@@ -113,7 +113,7 @@ const HELP = `AtomKGraph CLI (akg)  —  经 HTTP API 操作知识库
   akg path <id>                         面包屑（到根的路径）
   akg add --title T [--parent P] [--content C]
             [--type mechanism|derivation|fact|argument|skill]
-            [--difficulty 1-5] [--weight N] [--tags id1,id2]
+            [--difficulty 0-1] [--weight N] [--tags id1,id2]
   akg update <id> [--title T] [--content C] [--difficulty N] [--weight N]
   akg rm <id>                           软删除
   akg import <file.md> [--parent P] [--tags id1,id2]
@@ -137,7 +137,7 @@ const HELP = `AtomKGraph CLI (akg)  —  经 HTTP API 操作知识库
 题库练习：
   akg quiz-answer <questionId> --answer A [--duration 秒]   作答批改（自动更新掌握度）
   akg wrong-set                          错题集
-  akg draw --knowledge id1,id2 [--count N] [--max-difficulty N]  随机抽题
+  akg draw --knowledge id1,id2 [--count N] [--min-score-rate 0-1]  随机抽题
 
 示例：
   akg add --title "操作系统" --type mechanism
@@ -327,8 +327,8 @@ async function main(): Promise<void> {
       body.set('knowledgeIds', ids)
       const c = num(flags, 'count')
       if (c !== undefined) body.set('count', String(c))
-      const md = num(flags, 'max-difficulty')
-      if (md !== undefined) body.set('maxDifficulty', String(md))
+      const msr = num(flags, 'min-score-rate')
+      if (msr !== undefined) body.set('minScoreRate', String(msr))
       return out(await call('GET', `/api/quiz/draw?${body.toString()}`))
     }
 

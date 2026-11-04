@@ -6,6 +6,7 @@
 // API key 的处理：允许存在库里（个人本地使用），但对外一律脱敏，只回传 hasApiKey。
 
 import type { DB } from '../db/connection.js'
+import { envApiKey } from '../llm/client.js'
 
 /** Embedding 后端。off 表示显式关闭（检索降级为纯词法）。 */
 export type EmbedBackend = 'off' | 'online' | 'local-http' | 'local-builtin'
@@ -54,10 +55,28 @@ export interface JudgeSettings {
   enabled: boolean
 }
 
+/**
+ * 侧边对话 Agent 的模型配置（R50）。
+ *
+ * 与 embedding 分开、也不复用 CHAT/SPLIT：对话走的是**视觉模型**
+ * （用户可能直接发图），混用会出现「抽题正常、对话读不了图」的排查地狱。
+ * baseUrl / apiKey 留空分别回退 provider 默认地址与该 provider 的环境变量。
+ */
+export interface ChatSettings {
+  /** OpenAI 兼容 provider：nvidia / dashscope / openai / deepseek / anthropic / mock */
+  provider: string
+  model: string
+  /** 自定义 baseUrl；留空 = provider 默认地址 */
+  baseUrl: string
+  /** API key；留空 = 该 provider 的环境变量 */
+  apiKey: string
+}
+
 export interface AppSettings {
   embedding: EmbeddingSettings
   recall: RecallSettings
   judge: JudgeSettings
+  chat: ChatSettings
 }
 
 /** 对外返回的设置（密钥脱敏）。 */
@@ -65,12 +84,14 @@ export interface PublicSettings {
   embedding: Omit<EmbeddingSettings, 'apiKey'> & { hasApiKey: boolean; apiKeyFromEnv: boolean }
   recall: RecallSettings
   judge: JudgeSettings
+  chat: Omit<ChatSettings, 'apiKey'> & { hasApiKey: boolean; apiKeyFromEnv: boolean }
 }
 
 export interface SettingsPatch {
   embedding?: Partial<EmbeddingSettings>
   recall?: Partial<Omit<RecallSettings, 'channels'>> & { channels?: Partial<RecallChannels> }
   judge?: Partial<JudgeSettings>
+  chat?: Partial<ChatSettings>
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -88,6 +109,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
     limit: 10,
   },
   judge: { enabled: true },
+  chat: {
+    provider: '',
+    model: '',
+    baseUrl: '',
+    apiKey: '',
+  },
 }
 
 /** 各 provider 对应的环境变量名（与 llm/embedding.ts 保持一致）。 */
@@ -100,6 +127,7 @@ const ENV_KEY: Record<OnlineProvider, string> = {
 const K_EMBEDDING = 'settings.embedding'
 const K_RECALL = 'settings.recall'
 const K_JUDGE = 'settings.judge'
+const K_CHAT = 'settings.chat'
 
 /**
  * 首次启动（库里还没有配置）时，从环境变量推断初始值 ——
@@ -110,6 +138,18 @@ function seedEmbeddingFromEnv(): Partial<EmbeddingSettings> {
   const provider = process.env.EMBEDDING_PROVIDER as OnlineProvider | undefined
   if (provider && provider in ENV_KEY) out.provider = provider
   if (process.env.EMBEDDING_MODEL) out.model = process.env.EMBEDDING_MODEL
+  return out
+}
+
+/**
+ * 首次启动时从环境变量推断对话模型 —— 与视觉解析同一口径
+ * （LLM_VISION_* 优先，回退 LLM_SPLIT_*），把既有 .env 平滑接管。
+ */
+function seedChatFromEnv(): Partial<ChatSettings> {
+  const out: Partial<ChatSettings> = {}
+  const provider = process.env.LLM_VISION_PROVIDER ?? process.env.LLM_SPLIT_PROVIDER
+  if (provider) out.provider = provider
+  if (process.env.LLM_VISION_MODEL) out.model = process.env.LLM_VISION_MODEL
   return out
 }
 
@@ -158,7 +198,12 @@ export class SettingsService {
       ...DEFAULT_SETTINGS.judge,
       ...(this.readRaw<JudgeSettings>(K_JUDGE) ?? {}),
     }
-    return { embedding, recall, judge }
+    const chat: ChatSettings = {
+      ...DEFAULT_SETTINGS.chat,
+      ...seedChatFromEnv(),
+      ...(this.readRaw<ChatSettings>(K_CHAT) ?? {}),
+    }
+    return { embedding, recall, judge, chat }
   }
 
   /** 局部更新（只覆盖传了的字段），返回更新后的完整配置。 */
@@ -177,6 +222,9 @@ export class SettingsService {
     }
     if (patch.judge) {
       this.writeRaw(K_JUDGE, { ...cur.judge, ...patch.judge })
+    }
+    if (patch.chat) {
+      this.writeRaw(K_CHAT, { ...cur.chat, ...patch.chat })
     }
     return this.get()
   }
@@ -199,6 +247,8 @@ export class SettingsService {
   publicView(): PublicSettings {
     const s = this.get()
     const { apiKey: _drop, ...embedding } = s.embedding
+    const { apiKey: _dropChat, ...chat } = s.chat
+    const chatEnvKey = envApiKey(s.chat.provider)
     return {
       embedding: {
         ...embedding,
@@ -207,6 +257,11 @@ export class SettingsService {
       },
       recall: s.recall,
       judge: s.judge,
+      chat: {
+        ...chat,
+        hasApiKey: Boolean(s.chat.apiKey || chatEnvKey),
+        apiKeyFromEnv: !s.chat.apiKey && Boolean(chatEnvKey),
+      },
     }
   }
 }

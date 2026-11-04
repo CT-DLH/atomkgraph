@@ -1,6 +1,10 @@
 // HTTP 路由层（薄客户端）：只做参数校验与转发，业务规则全在 packages/core
 
 import type { FastifyInstance } from 'fastify'
+import { createHash } from 'node:crypto'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { basename, dirname, extname, join } from 'node:path'
 import {
   KnowledgeService,
   ReviewService,
@@ -10,12 +14,15 @@ import {
   SearchService,
   QuestionSearchService,
   ExportService,
+  PdfExportService,
   ExplainService,
   DraftService,
   CommentService,
   SettingsService,
   RecallService,
   JudgeService,
+  QuestionService,
+  ChatService,
   createEmbedder,
   type Embedder,
   type EmbeddingFn,
@@ -23,16 +30,121 @@ import {
   type SettingsPatch,
   TagRepository,
   QuestionRepository,
+  QuestionAttemptRepository,
+  QuestionRevisionRepository,
   RelationRepository,
+  KnowledgeMoveError,
+  KnowledgeValidationError,
+  KnowledgeWriteError,
+  LLMError,
+  loadConfig,
+  llmConfigFrom,
+  parseFile,
+  loadParsed,
+  defaultCacheDir,
+  ocrStatus,
+  visionStatus,
+  segmentDocument,
+  extractQuestions,
+  applyQuestions,
+  ParseError,
+  buildOutline,
+  flattenOutline,
+  extractOutlineKnowledge,
+  KnowledgeMerger,
+  type OutlineSection,
+  type MergeInputNode,
+  type ParsedDocument,
+  type ExtractedQuestion,
+  type ExportOptions,
   type DB,
+  DiagramService,
 } from '@atomkgraph/core'
+import { runBatchOps, type BatchItemResult, type BatchOp } from './batch.js'
 import { buildGraphData, buildGraphWithTags, graphStats, computeMainline, mainlineToChain, shortestPath } from '@atomkgraph/graph-engine'
+import type { KnowledgeType, DiagramLang } from '@atomkgraph/shared'
+import { DIAGRAM_LANGS, FieldOpError } from '@atomkgraph/shared'
+// R50：侧边对话的工具目录与 MCP **同源**。这里只注入传输层（app.inject），
+// 工具定义、参数 schema、处理器都在 shared 里，两边不可能各自漂移。
+import { createApi, type ApiTransport } from '@atomkgraph/shared/agent'
 
-export function registerRoutes(app: FastifyInstance, db: DB): void {
+/** 章节树瘦身（不下发每节正文，否则一本书就是几百 KB）。 */
+function slimOutline(n: OutlineSection): unknown {
+  return {
+    label: n.label,
+    title: n.title,
+    kind: n.kind,
+    page_from: n.page_from,
+    page_to: n.page_to,
+    chars: n.body.length,
+    children: n.children.map(slimOutline),
+  }
+}
+
+/**
+ * LLM 失败 → HTTP 502 + 结构化 code/detail。
+ *
+ * 存在理由（R30 实测）：拆解失败时用户看到的是 `Unexpected end of JSON input` /
+ * `Unterminated string in JSON at position 6962` 这类英文 parser 报错，
+ * 既看不出是「预算不够」「模型在推理里空转」还是「JSON 坏了」，也无法据此重试。
+ * 非 LLM 错误原样抛出，交给 Fastify 默认处理，不吞。
+ */
+function llmErrorReply(reply: { code: (n: number) => { send: (b: unknown) => unknown } }, e: unknown, where: string) {
+  if (e instanceof LLMError) {
+    return reply.code(502).send({
+      error: e.message,
+      code: e.code,
+      detail: { ...e.detail, where },
+    })
+  }
+  throw e
+}
+
+export interface RegisterRoutesOptions {
+  /** 本地图床目录：对话里引用的图片按 `/api/assets/xxx` 从这里读回，转成模型可读的 data URL。 */
+  assetsDir?: string
+}
+
+/** 扩展名 → MIME（与 assets.ts 的 EXT_BY_MIME 反向对应，用于把图床文件读成 data URL）。 */
+const MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+}
+
+/**
+ * 把一张图床图片读成 base64 data URL，供视觉模型直接读。
+ *
+ * 只认 `/api/assets/<文件名>` 形式，并**拒绝路径穿越**：图床目录是 assetsDir，
+ * 用户可控的 url 若带 `../` 就能读到任意文件。这里用 basename 兜底，越界的读取
+ * 直接返回 null（上层会跳过这张图，不打断整轮对话）。
+ */
+async function readAssetAsDataUrl(assetsDir: string, url: string): Promise<string | null> {
+  const prefix = '/api/assets/'
+  if (!url.startsWith(prefix)) return null
+  const name = basename(decodeURIComponent(url.slice(prefix.length)))
+  if (!name) return null
+  const ext = extname(name).toLowerCase()
+  const mime = MIME_BY_EXT[ext]
+  if (!mime) return null
+  try {
+    const buf = await readFile(join(assetsDir, name))
+    return `data:${mime};base64,${buf.toString('base64')}`
+  } catch {
+    return null
+  }
+}
+
+export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoutesOptions = {}): void {
   const knowledge = new KnowledgeService(db)
   const review = new ReviewService(db)
   const tags = new TagRepository(db)
   const questions = new QuestionRepository(db)
+  // R19：题目概述生成（AI 写一句话考点概述，替代折叠行的字符截断）
+  const questionSvc = new QuestionService(db)
   const relations = new RelationRepository(db)
   const importer = new ImportService(db)
   const quiz = new QuizService(db, review)
@@ -64,6 +176,45 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   const explain = new ExplainService(db)
   const drafts = new DraftService(db)
   const comments = new CommentService(db)
+  /**
+   * 对话工具用的 HTTP 传输：**直接打本进程的同一套路由**（app.inject），
+   * 而不是像 MCP 那样发一个真请求到 127.0.0.1:3939。
+   *
+   * 为什么：工具目录（@atomkgraph/shared/agent）与 MCP 同源，处理器只认「api」这一个
+   * 出口。这里把 api 接到 inject 上，工具的校验 / 历史版本 / md_check / 向量索引
+   * 与手工录入走的就是同一条路径；同时免去自连端口（端口被占、反代、HTTPS 都能踩坑）。
+   *
+   * 响应体自己解析：inject 返回的是裸字符串（不是 fetch 的 Response），
+   * 非 JSON 一律包成 { error } 交给 ApiError，消息里能看到原文片段。
+   */
+  const injectTransport: ApiTransport = async (method, path, body) => {
+    const res = await app.inject({
+      method: method as 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
+      url: path,
+      ...(body !== undefined ? { payload: body as Record<string, unknown> } : {}),
+    })
+    const text = res.body
+    let parsed: unknown = null
+    if (text) {
+      try {
+        parsed = JSON.parse(text)
+      } catch {
+        parsed = { error: text.slice(0, 500) }
+      }
+    }
+    return { status: res.statusCode, body: parsed }
+  }
+  const chatApi = createApi(injectTransport)
+
+  // R50 侧边对话 Agent。工具面与 MCP **同源**（createToolCatalog）：
+  // 这里注入 inject 传输，MCP 注入 fetch 传输——同名、同参、同语义，改一处两边一起变。
+  // resolveImage：把对话里引用的图床 URL 读成 base64 data URL（core 不碰文件系统）。
+  const chat = new ChatService(db, {
+    api: chatApi,
+    // 对话模型从设置页现取：改完下一轮即生效，不必重启服务。
+    resolveCfg: () => llmConfigFrom(settings.get().chat),
+    resolveImage: opts.assetsDir ? (url) => readAssetAsDataUrl(opts.assetsDir!, url) : undefined,
+  })
 
   /**
    * 写入后自动更新向量索引（best-effort，不阻塞主流程）。
@@ -103,19 +254,54 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     if (!body || typeof body.title !== 'string' || body.title.length === 0) {
       return reply.code(400).send({ error: 'title 必填' })
     }
-    const created = knowledge.create({
-      title: body.title,
-      content: body.content as string | undefined,
-      parent_id: (body.parent_id as string | null | undefined) ?? null,
-      tag_ids: body.tag_ids as string[] | undefined,
-      knowledge_type: body.knowledge_type as never,
-      weight: body.weight as number | undefined,
-      difficulty: body.difficulty as number | undefined,
-      source: body.source as never,
-      is_orphan: body.is_orphan === true,
-    })
+    let created
+    try {
+      created = knowledge.create({
+        title: body.title,
+        content: body.content as string | undefined,
+        parent_id: (body.parent_id as string | null | undefined) ?? null,
+        tag_ids: body.tag_ids as string[] | undefined,
+        knowledge_type: body.knowledge_type as never,
+        weight: body.weight as number | undefined,
+        difficulty: body.difficulty as number | undefined,
+        // R18：这两个字段此前被**静默丢弃**（copy_from / sort_order 传了不生效）。
+        sort_order: body.sort_order as number | undefined,
+        copy_from: body.copy_from as string | undefined,
+        // R25：参考文献。同样必须**显式转发**——service 支持 ≠ 路由转发（R16/R18 的教训）。
+        references: body.references as string[] | undefined,
+        // R53：交互可视化。同样是「service 支持 ≠ 路由转发」——漏了这一步
+        // MCP/HTTP 传进来的可视化会被静默丢弃（R16/R18/R25 反复踩过）。
+        visualizations: body.visualizations as never,
+        source: body.source as never,
+        is_orphan: body.is_orphan === true,
+      })
+    } catch (e) {
+      if (e instanceof KnowledgeValidationError) {
+        return reply.code(400).send({ error: e.message, code: e.code })
+      }
+      // 写后自检失败：服务端/传输故障，回落 500（不是调用方传错参数）
+      if (e instanceof KnowledgeWriteError) {
+        return reply.code(500).send({ error: e.message, code: e.code })
+      }
+      throw e
+    }
     autoIndex(created.knowledge_id)
     autoLink(created.knowledge_id, created.title, created.content)
+    // R26：同父同名**软提示**（不拦）。关系同向同类型是幂等的，但 create 没有查重——
+    // 手滑重复建一个「双元法」此前没有任何提示。返回既有节点，调用方自己决定
+    // 复用 / 改名 / 坚持新建；提示只附加，不改变创建结果本身。
+    const dupes = knowledge.findSameTitleSiblings(created.parent_id, created.title)
+    const others = dupes.filter((d) => d.knowledge_id !== created.knowledge_id)
+    if (others.length > 0) {
+      return {
+        ...created,
+        duplicate_warning: {
+          message: `同父节点下已存在 ${others.length} 个同名知识点`,
+          existing: others,
+          hint: '如想补充内容而非新建，可改用 update 更新上面列出的节点；坚持新建请忽略本提示',
+        },
+      }
+    }
     return created
   })
 
@@ -128,6 +314,37 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
    * `orphans` 当成知识点 id 吃掉、返回 404。
    */
   app.get('/api/knowledge/orphans', async () => knowledge.orphans())
+
+  /**
+   * 发现页 feed（R13 后续阶段）：按时间倒序的轻量知识卡片。
+   *
+   * 查询参数：`limit`（默认 30，上限 100）`offset`（默认 0）
+   * `sort` = `recent`（入库时间）/ `updated`（更新时间）
+   * `exclude_orphans` = `1` 时过滤暂存区条目。
+   *
+   * ⚠️ 同样必须注册在 `/api/knowledge/:id` 之前（同 orphans 的理由）。
+   */
+  app.get('/api/knowledge/feed', async (req) => {
+    const q = req.query as {
+      limit?: string
+      offset?: string
+      sort?: string
+      exclude_orphans?: string
+      excerptChars?: string
+    }
+    const num = (v: string | undefined): number | undefined => {
+      if (v === undefined || v === '') return undefined
+      const n = Number(v)
+      return Number.isFinite(n) ? n : undefined
+    }
+    return knowledge.feed({
+      limit: num(q.limit),
+      offset: num(q.offset),
+      sort: q.sort === 'updated' ? 'updated' : 'recent',
+      excludeOrphans: q.exclude_orphans === '1' || q.exclude_orphans === 'true',
+      excerptChars: num(q.excerptChars),
+    })
+  })
 
   /** 树视图（列表/树视图接口，Phase 1 核心）。含讲解正文，给 Web 前端用。 */
   app.get('/api/knowledge/tree', async (req) => {
@@ -143,7 +360,7 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
    * 这个返回值会被 AI 直接读进上下文，正文占了 95% 以上的体积却往往用不上。
    *
    * 查询参数：`rootId` `depth`（默认 2）`children`（默认 20）`filter`（标题关键词）
-   * `content=1`（附带截断正文）`contentChars`（默认 200）。
+   * `content=1`（附带正文）`contentChars`（**省略 = 不截断，返回全文**；给正整数才截断）。
    */
   app.get('/api/knowledge/outline', async (req) => {
     const q = req.query as {
@@ -181,6 +398,32 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   app.get('/api/knowledge/:id/path', async (req) => {
     const { id } = req.params as { id: string }
     return knowledge.pathToRoot(id)
+  })
+
+  /**
+   * 知识点邻域（详情页小图谱）：祖先链 + 自身 + 一层子节点。
+   *
+   * 查询参数：`depth`（向上几层，默认 2，上限 8；0 = 不带祖先）
+   * `child_limit`（子节点上限，默认 20，上限 100）。
+   *
+   * 单独开一个端点而不是让前端拉全树再自己算：打开详情页只该查「这条链 + 一层子节点」
+   * 这几行索引，避免上千节点时把整棵树的正文拖到前端。
+   * 孤立点（无父无子）会返回空的 ancestors / children，前端只画自身。
+   */
+  app.get('/api/knowledge/:id/neighborhood', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const q = req.query as { depth?: string; child_limit?: string }
+    const num = (v: string | undefined): number | undefined => {
+      if (v === undefined || v === '') return undefined
+      const n = Number(v)
+      return Number.isFinite(n) ? n : undefined
+    }
+    const n = knowledge.neighborhood(id, {
+      depth: num(q.depth),
+      childLimit: num(q.child_limit),
+    })
+    if (!n) return reply.code(404).send({ error: '知识点不存在' })
+    return n
   })
 
   /** 为一个知识点生成 Markdown 讲解（不落库）。 */
@@ -223,12 +466,116 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     return restored
   })
 
+  /**
+   * PATCH 语义：**只更新传入的字段**，未传的一律保持原值。
+   * 空串是**合法值**（`content: ""` 表示清空正文），与「省略字段」不同。
+   *
+   * 支持的字段：title / content / parent_id / tag_ids / knowledge_type /
+   * weight / difficulty / sort_order / pos_x / pos_y / is_orphan / review_status。
+   *
+   * R18 字段级操作（虚拟字段，写库前归约成普通字段）：
+   * - `tag_ids` + `tag_mode`（`replace`[默认] / `add` / `remove`）——标签可增量增删；
+   * - `content_append` / `content_search_replace:{old,new,all?}`——正文局部更新；
+   * - `before_id` / `after_id`——插到某兄弟前/后（自动把兄弟重排为 10/20/30）。
+   *
+   * 参数非法（`tag_mode` 缺 `tag_ids`、替换片段找不到、`knowledge_type` 不在枚举内…）
+   * → 400 且带 `code`；改 `parent_id` 成环/父节点不存在 → 400。
+   */
   app.patch('/api/knowledge/:id', async (req, reply) => {
     const { id } = req.params as { id: string }
-    const updated = knowledge.update(id, req.body as never)
+    let updated
+    try {
+      updated = knowledge.update(id, req.body as never)
+    } catch (e) {
+      // 调用方传错参数 → 回落 400 而非 500
+      if (e instanceof KnowledgeMoveError) {
+        return reply.code(400).send({ error: e.message, code: e.code })
+      }
+      if (e instanceof KnowledgeValidationError) {
+        return reply.code(400).send({ error: e.message, code: e.code })
+      }
+      // 写后自检失败（正文没真正落库）→ 500，绝不当成功返回
+      if (e instanceof KnowledgeWriteError) {
+        return reply.code(500).send({ error: e.message, code: e.code })
+      }
+      throw e
+    }
     if (!updated) return reply.code(404).send({ error: '知识点不存在' })
     autoIndex(id)
     return updated
+  })
+
+  /**
+   * 移动节点（**整棵子树跟随**）。
+   *
+   * 存在的意义：过去调整树形只能「建新节点 → 搬内容 → 删旧 → 重连关系」，
+   * 一次重组 9 个节点 + 7 条关系，还丢复习记录。这里只改一个外键。
+   *
+   * R26：`parent_id` **改为可选**——「必填但又允许传 null」是个反直觉组合，
+   * 只想排序的调用方被迫决定父节点。现在：
+   * - 传 `parent_id`（含 `null` = 移到顶层）→ 移动父节点；
+   * - 省略 `parent_id` 但带 `sort_order` / `before_id` / `after_id` / `is_orphan`
+   *   → 原地排序/改标记，父节点不动；
+   * - 什么都没带 → 400（无可执行操作）。
+   */
+  app.post('/api/knowledge/:id/move', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body ?? {}) as {
+      parent_id?: string | null
+      sort_order?: number
+      is_orphan?: boolean
+      before_id?: string
+      after_id?: string
+    }
+    const hasParent = 'parent_id' in body
+    const hasOther =
+      body.sort_order !== undefined ||
+      body.before_id !== undefined ||
+      body.after_id !== undefined ||
+      body.is_orphan !== undefined
+    if (!hasParent && !hasOther) {
+      return reply.code(400).send({
+        error:
+          'parent_id 或排序参数（sort_order / before_id / after_id）至少给一个：' +
+          '传 parent_id=null 移到顶层；省略 parent_id 则只排序、父节点不动',
+      })
+    }
+    const r = knowledge.move(id, hasParent ? (body.parent_id ?? null) : undefined, {
+      sort_order: body.sort_order,
+      is_orphan: body.is_orphan,
+      before_id: body.before_id,
+      after_id: body.after_id,
+    })
+    if (!r.ok) {
+      return reply
+        .code(r.code === 'NOT_FOUND' ? 404 : 400)
+        .send({ error: r.error, code: r.code })
+    }
+    return r
+  })
+
+  /**
+   * 子树整体改挂。`mode`:
+   * - `with_self`（默认）：该节点带整棵子树挂到新父节点下（等价 move）
+   * - `children_only`：把它的直接子节点整体挂到新父节点，它自己原地不动
+   *   ——「解散一个中间分类、把下层拍平」专用。
+   */
+  app.post('/api/knowledge/:id/reparent-subtree', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body ?? {}) as {
+      parent_id?: string | null
+      mode?: 'with_self' | 'children_only'
+    }
+    if (!('parent_id' in body)) {
+      return reply.code(400).send({ error: 'parent_id 必填（移到顶层请显式传 null）' })
+    }
+    const r = knowledge.reparentSubtree(id, body.parent_id ?? null, body.mode ?? 'with_self')
+    if (!r.ok) {
+      return reply
+        .code(r.code === 'NOT_FOUND' ? 404 : 400)
+        .send({ error: r.error, code: r.code })
+    }
+    return r
   })
 
   /**
@@ -243,14 +590,160 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     return r
   })
 
+  /**
+   * 软删除知识点。
+   *
+   * 返回**这一刀的影响面**，而不是只有一个 `{ok:true}`：
+   * - `reparented_children`：被上提到祖父的子节点（删除不留孤儿）
+   * - `affected_relations`：原本挂在该节点上的关系，现在**已经失效**
+   *   （外键还指向软删节点，图谱上看似还在，实际是死边）
+   *
+   * 想一次做完「删旧 + 接管关系」，带查询参数
+   * `?migrate_relations_to=<新节点id>`：先把关系迁到新节点再删。
+   * 重建节点的正确顺序是：建新 → `migrate_relations_to` 删除旧的。
+   *
+   * R26：`?dry_run=true` = **预检不落刀**——算出一模一样的影响面后原样返回，
+   * 数据库一个字节都不动。删除是结构性不可逆操作，先看代价再决定。
+   */
   app.delete('/api/knowledge/:id', async (req, reply) => {
     const { id } = req.params as { id: string }
-    const ok = knowledge.remove(id)
-    if (!ok) return reply.code(404).send({ error: '知识点不存在或已删除' })
+    const q = (req.query ?? {}) as { migrate_relations_to?: string; dry_run?: string }
+    const dryRun = q.dry_run === 'true' || q.dry_run === '1'
+    let migrated: { moved: number; dropped: number } | null = null
+    if (q.migrate_relations_to) {
+      // 预检模式下不做迁移：迁移本身是写操作，会违背「什么都不改」的承诺
+      if (dryRun) {
+        return reply.code(400).send({ error: 'dry_run 预检不支持 migrate_relations_to（迁移是写操作）' })
+      }
+      const m = knowledge.migrateRelations(id, q.migrate_relations_to)
+      if (!m.ok) return reply.code(400).send({ error: m.error })
+      migrated = { moved: m.moved ?? 0, dropped: m.dropped ?? 0 }
+    }
+    const r = knowledge.remove(id, { dryRun })
+    if (!r.ok) return reply.code(404).send({ error: '知识点不存在或已删除' })
+    if (dryRun) {
+      const affected = r.affected_relations.length
+      return {
+        ok: true,
+        dry_run: true,
+        knowledge_id: id,
+        reparented_children: r.reparented_children,
+        affected_relations: r.affected_relations,
+        hint:
+          `【预检】不会真的删除。将上提 ${r.reparented_children.length} 个子节点、` +
+          `失效 ${affected} 条关系。` +
+          (affected > 0
+            ? '确认无误后去掉 dry_run 重发；想连关系一起接管就带 ?migrate_relations_to=<新id>。'
+            : '确认无误后去掉 dry_run 重发即可。'),
+      }
+    }
     // 知识点已删除：其向量索引是纯缓存，直接移除即可；评论随目标清理
     search.removeKnowledge(id)
     comments.removeByTarget('knowledge', id)
-    return { ok: true }
+    const affected = r.affected_relations.length
+    return {
+      ok: true,
+      knowledge_id: id,
+      reparented_children: r.reparented_children,
+      affected_relations: r.affected_relations,
+      migrated_relations: migrated,
+      // 死边提示：直接告诉调用方下一步该干什么，而不是让它自己猜
+      hint:
+        affected > 0 && !migrated
+          ? `该节点有 ${affected} 条关系已失效（仍指向已删节点）。` +
+            `如需保留，请在删除前调 POST /api/relations/migrate 把它们迁到新节点，或本次改为带 ?migrate_relations_to=<新id> 重发。`
+          : undefined,
+    }
+  })
+
+  /**
+   * 批量操作：**逐项返回结果**，而不是只回最后一个。
+   *
+   * 为什么需要：一次重组要发十几个请求，只回一个 `{ok:true}` 根本无法确认
+   * 哪些成功哪些失败；而且并发发还容易撞 SQLite 写锁。
+   *
+   * 支持 `$ref` 引用前面步骤的产物：op 上写 `ref: "a"`，后续 op 的 id 类字段
+   * 可以写 `{ "$ref": "a" }`，执行时替换成上一步新建出来的真实 id。
+   * 于是「建 9 个节点 + 连 7 条关系」可以一个请求写完。
+   *
+   * 语义：默认**尽力而为**——单条失败不影响后续；`stop_on_error: true` 则遇到
+   * 第一条失败就停下，剩余项标记 `skipped`。
+   */
+  app.post('/api/knowledge/batch', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      ops?: BatchOp[]
+      stop_on_error?: boolean
+      response_mode?: string
+    }
+    const ops = body.ops
+    if (!Array.isArray(ops) || ops.length === 0) {
+      return reply.code(400).send({ error: 'ops 必须是非空数组' })
+    }
+    if (ops.length > 500) {
+      return reply.code(400).send({ error: '单次批量上限 500 条' })
+    }
+    const { ok, results } = runBatchOps(
+      {
+        knowledge,
+        // R22：题目侧依赖。hook 里把题目的从属数据一并清掉，与 DELETE /api/questions/:id 口径一致。
+        questions,
+        hooks: {
+          autoIndex,
+          cleanup: (id) => {
+            search.removeKnowledge(id)
+            comments.removeByTarget('knowledge', id)
+          },
+          autoIndexQuestion: qAutoIndex,
+          cleanupQuestion: (id) => {
+            qsearch.removeQuestion(id)
+            comments.removeByTarget('question', id)
+            new QuestionAttemptRepository(db).removeByQuestion(id)
+            new QuestionRevisionRepository(db).removeByQuestion(id)
+          },
+        },
+      },
+      ops,
+      body.stop_on_error === true,
+    )
+    const succeeded = results.filter((r) => r.ok).length
+    const failed = results.filter((r) => !r.ok && !r.skipped).length
+    const skipped = results.filter((r) => r.skipped).length
+    // R26：`ok:false` ≠ 「整体失败」。7 成 1 败时顶层曾是 ok:false，调用方
+    // （尤其 AI）容易以为整批都废了，从而把已成功的 7 条重建一遍。
+    // 用 `partial` 把「部分成功」说出来，计数摘要本来就有，只是没人告诉你该怎么读。
+    const partial = succeeded > 0 && failed + skipped > 0
+    // R26：`response_mode: minimal`（顶层）或**单个 op** 上写 `response_mode`，
+    // 让成功项只回 {index, op, ok, id}——建 20 个节点时省掉 20 份 title/data。
+    // 失败项永不裁剪：错误信息是批量场景下唯一可用的定位手段。
+    const topMinimal = body.response_mode === 'minimal'
+    // R28：批量里写入正文的 op 会带回渲染体检。体检结果属于「错误信息」性质——
+    // minimal 裁剪必须留住它，否则「写进去了但渲染坏了」又会被静默吞掉。
+    let mdErrors = 0
+    for (const r of results) mdErrors += r.md_check?.errors.length ?? 0
+    const trimmed = results.map((r, i) => {
+      const wantMinimal = topMinimal || (ops[i] as { response_mode?: string })?.response_mode === 'minimal'
+      if (!wantMinimal) return r
+      const out: BatchItemResult = { index: r.index, op: r.op, ok: r.ok }
+      if (r.ref !== undefined) out.ref = r.ref
+      if (r.knowledge_id !== undefined) out.knowledge_id = r.knowledge_id
+      if (r.question_id !== undefined) out.question_id = r.question_id
+      if (r.error !== undefined) out.error = r.error
+      if (r.skipped !== undefined) out.skipped = r.skipped
+      if (r.md_check !== undefined) out.md_check = r.md_check
+      return out
+    })
+    return reply.code(ok ? 200 : 207).send({
+      ok,
+      ...(partial ? { partial: true } : {}),
+      total: results.length,
+      succeeded,
+      failed,
+      skipped,
+      // R28：全文里 LaTeX/Markdown 语法错误的总条数（0 = 所有写入的正文都能正常渲染）。
+      // 逐项明细在 `results[i].md_check` 里，只在有问题的项上出现。
+      md_errors: mdErrors,
+      results: trimmed,
+    })
   })
 
   /** 导入拆解（模块1）：把 Markdown/文本交给 AI 拆解为原子知识点树并入库。
@@ -265,11 +758,16 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     if (!body || typeof body.text !== 'string' || body.text.trim().length === 0) {
       return reply.code(400).send({ error: 'text 必填' })
     }
-    const result = await importer.importText(body.text, {
-      parentId: body.parent_id ?? null,
-      tagIds: body.tag_ids,
-      source: body.source,
-    })
+    let result
+    try {
+      result = await importer.importText(body.text, {
+        parentId: body.parent_id ?? null,
+        tagIds: body.tag_ids,
+        source: body.source,
+      })
+    } catch (e) {
+      return llmErrorReply(reply, e, 'POST /api/import')
+    }
     if (result.created > 200) {
       return reply.code(413).send({
         error: `单次导入超过 200 个原子点（实际 ${result.created}），请拆分后再导入`,
@@ -278,6 +776,392 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     }
     autoIndex(result.ids)
     return result
+  })
+
+  // ---- 内容录入流水线（docs/15）：L0 解析 → L1 切分 → L2 抽取 → L3 落库 ----
+
+  /** 解析缓存与上传目录：重复上传同一份文件按内容 hash 命中，不重复付视觉解析的钱。 */
+  // 用 defaultCacheDir()：cwd 可能是 apps/server，写死 join(cwd,...) 会让同一个 token
+  // 在 CLI 与 HTTP 之间互相「看不见」（PARSE_CACHE_MISS）
+  const ingestCacheDir = defaultCacheDir()
+  const uploadDir = join(process.cwd(), '.cache', 'upload')
+  /** 录入类上传的单文件上限（全局 multipart 的 10MB 是给图片资源的，扫描书会超）。 */
+  const INGEST_MAX_BYTES = 300 * 1024 * 1024
+
+  /**
+   * L0：上传文件 → ParsedDocument（不落库）。返回 token 供 extract 阶段复用。
+   *
+   * 扫描件走本地 OCR（RapidOCR 侧车）。三个参数都必须能被显式关掉/收窄：
+   *   · `ocr=off`        不 OCR（只要文本层）
+   *   · `ocr=force`      忽略文本层，整篇图页都 OCR
+   *   · `ocr_max_pages`  单次最多 OCR 多少页（默认 20）。**不是总量限制**：
+   *                      页级缓存按页落盘，反复调用会一批批往前推，已完成的页只花几毫秒。
+   */
+  app.post('/api/ingest/parse', async (req, reply) => {
+    // 用 parts() 逐个读，**不能**读 `req.body`：@fastify/multipart 没开 attachFieldsToBody，
+    // 文本字段不会进 body（实测 ocr=off 被静默忽略，OCR 照跑）。也不能只读 data.fields：
+    // 那要求字段排在文件之前，调用方顺序一变参数就丢了。
+    // 单次上限单独放开到 300MB：全局 multipart 的 10MB 是给图片资源定的，
+    // 一本扫描书动辄 70MB+（实测 318 页 JP2 = 76MB），沿用 10MB 会直接 413。
+    const partsApi = req as unknown as {
+      parts: (options?: { limits?: { fileSize?: number } }) => AsyncIterable<{
+        type: 'file' | 'field'
+        fieldname: string
+        filename?: string
+        value?: unknown
+        toBuffer: () => Promise<Buffer>
+      }>
+    }
+    const fields: Record<string, unknown> = {}
+    let buf: Buffer | null = null
+    let filename = ''
+    try {
+      for await (const part of partsApi.parts({ limits: { fileSize: INGEST_MAX_BYTES } })) {
+        if (part.type === 'file') {
+          if (buf) continue // 多余的文件part要消费掉，否则流不结束
+          buf = await part.toBuffer()
+          filename = part.filename ?? ''
+        } else {
+          fields[part.fieldname] = part.value
+        }
+      }
+    } catch (e) {
+      const code = (e as { code?: string }).code ?? ''
+      if (code.includes('FILE_TOO_LARGE') || code === 'FST_REQ_FILE_TOO_LARGE') {
+        return reply.code(413).send({
+          error: `文件超过单次录入上限 ${Math.round(INGEST_MAX_BYTES / 1024 / 1024)}MB：${filename || '上传的文件'}`,
+          code: 'FILE_TOO_LARGE',
+        })
+      }
+      throw e
+    }
+    if (!buf) return reply.code(400).send({ error: '缺少上传文件（multipart/form-data）' })
+    if (!buf.length) return reply.code(400).send({ error: '上传文件为空' })
+    const ext = extname(filename) || '.bin'
+    const hash = createHash('sha256').update(buf).digest('hex')
+    mkdirSync(uploadDir, { recursive: true })
+    const filePath = join(uploadDir, `${hash}${ext}`)
+    writeFileSync(filePath, buf)
+
+    const rawOcr = typeof fields.ocr === 'string' ? fields.ocr : ''
+    const ocr: 'auto' | 'off' | 'force' = rawOcr === 'off' || rawOcr === 'force' ? rawOcr : 'auto'
+    // OCR 引擎：rapidocr（默认，离线快、公式差） / vision（慢、公式准）
+    const rawEngine = typeof fields.ocr_engine === 'string' ? fields.ocr_engine : ''
+    const ocrEngine: 'rapidocr' | 'vision' = rawEngine === 'vision' ? 'vision' : 'rapidocr'
+    const rawCap = Number(fields.ocr_max_pages)
+    const ocrMaxPages = Number.isFinite(rawCap) && rawCap > 0 ? Math.min(200, Math.floor(rawCap)) : 20
+    const requireOcr = fields.require_ocr === '1' || fields.require_ocr === 'true'
+
+    try {
+      const doc = await parseFile(filePath, {
+        cacheDir: ingestCacheDir,
+        ocr,
+        ocrEngine,
+        ocrMaxPages,
+        // 视觉失败必须明确报错：降级成「没有文字但继续」会把一份卷子静默导成 0 题
+        requireOcr: requireOcr || (ocrEngine === 'vision' && ocr !== 'off'),
+      })
+      return {
+        document: doc,
+        token: doc.content_hash,
+        // 回显生效的引擎与策略：前端据此提示「这次是视觉转写」；也让「参数被静默丢掉」暴露出来
+        // （路由层丢参数是这个项目的老毛病：copy_from / sort_order / references 都丢过）
+        ocr_engine: ocrEngine,
+        ocr,
+        ocr_status: ocrEngine === 'rapidocr' ? await ocrStatus() : null,
+        vision_status: ocrEngine === 'vision' ? await visionStatus() : null,
+      }
+    } catch (e) {
+      if (e instanceof ParseError) {
+        const status = e.code === 'OCR_UNAVAILABLE' ? 503 : 400
+        return reply.code(status).send({ error: e.message, code: e.code })
+      }
+      throw e
+    }
+  })
+
+  /** OCR 引擎是否可用。让前端在跑 20 分钟之前就知道「这台机器能不能 OCR」。 */
+  app.get('/api/ingest/ocr-status', async () => ocrStatus())
+
+  /** 视觉解析是否可用（模型 + PyMuPDF 渲染）。 */
+  app.get('/api/ingest/vision-status', async () => visionStatus())
+
+  /** L1+L2：切分 + 抽题 → 预览。**不落库**——抽完直接入库会把编造的答案固化进复习队列。 */
+  app.post('/api/ingest/extract', async (req, reply) => {
+    const body = req.body as {
+      markdown?: string
+      token?: string
+      mode?: 'paper' | 'material'
+      batch_size?: number
+    }
+    const mode: 'paper' | 'material' = body?.mode === 'material' ? 'material' : 'paper'
+    // material 曾经是静默错语义的坑：路由收下 mode=material，extract 却只有题目抽取器，
+    // 讲义正文会被当题抽。现在知识点走独立端点，这里直接拒绝而不是假装支持。
+    if (mode === 'material') {
+      return reply.code(400).send({
+        error: '知识点抽取请用 POST /api/ingest/extract-knowledge（mode=material 已不再等同于题目抽取）',
+        code: 'MATERIAL_MODE_MOVED',
+      })
+    }
+
+    let doc: ParsedDocument | null = null
+    if (typeof body?.token === 'string' && body.token) {
+      doc = await loadParsed(body.token, ingestCacheDir)
+      if (!doc) {
+        return reply
+          .code(404)
+          .send({ error: `解析缓存已失效（token=${body.token}），请重新调用 /api/ingest/parse`, code: 'PARSE_CACHE_MISS' })
+      }
+    } else if (typeof body?.markdown === 'string' && body.markdown.trim()) {
+      const text = body.markdown.trim()
+      doc = {
+        title: '粘贴内容',
+        file_path: '',
+        markdown: text,
+        pages: [{ page: 1, text, char_count: text.length, images: 0, source: 'text_layer' }],
+        scan_pages: [],
+        warnings: [],
+        content_hash: createHash('sha256').update(text).digest('hex'),
+      }
+    } else {
+      return reply.code(400).send({ error: 'token 或 markdown 必填其一' })
+    }
+
+    // 无 key 直接 400：不要用 mock 假装跑通（docs/15 §6.3）
+    const conf = loadConfig('SPLIT')
+    if (conf.provider === 'mock' || !conf.apiKey) {
+      return reply.code(400).send({ error: '未配置 LLM（LLM_SPLIT_PROVIDER / API key），无法抽题', code: 'NO_LLM_KEY' })
+    }
+
+    const segments = segmentDocument(doc, mode)
+    if (segments.length === 0) {
+      return reply
+        .code(400)
+        .send({ error: `没能切出任何段落（mode=${mode}）。试卷请确认有「1. 2.」式题号，讲义请改用 mode=material`, code: 'NO_SEGMENTS' })
+    }
+
+    try {
+      const result = await extractQuestions(segments, {
+        ...(typeof body?.batch_size === 'number' ? { batchSize: body.batch_size } : {}),
+      })
+      return {
+        ...result,
+        mode,
+        segments: segments.map((s) => ({
+          index: s.index,
+          label: s.label,
+          page_from: s.page_from,
+          page_to: s.page_to,
+          chars: s.text.length,
+          oversize: s.oversize ?? false,
+        })),
+      }
+    } catch (e) {
+      return llmErrorReply(reply, e, 'POST /api/ingest/extract')
+    }
+  })
+
+  // ================= 知识点链路（material）：章节树 → 知识点抽取 → 比对合并 =================
+
+  /** token / markdown → ParsedDocument。两条新链路共用，缺哪个都明确 400/404。 */
+  const resolveIngestDoc = async (
+    body: { token?: string; markdown?: string } | undefined,
+  ): Promise<{ doc: ParsedDocument } | { error: string; code: string; status: number }> => {
+    if (typeof body?.token === 'string' && body.token) {
+      const doc = await loadParsed(body.token, ingestCacheDir)
+      if (!doc) {
+        return {
+          error: `解析缓存已失效（token=${body.token}），请重新调用 /api/ingest/parse`,
+          code: 'PARSE_CACHE_MISS',
+          status: 404,
+        }
+      }
+      return { doc }
+    }
+    if (typeof body?.markdown === 'string' && body.markdown.trim()) {
+      const text = body.markdown.trim()
+      return {
+        doc: {
+          title: '粘贴内容',
+          file_path: '',
+          markdown: text,
+          pages: [{ page: 1, text, char_count: text.length, images: 0, source: 'text_layer' }],
+          scan_pages: [],
+          warnings: [],
+          content_hash: createHash('sha256').update(text).digest('hex'),
+        },
+      }
+    }
+    return { error: 'token 或 markdown 必填其一', code: 'NO_INPUT', status: 400 }
+  }
+
+  /** material L1：建章节树（只读，不调 LLM）。先让人看清「会被切成哪几节」。 */
+  app.post('/api/ingest/outline', async (req, reply) => {
+    const body = req.body as { token?: string; markdown?: string; max_level?: number; with_body?: boolean }
+    const r = await resolveIngestDoc(body)
+    if ('error' in r) return reply.code(r.status).send({ error: r.error, code: r.code })
+
+    const maxLevel = typeof body?.max_level === 'number' ? Math.min(3, Math.max(0, body.max_level)) : 2
+    const tree = buildOutline(r.doc, { maxLevel })
+    const flat = flattenOutline(tree)
+    const counts: Record<string, number> = {}
+    for (const s of flat) counts[s.kind] = (counts[s.kind] ?? 0) + 1
+
+    return {
+      chapters: tree.length,
+      section_count: flat.length,
+      kind_counts: counts,
+      /** 可直接送进 extract-knowledge 的叶子段（正文类且非空） */
+      extractable: flat.filter((s) => s.kind === 'content' && s.body.trim()).length,
+      tree: tree.map(slimOutline),
+      sections: flat.map((s) => ({
+        label: s.label,
+        title: s.title,
+        kind: s.kind,
+        path: s.path,
+        path_key: s.path_key,
+        depth: s.depth,
+        page_from: s.page_from,
+        page_to: s.page_to,
+        chars: s.body.length,
+        ...(body?.with_body ? { body: s.body } : {}),
+      })),
+    }
+  })
+
+  /**
+   * material L2：段 → 知识点（只返回，不落库）。
+   *
+   * 慢（每节一次 LLM 调用），所以支持 `limit` 分批；`labels` 可精确指定几节先试。
+   */
+  app.post('/api/ingest/extract-knowledge', async (req, reply) => {
+    const body = req.body as {
+      token?: string
+      markdown?: string
+      max_level?: number
+      labels?: string[]
+      limit?: number
+      max_section_chars?: number
+    }
+    const r = await resolveIngestDoc(body)
+    if ('error' in r) return reply.code(r.status).send({ error: r.error, code: r.code })
+
+    const conf = loadConfig('SPLIT')
+    if (conf.provider === 'mock' || !conf.apiKey) {
+      return reply.code(400).send({ error: '未配置 LLM（LLM_SPLIT_PROVIDER / API key），无法抽知识点', code: 'NO_LLM_KEY' })
+    }
+
+    const maxLevel = typeof body?.max_level === 'number' ? Math.min(3, Math.max(0, body.max_level)) : 2
+    const flat = flattenOutline(buildOutline(r.doc, { maxLevel }))
+    let targets = flat.filter((s) => s.kind === 'content' && s.body.trim() && s.children.length === 0)
+    if (Array.isArray(body?.labels) && body.labels.length) {
+      const want = new Set(body.labels.map(String))
+      targets = targets.filter((s) => want.has(s.label) || want.has(s.path))
+    }
+    const limit = typeof body?.limit === 'number' && body.limit > 0 ? Math.floor(body.limit) : targets.length
+    targets = targets.slice(0, limit)
+
+    if (targets.length === 0) {
+      return reply.code(400).send({ error: '没有可抽取的正文段（检查 max_level / labels）', code: 'NO_SECTIONS' })
+    }
+
+    try {
+      const res = await extractOutlineKnowledge(targets, {
+        ...(typeof body?.max_section_chars === 'number' ? { maxSectionChars: body.max_section_chars } : {}),
+      })
+      return {
+        sections_planned: targets.length,
+        sections_done: res.sections.length,
+        total_nodes: res.total_nodes,
+        failures: res.failures,
+        sections: res.sections.map((s) => ({
+          label: s.section.label,
+          path: s.section.path,
+          page_from: s.section.page_from,
+          page_to: s.section.page_to,
+          chunks: s.chunks,
+          ms: s.ms,
+          warnings: s.warnings,
+          nodes: s.nodes,
+        })),
+      }
+    } catch (e) {
+      return llmErrorReply(reply, e, 'POST /api/ingest/extract-knowledge')
+    }
+  })
+
+  /**
+   * material L3：知识点比对 + 合并。
+   *
+   * **默认 dry_run**：只返回 plan（新建/已存在/更新/冲突/缺失各多少、每条为什么）。
+   * 必须显式 `dry_run: false` 才写库——写入会把已有正文覆盖掉，不可逆。
+   */
+  app.post('/api/ingest/merge-knowledge', async (req, reply) => {
+    const body = req.body as { parent_id?: string; nodes?: unknown[]; dry_run?: boolean }
+    if (typeof body?.parent_id !== 'string' || !body.parent_id) {
+      return reply.code(400).send({ error: 'parent_id 必填（挂到哪个知识点下）', code: 'NO_PARENT' })
+    }
+    if (!Array.isArray(body?.nodes) || body.nodes.length === 0) {
+      return reply.code(400).send({ error: 'nodes 必填且为非空数组', code: 'NO_NODES' })
+    }
+    const parent = knowledge.get(body.parent_id)
+    if (!parent) {
+      return reply.code(404).send({ error: `挂载点不存在：${body.parent_id}`, code: 'PARENT_NOT_FOUND' })
+    }
+
+    const merger = new KnowledgeMerger(db)
+    let plan: ReturnType<KnowledgeMerger['plan']>
+    try {
+      plan = merger.plan(body.parent_id, body.nodes as MergeInputNode[])
+    } catch (e) {
+      return reply.code(400).send({ error: (e as Error).message, code: 'PLAN_FAILED' })
+    }
+
+    const dryRun = body?.dry_run !== false
+    const result = merger.apply(plan, { dryRun })
+    return {
+      dry_run: dryRun,
+      parent: { knowledge_id: parent.knowledge_id, title: parent.title },
+      counts: plan.counts,
+      missing_total: plan.missing_total,
+      items: plan.items,
+      ...(dryRun ? {} : { applied: result }),
+    }
+  })
+
+  /** L3：把预览结果落库。默认整批一个事务；逐题按指纹查重（命中则 skipped）。 */
+  app.post('/api/ingest/apply', async (req, reply) => {
+    const body = req.body as { questions?: unknown[]; force?: boolean; allowPartial?: boolean }
+    if (!body || !Array.isArray(body.questions) || body.questions.length === 0) {
+      return reply.code(400).send({ error: 'questions 必填且为非空数组' })
+    }
+    const qs = body.questions as ExtractedQuestion[]
+    // 报错必须带下标和字段名：批量里一句「某题不合法」等于没说（R26 约定）
+    for (let i = 0; i < qs.length; i++) {
+      const q = qs[i]
+      if (!q || typeof q.content !== 'string' || !q.content.trim()) {
+        return reply.code(400).send({ error: `questions[${i}].content 不能为空`, index: i })
+      }
+    }
+    try {
+      return applyQuestions(db, qs, {
+        force: body.force === true,
+        allowPartial: body.allowPartial === true,
+      })
+    } catch (e) {
+      return reply.code(400).send({ error: (e as Error).message, code: 'APPLY_FAILED' })
+    }
+  })
+
+  /** 按批次整批撤销（软删）。导错一批时不用逐题找。 */
+  app.post('/api/questions/rollback-batch', async (req, reply) => {
+    const body = req.body as { batch_id?: string }
+    if (!body || typeof body.batch_id !== 'string' || !body.batch_id.trim()) {
+      return reply.code(400).send({ error: 'batch_id 必填' })
+    }
+    const batchId = body.batch_id.trim()
+    const deleted = questions.softDeleteByBatch(batchId)
+    return { batch_id: batchId, deleted }
   })
 
   // ---- 答题 / 复习 ----
@@ -383,7 +1267,14 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   })
 
   // ---- 向量语义检索（模块6） ----
-  /** 语义搜索：需配置 embedding API key，否则返回空并提示。 */
+  /**
+   * 语义搜索：需配置 embedding API key，否则返回空并提示。
+   *
+   * R26：每条命中带 `breadcrumb`（**祖先链**，不含自身——自身字段已在命中里）。
+   * 此前的痛处：搜「积分方法」拿到一堆叶子标题，却看不出它们挂在哪个父节点下，
+   * 于是「一元积分下面已经有哪些方法」要反复钻树才能判断，新增极易重复。
+   * 面包屑含各级 id，定位 + 判重一次完成。
+   */
   app.get('/api/search', async (req, reply) => {
     const q = req.query as { q?: string; limit?: string }
     if (!q.q) return reply.code(400).send({ error: 'q 必填' })
@@ -392,7 +1283,14 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     }
     try {
       const hits = await search.search(q.q, q.limit ? Number(q.limit) : 10)
-      return { results: hits }
+      const results = hits.map((h) => ({
+        ...h,
+        breadcrumb: knowledge
+          .pathToRoot(h.knowledge_id)
+          .slice(0, -1) // 去掉末位（自身），只留祖先
+          .map((a) => ({ knowledge_id: a.knowledge_id, title: a.title })),
+      }))
+      return { results }
     } catch (e) {
       return reply.code(503).send({ error: (e as Error).message, results: [] })
     }
@@ -529,6 +1427,32 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   })
 
   // ---- 题目 ----
+
+  /**
+   * 题库查重（R12 精简版）：给定待录入题目，返回库里相似的已有题目。
+   *
+   * **只召回候选，不做判定**——判定交给调用方（AI 或人）。理由同 R7：
+   * 没有单一信号能可靠区分「该判重」和「该新增」，硬编码阈值只会误判。
+   *
+   * 纯本地 bigram 打分，不依赖 embedding，未配 API key 也能用。
+   * 注意必须注册在 `/api/questions/:id` 之前，否则会被 `:id` 吃掉。
+   */
+  app.post('/api/questions/similar', async (req, reply) => {
+    const body = req.body as Record<string, unknown>
+    if (!body || typeof body.content !== 'string' || body.content.trim().length === 0) {
+      return reply.code(400).send({ error: 'content 必填（待查题干）' })
+    }
+    const candidates = questionSvc.findSimilar({
+      content: body.content as string,
+      options: body.options as string[] | undefined,
+      answer: body.answer as string | undefined,
+      excludeId: body.exclude_id as string | undefined,
+      limit: body.limit as number | undefined,
+      minScore: body.min_score as number | undefined,
+    })
+    return { candidates, total: candidates.length }
+  })
+
   app.post('/api/questions', async (req, reply) => {
     const body = req.body as Record<string, unknown>
     if (!body || typeof body.content !== 'string') {
@@ -540,22 +1464,144 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
       options: body.options as string[] | undefined,
       answer: body.answer as string | undefined,
       analysis: body.analysis as string | undefined,
+      summary: body.summary as string | undefined,
+      analyses: body.analyses as never,
+      // R29：一题多问的各小问。**必须在路由层显式转发**——R26 的 copy_from/sort_order
+      // 就是在这里被静默丢掉的（service 支持 ≠ 路由转发）。
+      sub_questions: body.sub_questions as never,
+      // R41：母题满分（一题多问判分用）。同样**必须在路由层显式转发**。
+      full_score: body.full_score as number | undefined,
       difficulty: body.difficulty as number | undefined,
       relate_knowledge_ids: body.relate_knowledge_ids as string[] | undefined,
       diagnosis_hint: body.diagnosis_hint as string | undefined,
       pitfall: body.pitfall as string | undefined,
       source: body.source as never,
+      source_detail: body.source_detail as string | undefined,
     })
     qAutoIndex(created.question_id)
     return created
   })
 
-  app.get('/api/questions', async () => questions.findAll())
+  /**
+   * 题目列表（R26 重写：带过滤）。
+   *
+   * 查询参数（全部可选，省略时行为与从前一致 = 全库 + 完整字段）：
+   * - `knowledge_id`：只列关联该知识点的题（直接关联，不含子孙）
+   * - `subtree=true`：配合 `knowledge_id`——把子孙节点的题**一并**列出。
+   *   解决「按父节点查返回空、误以为题没录入」：题关联的是子节点。
+   * - `source=ai|manual`：按来源类别过滤（`source_detail` 才是具体出处）
+   * - `since` / `until`：`create_time` 范围（ISO 时间串，闭区间）
+   * - `mode=summary`：只回定位用的摘要（题干截断到 80 字、不含解析），
+   *   避免全库列表一次刷屏几十道完整题干 + 全套解析
+   * - `limit`：最多几条
+   */
+  app.get('/api/questions', async (req) => {
+    const q = (req.query ?? {}) as {
+      knowledge_id?: string
+      subtree?: string
+      source?: string
+      since?: string
+      until?: string
+      mode?: string
+      limit?: string
+    }
+    let knowledgeIds: string[] | undefined
+    if (q.knowledge_id) {
+      knowledgeIds =
+        q.subtree === 'true' || q.subtree === '1'
+          ? [q.knowledge_id, ...knowledge.descendantIds(q.knowledge_id)]
+          : [q.knowledge_id]
+    }
+    const n = q.limit !== undefined ? Number(q.limit) : undefined
+    return questions.list({
+      knowledgeIds,
+      source: q.source === 'ai' || q.source === 'manual' ? q.source : undefined,
+      since: q.since || undefined,
+      until: q.until || undefined,
+      mode: q.mode === 'summary' ? 'summary' : 'full',
+      limit: n !== undefined && Number.isFinite(n) ? n : undefined,
+    })
+  })
+
+  /**
+   * 单题详情（R22）：读全字段（题干 / 选项 / 答案 / 单解析 / 多解析 / 难度 /
+   * 来源说明 / 关联知识点 / 作答统计）。
+   *
+   * 与 `akg_knowledge_detail` 对齐——此前题目侧只有「按知识点列题」这一条读路径，
+   * 想读某道题的完整字段只能从列表里捞，而列表为了省流量会截断长题干，
+   * 于是「读全字段再改」这个最基本的操作反而做不到。
+   */
+  app.get('/api/questions/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const q = questions.findById(id)
+    if (!q) return reply.code(404).send({ error: '题目不存在' })
+    const attempts = quiz.attemptsFor(id, 1000)
+    return {
+      ...q,
+      attempt_count: attempts.length,
+      last_attempt_at: attempts[0]?.create_time ?? null,
+    }
+  })
+
+  /**
+   * R20：某题的**作答历史**（时间倒序）。
+   * 「允许多次做同一道题」的另一半 —— 只有留痕才看得出进步。
+   */
+  app.get('/api/questions/:id/attempts', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    if (!questions.findById(id)) return reply.code(404).send({ error: '题目不存在' })
+    const limit = Number((req.query as { limit?: string }).limit ?? 20)
+    return {
+      question_id: id,
+      total: quiz.attemptsFor(id, 1000).length,
+      attempts: quiz.attemptsFor(id, Number.isFinite(limit) && limit > 0 ? limit : 20),
+    }
+  })
+
+  /**
+   * R19：为单道题生成 **AI 概述**（一句话考点，替代折叠行的字符截断）。
+   * 上游 LLM 不可用时回 502 并带原因（而不是静默写空串）。
+   */
+  app.post('/api/questions/:id/summary', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const r = await questionSvc.generateSummary(id)
+    if (!r) return reply.code(404).send({ error: '题目不存在' })
+    if (!r.ok) return reply.code(502).send({ error: r.error ?? '概述生成失败' })
+    return r
+  })
+
+  /**
+   * R19：批量补齐概述。缺省**只处理还没有概述的题**（幂等，可反复调用补齐），
+   * `force: true` 才覆盖已有的。可传 `knowledge_id` 只处理某知识点的配套题目。
+   */
+  app.post('/api/questions/summaries', async (req) => {
+    const body = (req.body ?? {}) as {
+      question_ids?: string[]
+      knowledge_id?: string
+      force?: boolean
+      limit?: number
+    }
+    let ids = body.question_ids
+    if (!ids && body.knowledge_id) {
+      ids = questions.findByKnowledge(body.knowledge_id).map((q) => q.question_id)
+    }
+    return questionSvc.generateSummaries(ids, { force: body.force === true, limit: body.limit })
+  })
 
   /** 编辑题目（题目内容/答案/解析/难度等）。 */
   app.patch('/api/questions/:id', async (req, reply) => {
     const { id } = req.params as { id: string }
-    const updated = questions.update(id, req.body as never)
+    let updated
+    try {
+      updated = questions.update(id, req.body as never)
+    } catch (e) {
+      // 字段级操作（option_* / analysis_* / sub_question_* / content_search_replace…）
+      // 传错键或片段找不到 → 400 带 code，而不是 500。逻辑在 core，这里只翻状态码。
+      if (e instanceof FieldOpError) {
+        return reply.code(400).send({ error: e.message, code: e.code })
+      }
+      throw e
+    }
     if (!updated) return reply.code(404).send({ error: '题目不存在' })
     qAutoIndex(id)
     return updated
@@ -568,12 +1614,60 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
     if (!ok) return reply.code(404).send({ error: '题目不存在或已删除' })
     qsearch.removeQuestion(id)
     comments.removeByTarget('question', id)
+    // R20：作答历史是题目的从属数据，题目删了就一并清掉（软删的题目也无处可查）
+    new QuestionAttemptRepository(db).removeByQuestion(id)
+    // R22：版本历史同理——留着只会指向一个查不到的题，还白占空间
+    new QuestionRevisionRepository(db).removeByQuestion(id)
     return { ok: true }
   })
 
+  /**
+   * R22：某题的历史版本列表（最近优先，含每版快照）。
+   *
+   * 与 `/api/knowledge/:id/revisions` 对齐——题库侧的「改错了想退回去」此前完全缺失，
+   * 只能靠记忆把题干/答案/解析重敲一遍。
+   */
+  app.get('/api/questions/:id/revisions', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    if (!questions.findById(id)) return reply.code(404).send({ error: '题目不存在' })
+    return questions.listRevisions(id)
+  })
+
+  /** R22：回滚题目到指定历史版本（回滚前会先存当前状态为新版本）。 */
+  app.post('/api/questions/:id/rollback/:revisionId', async (req, reply) => {
+    const { id, revisionId } = req.params as { id: string; revisionId: string }
+    const restored = questions.rollback(id, revisionId)
+    if (!restored) return reply.code(404).send({ error: '题目或版本不存在（版本必须属于该题）' })
+    qAutoIndex(id)
+    return restored
+  })
+
+  /**
+   * 某知识点的配套题目（R26：同样支持 subtree / source / since / until / mode / limit，
+   * 语义与 `GET /api/questions` 一致；默认仍是「直接关联 + 完整字段」）。
+   */
   app.get('/api/knowledge/:id/questions', async (req) => {
     const { id } = req.params as { id: string }
-    return questions.findByKnowledge(id)
+    const q = (req.query ?? {}) as {
+      subtree?: string
+      source?: string
+      since?: string
+      until?: string
+      mode?: string
+      limit?: string
+    }
+    const n = q.limit !== undefined ? Number(q.limit) : undefined
+    return questions.list({
+      knowledgeIds:
+        q.subtree === 'true' || q.subtree === '1'
+          ? [id, ...knowledge.descendantIds(id)]
+          : [id],
+      source: q.source === 'ai' || q.source === 'manual' ? q.source : undefined,
+      since: q.since || undefined,
+      until: q.until || undefined,
+      mode: q.mode === 'summary' ? 'summary' : 'full',
+      limit: n !== undefined && Number.isFinite(n) ? n : undefined,
+    })
   })
 
   // ---- 题库练习（模块4）：作答批改 + 错题集 + 抽题 ----
@@ -593,10 +1687,11 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
 
   /** 按知识点集合随机抽题。 */
   app.get('/api/quiz/draw', async (req) => {
-    const q = req.query as { knowledgeIds?: string; count?: string; maxDifficulty?: string }
+    const q = req.query as { knowledgeIds?: string; count?: string; minScoreRate?: string }
     const ids = (q.knowledgeIds ?? '').split(',').map((s) => s.trim()).filter(Boolean)
     return quiz.drawQuestions(ids, q.count ? Number(q.count) : 10, {
-      maxDifficulty: q.maxDifficulty ? Number(q.maxDifficulty) : undefined,
+      // R22：难度系数 = 得分期望比例（0-1，越大越简单）
+      minScoreRate: q.minScoreRate ? Number(q.minScoreRate) : undefined,
     })
   })
 
@@ -604,11 +1699,121 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   /** 导出全库为 JSON bundle。 */
   app.get('/api/export/json', async () => exporter.exportJson())
 
-  /** 导出知识点树为 Markdown。 */
+  /** 导出知识点树为 Markdown（支持版式矩阵：题目/答案位置）。 */
   app.get('/api/export/markdown', async (req, reply) => {
-    const q = req.query as { rootId?: string }
-    const md = exporter.exportTreeMarkdown(q.rootId)
+    const q = req.query as {
+      rootId?: string
+      questions?: string
+      answers?: string
+      refs?: string
+      frontmatter?: string
+      anchors?: string
+      maxDepth?: string
+    }
+    const options: ExportOptions = {}
+    if (q.questions === 'inline' || q.questions === 'appendix') options.questions = q.questions
+    if (q.answers === 'inline' || q.answers === 'appendix' || q.answers === 'exclude') {
+      options.answers = q.answers as 'inline' | 'appendix' | 'exclude'
+    }
+    if (q.refs != null) options.refs = q.refs !== 'false'
+    if (q.frontmatter != null) options.frontmatter = q.frontmatter !== 'false'
+    if (q.anchors != null) options.anchors = q.anchors !== 'false'
+    if (q.maxDepth != null) options.maxDepth = Number(q.maxDepth)
+    const md = exporter.exportTreeMarkdown(q.rootId, options)
     return reply.type('text/markdown').send(md)
+  })
+
+  /**
+   * 导出知识点子树为 PDF（可打印讲义：封面 + 目录 + 正文 + 题目/答案）。
+   *
+   * 与 Markdown 版共用 `ExportOptions`（questions/answers/refs/maxDepth），
+   * 额外支持 pdf 版式参数：`pageBreakDepth`（第几层另起一页）、`tocDepth`（目录深度）、
+   * `landscape`（横向）、`dedupe`（一题多挂是否只出一次，默认 true）。
+   */
+  app.get('/api/export/pdf', async (req, reply) => {
+    const q = req.query as {
+      rootId?: string
+      questions?: string
+      answers?: string
+      refs?: string
+      maxDepth?: string
+      pageBreakDepth?: string
+      tocDepth?: string
+      landscape?: string
+      dedupe?: string
+      title?: string
+    }
+    const options: ExportOptions & {
+      pageBreakDepth?: number | null
+      tocDepth?: number | null
+      landscape?: boolean
+      dedupeQuestions?: boolean
+      title?: string
+    } = {}
+    if (q.questions === 'inline' || q.questions === 'appendix') options.questions = q.questions
+    if (q.answers === 'inline' || q.answers === 'appendix' || q.answers === 'exclude') {
+      options.answers = q.answers
+    }
+    if (q.refs != null) options.refs = q.refs !== 'false'
+    if (q.maxDepth != null) options.maxDepth = Number(q.maxDepth)
+    const numOrNull = (v?: string): number | null | undefined =>
+      v == null ? undefined : v === 'none' || v === 'all' ? null : Number(v)
+    const pbd = numOrNull(q.pageBreakDepth)
+    if (pbd !== undefined) options.pageBreakDepth = pbd
+    const tcd = numOrNull(q.tocDepth)
+    if (tcd !== undefined) options.tocDepth = tcd
+    if (q.landscape === 'true' || q.landscape === '1') options.landscape = true
+    if (q.dedupe === 'false' || q.dedupe === '0') options.dedupeQuestions = false
+    if (q.title) options.title = q.title
+
+    try {
+      const svc = new PdfExportService(db)
+      const res = await svc.exportPdf(q.rootId, options)
+      if (!res) return reply.code(404).send({ error: `节点不存在或已删除：${q.rootId ?? '(全库)'}` })
+      const name = `${res.title.replace(/[\\/:*?"<>|]/g, '_')}.pdf`
+      // 中文文件名必须走 RFC 5987，否则浏览器拿到的是乱码或直接丢扩展名
+      return reply
+        .type('application/pdf')
+        .header(
+          'Content-Disposition',
+          `attachment; filename="knowledge.pdf"; filename*=UTF-8''${encodeURIComponent(name)}`,
+        )
+        .send(res.pdf)
+    } catch (e) {
+      // 最常见的是「没装 Chrome」——把原始信息带回去，别让前端只看到 500
+      return reply.code(500).send({ error: (e as Error).message })
+    }
+  })
+
+  // ---- 图表渲染（R57）：mermaid / d2 / tikz 服务端渲染为 SVG ----
+  // 网页与 PDF 共用同一份渲染（按内容 hash 落盘缓存），保证两边看到的是同一张图。
+  let diagramSvc: DiagramService | null = null
+  const getDiagramSvc = (): DiagramService => {
+    if (!diagramSvc) diagramSvc = new DiagramService()
+    return diagramSvc
+  }
+  /** 渲染一张图，返回 `{ hash, svg }`（命中缓存则 svg 仍是完整的自包含 SVG）。 */
+  app.post('/api/diagram', async (req, reply) => {
+    const body = req.body as { lang?: string; code?: string } | undefined
+    if (!body || typeof body.lang !== 'string' || typeof body.code !== 'string') {
+      return reply.code(400).send({ error: '需要 { lang, code }' })
+    }
+    if (!DIAGRAM_LANGS.includes(body.lang as (typeof DIAGRAM_LANGS)[number])) {
+      return reply.code(400).send({ error: `不支持的图表类型：${body.lang}` })
+    }
+    try {
+      const r = await getDiagramSvc().render(body.lang as DiagramLang, body.code)
+      return reply.send({ hash: r.hash, svg: r.svg, cached: r.cached, ms: r.ms })
+    } catch (e) {
+      return reply.code(500).send({ error: (e as Error).message })
+    }
+  })
+  /** 按 hash 取缓存的 SVG（用于调试 / 直接引用）。 */
+  app.get('/api/diagram/:hash', async (req, reply) => {
+    const { hash } = req.params as { hash: string }
+    const svg = getDiagramSvc().readCache(hash)
+    if (!svg) return reply.code(404).send({ error: '缓存未命中' })
+    return reply.type('image/svg+xml; charset=utf-8').send(svg)
   })
 
   /** 从 JSON bundle 导入（幂等，已存在跳过）。 */
@@ -691,12 +1896,17 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   /**
    * 处理草稿：固定 AI 拆解 → 原子知识点树入库（无审核环节）。
    * 可传 parent_id 指定挂载点；省略则由 AI 自行判断（顶级）。
+   * R13：可传 is_orphan=true 让顶级拆解结果落入暂存区（未归档岛）；处理成功后草稿自动归档。
    */
   app.post('/api/drafts/:id/process', async (req, reply) => {
     const { id } = req.params as { id: string }
-    const body = (req.body ?? {}) as { parent_id?: string | null; tag_ids?: string[] }
+    const body = (req.body ?? {}) as { parent_id?: string | null; tag_ids?: string[]; is_orphan?: boolean }
     try {
-      const r = await drafts.process(id, { parentId: body.parent_id ?? null, tagIds: body.tag_ids })
+      const r = await drafts.process(id, {
+        parentId: body.parent_id ?? null,
+        tagIds: body.tag_ids,
+        isOrphan: body.is_orphan === true,
+      })
       if (r.import.created > 200) {
         return reply.code(413).send({
           error: `单次处理超过 200 个原子点（实际 ${r.import.created}），请拆分草稿后再处理`,
@@ -710,6 +1920,36 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
       const msg = (e as Error).message
       if (msg === '草稿不存在') return reply.code(404).send({ error: msg })
       return reply.code(503).send({ error: msg })
+    }
+  })
+
+  /**
+   * 发布草稿（R13）：把整篇草稿作为单个知识点入库，发布成功后草稿自动归档。
+   * 可传 parent_id 指定挂载点；省略/null → is_orphan=true 落入暂存区（未归档岛）。
+   * 可传 title / knowledge_type 覆盖默认值。
+   */
+  app.post('/api/drafts/:id/publish', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body ?? {}) as {
+      parent_id?: string | null
+      tag_ids?: string[]
+      title?: string
+      knowledge_type?: KnowledgeType
+    }
+    try {
+      const r = drafts.publish(id, {
+        parentId: body.parent_id ?? null,
+        tagIds: body.tag_ids,
+        title: body.title,
+        knowledgeType: body.knowledge_type,
+      })
+      autoIndex(r.knowledge.knowledge_id)
+      autoLink(r.knowledge.knowledge_id, r.knowledge.title, r.knowledge.content)
+      return { knowledge: r.knowledge, draft: r.draft }
+    } catch (e) {
+      const msg = (e as Error).message
+      if (msg === '草稿不存在') return reply.code(404).send({ error: msg })
+      return reply.code(400).send({ error: msg })
     }
   })
 
@@ -807,20 +2047,327 @@ export function registerRoutes(app: FastifyInstance, db: DB): void {
   })
 
   // ---- 关联关系 ----
+  /**
+   * 建一条关系。
+   *
+   * R26：错误信息**带字段名与出错的 ID 值**（`source_id "kn_x" 不存在`）——
+   * 「知识点不存在」在批量错 1 条时等于没说。幂等命中时回 `duplicated: true`，
+   * 让「修正笔误后重发」的调用方能确认自己这条到底建了没有。
+   */
   app.post('/api/relations', async (req, reply) => {
     const body = req.body as { source_id?: string; target_id?: string; relation_type?: string }
     if (!body?.source_id || !body?.target_id) {
       return reply.code(400).send({ error: 'source_id 与 target_id 必填' })
     }
-    return relations.create({
+    const r = knowledge.createRelations([
+      {
+        source_id: body.source_id,
+        target_id: body.target_id,
+        relation_type: body.relation_type as never,
+        source: 'manual',
+      },
+    ])
+    const first = r.results[0]
+    if (!first) return reply.code(400).send({ error: 'relations 必须是非空数组' })
+    if (!first.ok) return reply.code(400).send({ error: first.error })
+    // 展开 relation 字段（保持既有响应形状），额外带 duplicated
+    return { ...first.relation, duplicated: first.duplicated }
+  })
+
+  /**
+   * 某知识点上的全部关系（出边 + 入边），**每条带两端标题**。
+   *
+   * 带标题是为了让「关联关系」面板能直接渲染「换元积分法 → 双元法」这种人话，
+   * 不必为每个对端 ID 再发一次请求。对端已被软删时标题回落为 `(已删除)`，
+   * 于是「这条边指向了一个不存在的节点」在界面上也是可见的。
+   */
+  app.get('/api/knowledge/:id/relations', async (req) => {
+    const { id } = req.params as { id: string }
+    return relations.findByKnowledgeWithTitles(id)
+  })
+
+  /**
+   * 编辑一条已存在的关联关系（**PATCH**：只改传进来的字段）。
+   *
+   * 为什么要补这个端点：此前关系**只能建、不能改也不能删**，改一条边理论上的
+   * 办法是「删掉重建」，而删除接口本身也不存在——于是 AI 录错的那条边会
+   * 永远留在图上，越积越多（R27：优化待做「关系无法直接编辑删除」）。
+   *
+   * 三类拒绝**全部发生在写库之前**，且都把冲突对象指出来：
+   *   · 关系不存在 → 404（多半是 relation_id 打错）；
+   *   · 新端点不存在 / 改完变成自环 → 400，带字段名与值；
+   *   · 改完与**另一条**关系等价 → 409，带冲突的 `relation_id`，
+   *     让调用方知道要先删掉哪一条，而不是收到一句 `UNIQUE constraint failed`。
+   */
+  app.patch('/api/relations/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body ?? {}) as {
+      source_id?: string
+      target_id?: string
+      relation_type?: string
+      weight?: number
+      review_status?: string
+    }
+    const r = knowledge.updateRelation(id, {
       source_id: body.source_id,
       target_id: body.target_id,
       relation_type: body.relation_type as never,
+      weight: body.weight,
+      review_status: body.review_status as never,
+    })
+    if (!r.ok) {
+      const err = r.error ?? '更新失败'
+      const conflict = err.startsWith('已存在等价关系')
+      // 404 = ID 打错（关系本身不存在）；409 = 存在冲突，需先删另一条；其余 400
+      return reply.code(conflict ? 409 : err.startsWith('关系不存在') ? 404 : 400).send({
+        error: err,
+      })
+    }
+    return { ok: true, relation: r.relation, changed: r.changed }
+  })
+
+  /**
+   * 删除一条关联关系。
+   *
+   * 为什么是硬删除而不是软删：一条边只存四五个字段，删了随时能重建，
+   * 且建关系是**幂等**的（同向同类型重发不会产生第二条），撤消成本约等于零。
+   * 反过来，给边加 `deleted_at` 会让**每一次图谱查询**都多一个过滤条件，
+   * 是为极低频的「反悔」付长期的查询税。
+   *
+   * 仍把被删关系的**快照**带回来：一是确认删掉的确实是这一条，
+   * 二是快照里含重建它所需的全部参数。
+   */
+  app.delete('/api/relations/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const r = knowledge.deleteRelation(id)
+    if (!r.ok) return reply.code(404).send({ error: r.error })
+    return { ok: true, deleted: r.relation }
+  })
+
+  /**
+   * 批量建关系（**单事务**）。
+   *
+   * 逐条 `POST /api/relations` 要 N 次往返；并发发 N 个又会撞 SQLite 写锁
+   * 随机失败几条。这里一次写完，且**逐项返回结果**——哪条成了、哪条因为
+   * 知识点不存在而失败，一目了然（R26：失败项带出错的字段名与 ID 值）。
+   * 成功项带 `duplicated: true` 表示同向同类型早已存在、本次是幂等命中。
+   */
+  app.post('/api/relations/batch', async (req, reply) => {
+    const body = (req.body ?? {}) as { relations?: Array<Record<string, unknown>> }
+    const list = body.relations
+    if (!Array.isArray(list) || list.length === 0) {
+      return reply.code(400).send({ error: 'relations 必须是非空数组' })
+    }
+    if (list.length > 500) {
+      return reply.code(400).send({ error: '单次批量上限 500 条' })
+    }
+    const r = knowledge.createRelations(
+      list.map((x) => ({
+        source_id: String(x.source_id ?? ''),
+        target_id: String(x.target_id ?? ''),
+        relation_type: x.relation_type as never,
+        weight: typeof x.weight === 'number' ? x.weight : undefined,
+        source: (x.source as 'ai' | 'manual' | undefined) ?? 'manual',
+      })),
+    )
+    return reply.code(r.ok ? 200 : 207).send({
+      ok: r.ok,
+      total: r.results.length,
+      succeeded: r.results.filter((x) => x.ok).length,
+      failed: r.results.filter((x) => !x.ok).length,
+      results: r.results,
     })
   })
 
-  app.get('/api/knowledge/:id/relations', async (req) => {
+  /**
+   * 关系迁移：把某节点上的全部出边/入边改指向另一个节点。
+   *
+   * 用途：重建节点后旧 ID 的关系会**静默失效**——外键还指着旧 ID，图谱上
+   * 那些边看似还在，实际指向已删节点。用它一键接管，不必手工重连 N 条。
+   */
+  app.post('/api/relations/migrate', async (req, reply) => {
+    const body = (req.body ?? {}) as { from_id?: string; to_id?: string }
+    if (!body.from_id || !body.to_id) {
+      return reply.code(400).send({ error: 'from_id 与 to_id 必填' })
+    }
+    const r = knowledge.migrateRelations(body.from_id, body.to_id)
+    if (!r.ok) return reply.code(404).send({ error: r.error })
+    return r
+  })
+
+  // ---- 参考文献检索（R27）：「这篇文献录进来了吗？」----
+  /**
+   * 按参考文献内容检索知识点。
+   *
+   * 与 `/api/search`（向量语义搜索）**刻意分开**，因为两者回答的是不同的问题：
+   *   · `/api/search` → 「哪些知识点**内容相关**」；
+   *   · 这里 → 「这篇文献**有没有被引用过**、录在哪儿」。
+   * 后者必须是字面匹配：语义相似会给出假阳性，而假阳性的代价是
+   * 「以为录过了、于是跳过」，留下的是没人会再回头补的缺口。
+   *
+   * 匹配前两边都归一化（小写 + 剔除空白与标点），以扛住 AI 录入时的
+   * 格式噪声；多个词默认要求**全部命中**（`mode:'all'`），可放宽为 `any`。
+   * 每条命中都带上**证据**（第几条 + 原文片段），便于肉眼最终确认。
+   */
+  app.get('/api/references/search', async (req, reply) => {
+    const q = req.query as { q?: string; limit?: string; mode?: string }
+    if (!q.q?.trim()) return reply.code(400).send({ error: 'q 必填' })
+    let limit: number | undefined
+    if (q.limit != null && q.limit !== '') {
+      limit = Number(q.limit)
+      if (!Number.isFinite(limit) || limit <= 0) {
+        return reply.code(400).send({ error: 'limit 必须是正整数' })
+      }
+    }
+    // mode 的默认值**只在 shared.matchReferences 里定义一处**：这里认不出的值一律传
+    // undefined（=「用默认」），不再自己兜一个 'all'。否则默认值散在两处，
+    // 哪天一边改了另一边不知道，行为就悄悄漂移了。
+    const mode = q.mode === 'any' || q.mode === 'all' ? q.mode : undefined
+    return knowledge.searchReferences(q.q, { limit, mode })
+  })
+
+  // ---- R50 侧边对话 Agent：会话 + 消息 + 工具调用 ----
+  /**
+   * 建会话。`anchor_id` 可选地把会话锚定到一个知识点，供上下文按「工作集」裁剪：
+   * 组装 prompt 时只注入该锚点的邻域骨架，而不是把整段历史都塞进去。
+   */
+  app.post('/api/chat/sessions', async (req, reply) => {
+    const body = (req.body ?? {}) as { title?: string; anchor_id?: string | null }
+    const session = chat.createSession({
+      title: typeof body.title === 'string' ? body.title : undefined,
+      anchor_id: typeof body.anchor_id === 'string' ? body.anchor_id : null,
+    })
+    return session
+  })
+
+  app.get('/api/chat/sessions', async (req) => {
+    const q = (req.query ?? {}) as { limit?: string }
+    const limit = q.limit != null && q.limit !== '' ? Number(q.limit) : 50
+    return chat.listSessions(Number.isFinite(limit) && limit > 0 ? limit : 50)
+  })
+
+  app.get('/api/chat/sessions/:id', async (req, reply) => {
     const { id } = req.params as { id: string }
-    return relations.findByKnowledge(id)
+    const found = chat.getSession(id)
+    if (!found) return reply.code(404).send({ error: '会话不存在' })
+    return found
+  })
+
+  app.delete('/api/chat/sessions/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const ok = chat.deleteSession(id)
+    if (!ok) return reply.code(404).send({ error: '会话不存在' })
+    return { ok: true }
+  })
+
+  /** 改会话标题 / 锚点（锚点切换 = 上下文工作集跟着换）。 */
+  app.patch('/api/chat/sessions/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body ?? {}) as { title?: string; anchor_id?: string | null }
+    const session = chat.getSession(id)
+    if (!session) return reply.code(404).send({ error: '会话不存在' })
+    // 标题与锚点分开设置：repo 的 updateSession 是 PATCH 语义，省略的字段保持原值。
+    const updated = chat.updateSessionMeta(id, {
+      title: typeof body.title === 'string' ? body.title : undefined,
+      anchor_id: body.anchor_id !== undefined ? body.anchor_id : undefined,
+    })
+    if (!updated) return reply.code(404).send({ error: '会话不存在' })
+    return updated
+  })
+
+  /** 列出可用工具（前端据此标记写操作；也可用于自检）。 */
+  app.get('/api/chat/tools', async () =>
+    chat.listTools().map((t) => ({ name: t.name, description: t.description, write: !!t.write })),
+  )
+
+  /**
+   * 发一条消息，跑完工具调用循环，返回整段会话消息（含工具轨迹）与最终答复。
+   *
+   * 写操作由模型通过工具触发，走的是与手工录入**同一条**健康路径
+   * （KnowledgeService.update 会存历史版本、返回 md_check），写入后再补向量索引。
+   */
+  app.post('/api/chat/sessions/:id/messages', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body ?? {}) as { content?: string; attachments?: unknown }
+    // content 与 attachments 至少要有一样：纯发图（让模型读图）也该允许。
+    const attachments = Array.isArray(body.attachments)
+      ? body.attachments.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+      : []
+    if ((typeof body.content !== 'string' || !body.content.trim()) && attachments.length === 0) {
+      return reply.code(400).send({ error: 'content 与 attachments 至少要有一个' })
+    }
+    try {
+      const result = await chat.sendMessage(id, typeof body.content === 'string' ? body.content : '', attachments)
+      // 侧栏里刚写入/改过的知识点补一次向量索引（best-effort）。
+      autoIndex(result.touched_knowledge_ids)
+      return result
+    } catch (e) {
+      return llmErrorReply(reply, e, 'POST /api/chat/sessions/:id/messages')
+    }
+  })
+
+  /**
+   * 发一条消息（流式）。与上面的非流式接口同一套逻辑，区别是每落库一条
+   * 助手 / 工具消息就通过 SSE 推给前端，侧栏「完成一个工具就显示一个」，
+   * 不必等整轮跑完才一次性刷出。
+   *
+   * 事件：`message`（新消息）/ `done`（整轮结束 + 本轮触及的知识点）/ `error`。
+   */
+  app.post('/api/chat/sessions/:id/messages/stream', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body ?? {}) as { content?: string; attachments?: unknown }
+    const attachments = Array.isArray(body.attachments)
+      ? body.attachments.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+      : []
+    if ((typeof body.content !== 'string' || !body.content.trim()) && attachments.length === 0) {
+      return reply.code(400).send({ error: 'content 与 attachments 至少要有一个' })
+    }
+
+    // 自己接管响应：SSE 一旦写出响应头，就不能再让 Fastify 走默认序列化。
+    reply.hijack()
+    reply.raw.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      // 反代（Nginx 等）默认会缓冲，显式关掉，否则流式会被攒成一整块。
+      'x-accel-buffering': 'no',
+    })
+    // 关掉 Nagle：每条事件立即 flush，不然又变回「批量到达」。
+    reply.raw.socket?.setNoDelay(true)
+    const emit = (event: unknown): void => {
+      reply.raw.write(`data: ${JSON.stringify(event)}\n\n`)
+    }
+
+    try {
+      const result = await chat.sendMessage(
+        id,
+        typeof body.content === 'string' ? body.content : '',
+        attachments,
+        (event) => emit(event),
+      )
+      // 侧栏里刚写入/改过的知识点补一次向量索引（best-effort）。
+      autoIndex(result.touched_knowledge_ids)
+      emit({
+        type: 'done',
+        session_id: result.session_id,
+        reply: result.reply,
+        touched_knowledge_ids: result.touched_knowledge_ids,
+      })
+    } catch (e) {
+      // 头已写出，不能再走 llmErrorReply 的 HTTP 502，改成流内 error 事件。
+      emit(
+        e instanceof LLMError
+          ? {
+              type: 'error',
+              error: e.message,
+              code: e.code,
+              detail: { ...e.detail, where: 'POST /api/chat/sessions/:id/messages/stream' },
+            }
+          : { type: 'error', error: (e as Error).message },
+      )
+    } finally {
+      reply.raw.end()
+    }
+    return reply
   })
 }

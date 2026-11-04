@@ -86,21 +86,24 @@ assert(result.roots.length === 2, '顶层根应有 2 个（多学科分支）')
 assert(!!result.processed_at, '应记录处理时间')
 console.log('[5] process OK -> created=3 roots=', result.roots.map((r) => r.title).join('/'))
 
-// [6] 处理后草稿仍在活动区、内容保留（可重复处理/追溯）
+// [6] R13 新语义：处理产出知识点后草稿自动归档（离开活动草稿区），内容保留
 const after = service.get(d1.draft_id)!
-assert(after.status === 'active', '处理不改变草稿状态')
-assert(after.content === '订正后的材料', '处理不消耗草稿内容')
+assert(after.status === 'archived', 'R13：处理后草稿应自动归档')
+assert(after.content === '订正后的材料', '处理不消耗草稿内容（可转回再处理）')
 assert(after.result!.ids.length === 3, '草稿应记住上次生成的知识点 id')
+service.unarchive(d1.draft_id)
 const again = await service.process(d1.draft_id)
-assert(again.import.created === 3, '可重复处理（再建 3 个）')
-console.log('[6] 重复处理 OK -> 累计知识点', knowledge.findAll().length)
+assert(again.import.created === 3, '转回活动后可重复处理（再建 3 个）')
+assert(service.get(d1.draft_id)!.status === 'archived', '再次处理后仍应归档')
+console.log('[6] 处理后自动归档 + 可转回重处理 OK -> 累计知识点', knowledge.findAll().length)
 
-// [7] 归档 / 转回
-assert(service.archive(d1.draft_id)!.status === 'archived', '归档后状态应为 archived')
-assert(service.list('active').length === 1, '活动区应剩 1 条')
-assert(service.list('archived').length === 1, '归档区应有 1 条')
+// [7] 归档 / 转回（此时 d1 已被 [6] 归档，d2 仍活动）
+assert(service.get(d1.draft_id)!.status === 'archived', 'd1 已在归档区')
+assert(service.list('active').length === 1, '活动区应剩 d2 一条')
+assert(service.list('archived').length === 1, '归档区应有 d1 一条')
 assert(service.countActive() === 1, 'countActive 应为 1')
 assert(service.unarchive(d1.draft_id)!.status === 'active', '转回后应为 active')
+assert(service.archive(d1.draft_id)!.status === 'archived', '归档后状态应为 archived')
 console.log('[7] archive/unarchive OK')
 
 // [8] 处理顺序：parent_id 挂到已有节点下

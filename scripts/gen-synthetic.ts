@@ -20,7 +20,7 @@ function genSynthetic(count: number): Knowledge[] {
       tag_ids: [],
       knowledge_type: 'fact',
       weight: 1,
-      difficulty: 1 + (i % 5),
+      difficulty: 0.2 * (1 + (i % 5)),
       sort_order: i,
       review_status: 'default',
       edit_count: 0,

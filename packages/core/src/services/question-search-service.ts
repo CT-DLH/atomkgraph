@@ -53,6 +53,14 @@ export class QuestionSearchService {
     return vecAvailable
   }
 
+  /** 表是否存在（向量表是懒创建的，用前必须先问一句）。 */
+  private hasTable(name: string): boolean {
+    const row = this.db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+      .get(name) as { name: string } | undefined
+    return row !== undefined
+  }
+
   private getDim(): number | null {
     const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(META_DIM) as
       | { value: string }
@@ -91,6 +99,9 @@ export class QuestionSearchService {
   }
 
   private clearQuestion(questionId: string): void {
+    // 同 knowledge 侧：向量表是首次建索引时才创建的，从未索引过的库里它不存在，
+    // 直接查会把「删题目」打成 500。缓存不存在 = 无需清理。
+    if (!this.hasTable(VEC_TABLE)) return
     const rows = this.db
       .prepare(`SELECT row_id FROM ${MAP_TABLE} WHERE question_id = ?`)
       .all(questionId) as Array<{ row_id: number }>

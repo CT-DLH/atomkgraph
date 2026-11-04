@@ -3,6 +3,7 @@
 // 内容指纹统一由 db/util 提供（唯一事实源），此处 re-export 保持向后兼容。
 export { contentHash } from './db/util.js'
 import type { Mastery } from '@atomkgraph/shared'
+import { difficultyWeight } from './difficulty.js'
 
 // ---- 多因子综合掌握度（计划书模块4）----
 // 主因子：难度加权正确率 + SM-2 派生分；小幅修正：学习时长 + 提问次数。
@@ -33,7 +34,8 @@ export const DEFAULT_MASTERY_WEIGHTS: MasteryWeights = {
 
 /**
  * 难度加权正确率（0-1）。
- * 权重 = 题目难度（1-5）；难度越高，答对/答错对结果影响越大。
+ * 权重由 `difficultyWeight` 给出（难度系数 0-1 → 权重 1-5，**难者权重高**）：
+ * 答对一道 0.2 的难题比答对一道 0.9 的送分题更能说明水平。
  * 无答题记录时返回 null（交由上层决定是否回退到纯 SM-2）。
  */
 export function weightedAccuracy(
@@ -43,7 +45,7 @@ export function weightedAccuracy(
   let wSum = 0
   let wCorrect = 0
   for (const a of answers) {
-    const w = Math.max(1, Math.min(5, a.difficulty))
+    const w = difficultyWeight(a.difficulty)
     wSum += w
     if (a.correct) wCorrect += w
   }
@@ -116,6 +118,8 @@ export function compositeMastery(input: {
 /** 父节点掌握度聚合（计划书 5.0）：
  *  有自身答题记录时 = 0.3×自身 + 0.7×子节点加权聚合
  *  无自身答题记录时 = 1.0×子节点加权聚合
+ *
+ * 孩子权重 = 显式 weight × 难度权重（难孩子更能代表整体水平，见 difficultyWeight）。
  */
 export function aggregateMastery(
   self: number | null,
@@ -126,7 +130,7 @@ export function aggregateMastery(
   let totalWeight = 0
   let weightedSum = 0
   for (const c of children) {
-    const w = Math.max(0.0001, c.weight) * Math.max(1, c.difficulty)
+    const w = Math.max(0.0001, c.weight) * difficultyWeight(c.difficulty)
     totalWeight += w
     weightedSum += c.score * w
   }

@@ -1,1 +1,7 @@
 export * from './types.js'
+export * from './references.js'
+export * from './markdown-check.js'
+export * from './subquestions.js'
+export * from './diagram.js'
+export * from './visualizations.js'
+export * from './field-ops.js'

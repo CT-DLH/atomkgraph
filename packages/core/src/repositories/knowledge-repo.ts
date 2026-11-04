@@ -1,9 +1,16 @@
 // 知识库 Repository：knowledge 表的读写
 // 仅做数据访问与行<->领域对象映射，业务规则放在 services 层。
 
-import type { Knowledge, KnowledgeType, KnowledgeSource, ReviewStatus } from '@atomkgraph/shared'
+import type {
+  Knowledge,
+  KnowledgeType,
+  KnowledgeSource,
+  ReviewStatus,
+  KnowledgeVisual,
+} from '@atomkgraph/shared'
 import type { DB } from '../db/connection.js'
 import { newId, contentHash, nowIso, toBool, fromBool, parseJsonArray } from '../db/util.js'
+import { clampDifficulty, DEFAULT_DIFFICULTY } from '../difficulty.js'
 
 /** 数据库行（snake_case，布尔为 0/1，数组为 JSON 文本）。 */
 interface KnowledgeRow {
@@ -32,8 +39,29 @@ interface KnowledgeRow {
   read_count: number
   last_read_at: string | null
   read_duration_sec: number
+  /** R24 参考文献。列名刻意是 `refs`——`references` 是 SQL 保留字（见 db/schema.ts）。 */
+  refs: string
+  /** R53 交互可视化。列名 `viz`（同 refs 的短名约定）。存 KnowledgeVisual[] 的 JSON。 */
+  viz: string
   create_time: string
   update_time: string
+}
+
+/**
+ * R53：解析 `viz` 列（对象数组）。
+ *
+ * 与 `parseJsonArray`（字符串数组专用）分开：这里每一项是对象，直接按 string[] 解析
+ * 会把整列读成空数组，可视化静默消失。解析失败一律回退空数组（读侧同样**不归一**，
+ * 归一只有写路径一个入口——R23 的教训）。
+ */
+function parseVizColumn(raw: unknown): KnowledgeVisual[] {
+  if (typeof raw !== 'string' || raw.length === 0) return []
+  try {
+    const v = JSON.parse(raw)
+    return Array.isArray(v) ? (v as KnowledgeVisual[]) : []
+  } catch {
+    return []
+  }
 }
 
 function rowToKnowledge(r: KnowledgeRow): Knowledge {
@@ -63,6 +91,10 @@ function rowToKnowledge(r: KnowledgeRow): Knowledge {
     read_count: r.read_count,
     last_read_at: r.last_read_at,
     read_duration_sec: r.read_duration_sec,
+    // R24 参考文献：只做 JSON 解析，**不在读侧归一**——归一只有写路径一个入口，
+    // 否则「读出来看着干净、库里其实是脏的」会把落库问题藏起来（R23 的教训）。
+    references: parseJsonArray(r.refs),
+    visualizations: parseVizColumn(r.viz),
     create_time: r.create_time,
     update_time: r.update_time,
   }
@@ -81,8 +113,25 @@ export interface CreateKnowledgeInput {
   pos_x?: number
   pos_y?: number
   source?: KnowledgeSource
+  /** R24 参考文献（每一行一条）。写入前由服务层归一（剥列表标记 / 去重 / 去空行）。 */
+  references?: string[]
+  /** R53 交互可视化。写入前由服务层归一（剔脏 / 限条数 / 限字节）。 */
+  visualizations?: KnowledgeVisual[]
   /** R10：是否标记为「未归档」孤立点（默认 false = 正式顶层根）。 */
   is_orphan?: boolean
+  /**
+   * 「重建节点」时从旧节点继承的**学习状态**（SM-2 + 阅读统计）。
+   *
+   * 默认全走初始值（ease 2.5、repetitions 0…），即新节点是「白纸」。
+   * 只有显式传入才继承——重建节点不该白白丢掉复习进度。
+   */
+  ease_factor?: number
+  interval_days?: number
+  repetitions?: number
+  last_review_at?: string | null
+  read_count?: number
+  last_read_at?: string | null
+  read_duration_sec?: number
 }
 
 /** 可更新字段（编辑时自动累加 edit_count）。 */
@@ -91,7 +140,7 @@ export type UpdateKnowledgeInput = Partial<
     Knowledge,
     | 'title' | 'content' | 'parent_id' | 'tag_ids' | 'knowledge_type'
     | 'weight' | 'difficulty' | 'sort_order' | 'review_status'
-    | 'pos_x' | 'pos_y' | 'pos_pinned' | 'is_orphan'
+    | 'pos_x' | 'pos_y' | 'pos_pinned' | 'is_orphan' | 'references' | 'visualizations'
   >
 >
 
@@ -109,7 +158,8 @@ export class KnowledgeRepository {
       tag_ids: input.tag_ids ?? [],
       knowledge_type: input.knowledge_type ?? 'fact',
       weight: input.weight ?? 1.0,
-      difficulty: input.difficulty ?? 3,
+      // R22：难度系数 = 得分期望比例（0-1）。写入时统一收敛，避免脏值进库。
+      difficulty: clampDifficulty(input.difficulty ?? DEFAULT_DIFFICULTY),
       sort_order: input.sort_order ?? 0,
       review_status: 'default',
       edit_count: 0,
@@ -119,14 +169,16 @@ export class KnowledgeRepository {
       pos_y: input.pos_y ?? 0,
       pos_pinned: false,
       is_orphan: input.is_orphan ?? false,
-      ease_factor: 2.5,
-      interval_days: 0,
-      last_review_at: null,
-      repetitions: 0,
+      ease_factor: input.ease_factor ?? 2.5,
+      interval_days: input.interval_days ?? 0,
+      last_review_at: input.last_review_at ?? null,
+      repetitions: input.repetitions ?? 0,
       source: input.source ?? 'manual',
-      read_count: 0,
-      last_read_at: null,
-      read_duration_sec: 0,
+      read_count: input.read_count ?? 0,
+      last_read_at: input.last_read_at ?? null,
+      read_duration_sec: input.read_duration_sec ?? 0,
+      references: input.references ?? [],
+      visualizations: input.visualizations ?? [],
       create_time: now,
       update_time: now,
     }
@@ -136,17 +188,19 @@ export class KnowledgeRepository {
           knowledge_id, title, content, parent_id, tag_ids, knowledge_type,
           weight, difficulty, sort_order, review_status, edit_count, content_hash,
           deleted_at, pos_x, pos_y, pos_pinned, is_orphan, ease_factor, interval_days,
-          last_review_at, repetitions, source, create_time, update_time
+          last_review_at, repetitions, source, refs, viz, create_time, update_time
         ) VALUES (
           @knowledge_id, @title, @content, @parent_id, @tag_ids, @knowledge_type,
           @weight, @difficulty, @sort_order, @review_status, @edit_count, @content_hash,
           @deleted_at, @pos_x, @pos_y, @pos_pinned, @is_orphan, @ease_factor, @interval_days,
-          @last_review_at, @repetitions, @source, @create_time, @update_time
+          @last_review_at, @repetitions, @source, @refs, @viz, @create_time, @update_time
         )`,
       )
       .run({
         ...entity,
         tag_ids: JSON.stringify(entity.tag_ids),
+        refs: JSON.stringify(entity.references ?? []),
+        viz: JSON.stringify(entity.visualizations ?? []),
         pos_pinned: fromBool(entity.pos_pinned),
         is_orphan: fromBool(entity.is_orphan),
       })
@@ -173,6 +227,36 @@ export class KnowledgeRepository {
             .all(parentId)
     ) as KnowledgeRow[]
     return rows.map(rowToKnowledge)
+  }
+
+  /**
+   * R26：同父 + 同名的**未删**节点（建节点查重用）。
+   *
+   * 关系同向同类型是幂等的，但 `create` 此前去重——手滑重复建一个
+   * 「双元法」不会有任何提示（优化待做「创建没有查重」）。这里只做**软提示**：
+   * 返回既有节点让调用方自己决定是复用、改名还是坚持新建，不拦。
+   * 标题比较忽略首尾空白；大小写不折叠（中文语境下意义不大，英文大小写
+   * 往往是有意的区分，如 `TCP` vs `tcp`）。
+   */
+  findSameTitleSiblings(
+    parentId: string | null,
+    title: string,
+  ): Array<{ knowledge_id: string; title: string }> {
+    const rows = (
+      parentId === null
+        ? this.db
+            .prepare(
+              'SELECT knowledge_id, title FROM knowledge WHERE parent_id IS NULL AND deleted_at IS NULL',
+            )
+            .all()
+        : this.db
+            .prepare(
+              'SELECT knowledge_id, title FROM knowledge WHERE parent_id = ? AND deleted_at IS NULL',
+            )
+            .all(parentId)
+    ) as Array<{ knowledge_id: string; title: string }>
+    const want = title.trim()
+    return rows.filter((r) => r.title.trim() === want)
   }
 
   /** 列出全部未删除知识点（图谱与树视图用）。 */
@@ -213,7 +297,7 @@ export class KnowledgeRepository {
           sort_order = @sort_order, review_status = @review_status,
           edit_count = @edit_count, content_hash = @content_hash,
           pos_x = @pos_x, pos_y = @pos_y, pos_pinned = @pos_pinned,
-          is_orphan = @is_orphan,
+          is_orphan = @is_orphan, refs = @refs, viz = @viz,
           update_time = @update_time
         WHERE knowledge_id = @knowledge_id`,
       )
@@ -225,7 +309,7 @@ export class KnowledgeRepository {
         tag_ids: JSON.stringify(merged.tag_ids),
         knowledge_type: merged.knowledge_type,
         weight: merged.weight,
-        difficulty: merged.difficulty,
+        difficulty: clampDifficulty(merged.difficulty),
         sort_order: merged.sort_order,
         review_status: merged.review_status,
         edit_count: current.edit_count + 1,
@@ -236,9 +320,24 @@ export class KnowledgeRepository {
         pos_y: merged.pos_y,
         pos_pinned: fromBool(merged.pos_pinned),
         is_orphan: fromBool(merged.is_orphan),
+        refs: JSON.stringify(merged.references ?? []),
+        viz: JSON.stringify(merged.visualizations ?? []),
         update_time: nowIso(),
       })
     return this.findById(id)
+  }
+
+  /**
+   * 只改 `sort_order`（轻量写）。
+   *
+   * 与 `update({sort_order})` 的区别：**不动** `edit_count` / `content_hash` /
+   * 不产生历史版本——重排兄弟是纯结构操作，不该把每个被波及的节点都记成「被编辑过」。
+   */
+  setSortOrder(id: string, sortOrder: number): boolean {
+    const r = this.db
+      .prepare('UPDATE knowledge SET sort_order = ?, update_time = ? WHERE knowledge_id = ? AND deleted_at IS NULL')
+      .run(sortOrder, nowIso(), id)
+    return r.changes > 0
   }
 
   /**

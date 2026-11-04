@@ -24,7 +24,7 @@ export function createApp(opts: CreateAppOptions): AppHandle {
   const app = Fastify({ logger: opts.logger ?? false })
   const db = openDatabase(opts.dbPath)
   const assetsDir = opts.assetsDir ?? join(dirname(opts.dbPath), 'assets')
-  registerRoutes(app, db)
+  registerRoutes(app, db, { assetsDir })
   registerAssets(app, { assetsDir })
   return {
     app,

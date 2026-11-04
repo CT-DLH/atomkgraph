@@ -4,6 +4,7 @@
 
 import type { DB } from '../db/connection.js'
 import { vecAvailable } from '../db/connection.js'
+import { nowIso } from '../db/util.js'
 import { KnowledgeRepository } from '../repositories/knowledge-repo.js'
 import { chunkContent } from '../chunking.js'
 
@@ -23,7 +24,21 @@ export interface SearchHit {
 
 const VEC_TABLE = 'knowledge_vec'
 const MAP_TABLE = 'vec_map'
+const STATE_TABLE = 'vec_index_state'
 const META_DIM = 'embedding_dim'
+
+/** 一条「索引过期」的记录：未索引（从没建过）或已过期（建完之后正文改过）。 */
+export interface StaleNode {
+  knowledge_id: string
+  title: string
+  reason: 'unindexed' | 'outdated'
+}
+
+export interface StaleReport {
+  unindexed: StaleNode[]
+  outdated: StaleNode[]
+  total: number
+}
 
 export class SearchService {
   private knowledge: KnowledgeRepository
@@ -40,6 +55,21 @@ export class SearchService {
       `CREATE TABLE IF NOT EXISTS ${MAP_TABLE} (row_id INTEGER PRIMARY KEY, knowledge_id TEXT NOT NULL)`,
     )
     db.exec(`CREATE INDEX IF NOT EXISTS idx_vecmap_kid ON ${MAP_TABLE}(knowledge_id)`)
+    // 索引状态：这个知识点是按**哪一版正文**建的索引。
+    //
+    // vec_map 只能回答「有没有行」，回答不了「这行是不是按当前正文建的」。
+    // 批量脚本走 repo 直接写库（绕过 server 的写后自动索引）时，索引不会报错、
+    // 只会静默变旧 —— 表现是 locate 时「明明库里有，模型却判 create」。
+    // content_hash 是唯一能认出这种漂移的东西。
+    db.exec(
+      `CREATE TABLE IF NOT EXISTS ${STATE_TABLE} (
+         knowledge_id TEXT PRIMARY KEY,
+         content_hash TEXT NOT NULL,
+         chunk_count INTEGER NOT NULL DEFAULT 0,
+         indexed_at TEXT NOT NULL
+       )`,
+    )
+    this.bootstrapState()
   }
 
   /**
@@ -63,7 +93,129 @@ export class SearchService {
     // 向量缓存是可重建的纯缓存，旧结构直接丢弃
     this.db.exec(`DROP TABLE IF EXISTS ${MAP_TABLE}`)
     this.db.exec(`DROP TABLE IF EXISTS ${VEC_TABLE}`)
+    this.db.exec(`DROP TABLE IF EXISTS ${STATE_TABLE}`)
     this.db.prepare(`DELETE FROM meta WHERE key = ?`).run(META_DIM)
+  }
+
+  /**
+   * 一次性把已存在的 vec_map 认领为「新鲜」。
+   *
+   * 老库升级上来时状态表是空的。若不认领，第一次 staleReport 会把全库都报成过期，
+   * 等于白烧一遍 embedding。代价是升级前就已漂移的节点查不出来——
+   * 需要严格核对时跑一次 `reindexAll`（换 embedding 模型本来就该全量重建）。
+   */
+  private bootstrapState(): void {
+    if (!this.hasTable(MAP_TABLE)) return
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM ${STATE_TABLE}`).get() as { n: number }
+    if (row.n > 0) return
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO ${STATE_TABLE}(knowledge_id, content_hash, chunk_count, indexed_at)
+         SELECT m.knowledge_id, COALESCE(k.content_hash, ''), COUNT(*), ?
+         FROM ${MAP_TABLE} m
+         JOIN knowledge k ON k.knowledge_id = m.knowledge_id
+         WHERE k.deleted_at IS NULL
+         GROUP BY m.knowledge_id`,
+      )
+      .run(nowIso())
+  }
+
+  /** 记下「这个知识点已按当前正文建好索引」。块数以 vec_map 为准（空正文 → 0）。 */
+  private recordState(knowledgeId: string): void {
+    const k = this.knowledge.findById(knowledgeId)
+    if (!k) return
+    const c = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM ${MAP_TABLE} WHERE knowledge_id = ?`)
+      .get(knowledgeId) as { n: number }
+    this.db
+      .prepare(
+        `INSERT INTO ${STATE_TABLE}(knowledge_id, content_hash, chunk_count, indexed_at)
+         VALUES(?, ?, ?, ?)
+         ON CONFLICT(knowledge_id) DO UPDATE SET
+           content_hash = excluded.content_hash,
+           chunk_count  = excluded.chunk_count,
+           indexed_at   = excluded.indexed_at`,
+      )
+      .run(knowledgeId, k.content_hash, c.n, nowIso())
+  }
+
+  /** 全量重建后重写状态：所有存活知识点都算「刚索引过」，包括空正文的。 */
+  private rebuildState(): void {
+    this.db.exec(`DELETE FROM ${STATE_TABLE}`)
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO ${STATE_TABLE}(knowledge_id, content_hash, chunk_count, indexed_at)
+         SELECT k.knowledge_id, k.content_hash,
+                (SELECT COUNT(*) FROM ${MAP_TABLE} m WHERE m.knowledge_id = k.knowledge_id),
+                ?
+         FROM knowledge k WHERE k.deleted_at IS NULL`,
+      )
+      .run(nowIso())
+  }
+
+  /**
+   * 谁需要（重新）建索引。
+   *
+   * 两类：从没索引过（状态表里没有）和索引之后正文改过（content_hash 对不上）。
+   * 后者是最容易被忽略的——批量脚本走 repo 直接写库，绕过了 server 的写后自动索引，
+   * 索引不会报错、只会静默变旧，表现为「明明库里有，模型却判 create」。
+   */
+  staleReport(): StaleReport {
+    const rows = this.db
+      .prepare(
+        `SELECT k.knowledge_id, k.title,
+                CASE WHEN s.knowledge_id IS NULL THEN 'unindexed' ELSE 'outdated' END AS reason
+         FROM knowledge k
+         LEFT JOIN ${STATE_TABLE} s ON s.knowledge_id = k.knowledge_id
+         WHERE k.deleted_at IS NULL
+           AND (s.knowledge_id IS NULL OR s.content_hash <> k.content_hash)
+         ORDER BY k.create_time`,
+      )
+      .all() as Array<{ knowledge_id: string; title: string; reason: 'unindexed' | 'outdated' }>
+    const unindexed: StaleNode[] = []
+    const outdated: StaleNode[] = []
+    for (const r of rows) {
+      const item: StaleNode = { knowledge_id: r.knowledge_id, title: r.title, reason: r.reason }
+      if (r.reason === 'unindexed') unindexed.push(item)
+      else outdated.push(item)
+    }
+    return { unindexed, outdated, total: rows.length }
+  }
+
+  /**
+   * 只补过期的：缺失的 + 正文改过的。不全量重算，所以几百个节点的库也只要几秒。
+   * 返回本次处理了多少节点/写了多少块，以及还剩多少没处理（limit 截断时）。
+   */
+  async reindexStale(opts: { limit?: number } = {}): Promise<{
+    nodes: number
+    chunks: number
+    remaining: number
+  }> {
+    if (!vecAvailable) return { nodes: 0, chunks: 0, remaining: 0 }
+    const rep = this.staleReport()
+    const all = [...rep.unindexed, ...rep.outdated]
+    if (all.length === 0) return { nodes: 0, chunks: 0, remaining: 0 }
+    const picked = opts.limit ? all.slice(0, opts.limit) : all
+    const ids = picked.map((s) => s.knowledge_id)
+
+    const flat = this.collectChunks(ids)
+    let chunks = 0
+    if (flat.length > 0) {
+      const vectors = await this.embedChunks(flat)
+      if (vectors.length === 0) {
+        throw new Error('embedding 没有返回任何向量（检查 key / 网络），索引未更新')
+      }
+      if (!this.ensureTable(vectors[0]!.vec.length)) {
+        throw new Error('向量表不可用，索引未更新')
+      }
+      for (const id of ids) this.clearKnowledge(id)
+      chunks = this.writeVectors(vectors, this.nextRowId())
+    } else {
+      for (const id of ids) this.clearKnowledge(id)
+    }
+    // 状态必须在向量写成功之后记：先记再写，embed 失败就会留下「看着新鲜、其实没索引」
+    for (const id of ids) this.recordState(id)
+    return { nodes: ids.length, chunks, remaining: all.length - ids.length }
   }
 
   /**
@@ -78,6 +230,14 @@ export class SearchService {
 
   get available(): boolean {
     return vecAvailable
+  }
+
+  /** 表是否存在（向量表是懒创建的，用前必须先问一句）。 */
+  private hasTable(name: string): boolean {
+    const row = this.db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+      .get(name) as { name: string } | undefined
+    return row !== undefined
   }
 
   private getDim(): number | null {
@@ -107,6 +267,8 @@ export class SearchService {
       this.db.exec(`DROP TABLE IF EXISTS ${VEC_TABLE}`)
       this.db.exec(`CREATE VIRTUAL TABLE ${VEC_TABLE} USING vec0(embedding float[${dim}])`)
       this.db.prepare(`DELETE FROM ${MAP_TABLE}`).run()
+      // 维度变了 = 换了 embedding 模型，旧状态全部作废，否则会「看着新鲜实际没索引」
+      this.db.prepare(`DELETE FROM ${STATE_TABLE}`).run()
       this.setDim(dim)
     }
     return true
@@ -121,6 +283,9 @@ export class SearchService {
 
   /** 删除某知识点的全部旧向量与映射。 */
   private clearKnowledge(knowledgeId: string): void {
+    // 向量表是**首次建索引时才创建**的（`ensureTable`），从未索引过的库里它不存在。
+    // 此时「清理缓存」无事可做——直接查会抛 SQLITE_ERROR，把整个删除请求打成 500。
+    if (!this.hasTable(VEC_TABLE)) return
     const rows = this.db
       .prepare(`SELECT row_id FROM ${MAP_TABLE} WHERE knowledge_id = ?`)
       .all(knowledgeId) as Array<{ row_id: number }>
@@ -205,8 +370,12 @@ export class SearchService {
     if (!vecAvailable || ids.length === 0) return 0
     const flat = this.collectChunks(ids)
     if (flat.length === 0) {
-      // 知识点不存在或内容为空：清掉旧索引即可
-      for (const id of ids) this.clearKnowledge(id)
+      // 知识点不存在或内容为空：清掉旧索引即可。空正文也要记状态，
+      // 否则它会被永久算作「未索引」，每次检查都报过期。
+      for (const id of ids) {
+        this.clearKnowledge(id)
+        this.recordState(id)
+      }
       return 0
     }
     const vectors = await this.embedChunks(flat)
@@ -214,13 +383,16 @@ export class SearchService {
     const dim = vectors[0]!.vec.length
     if (!this.ensureTable(dim)) return 0
     for (const id of ids) this.clearKnowledge(id)
-    return this.writeVectors(vectors, this.nextRowId())
+    const n = this.writeVectors(vectors, this.nextRowId())
+    for (const id of ids) this.recordState(id)
+    return n
   }
 
   /** 删除某知识点的向量索引（删除知识点后调用）。 */
   removeKnowledge(id: string): void {
     if (!vecAvailable) return
     this.clearKnowledge(id)
+    this.db.prepare(`DELETE FROM ${STATE_TABLE} WHERE knowledge_id = ?`).run(id)
   }
 
   /** 每批提交给 embedding API 的块数。过大会超单请求 token 上限，过小则请求数多。 */
@@ -243,7 +415,9 @@ export class SearchService {
     // 全量重建：清空旧索引后一次性写入（事务保证一致性）
     this.db.exec(`DELETE FROM ${VEC_TABLE}`)
     this.db.exec(`DELETE FROM ${MAP_TABLE}`)
-    return this.writeVectors(vectors, 1)
+    const n = this.writeVectors(vectors, 1)
+    this.rebuildState()
+    return n
   }
 
   /** 语义检索：chunk 级命中后按知识点去重（保留最近距离）。 */

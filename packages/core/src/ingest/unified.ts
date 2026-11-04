@@ -1,0 +1,613 @@
+// 统一知识录入：一份文档 → 知识点树 + 题目（含答案），一份计划。
+//
+// 为什么合并成一条线：原来的「知识点入库」只消费 `content` 段、把 `exercise/answer`
+// 直接丢掉；「题目入库」不认章节、按字数切，会把讲解正文当题抽。于是「讲解+习题+答案」
+// 同册的教材永远只能跑对一半——要么题目丢，要么讲解污染题库。
+//
+// 分派规则（`outline.ts` 的 `kind`，纯字符判据，不需要模型）：
+//   content 叶子 → 知识点抽取（LLM 重述，规范见 llm/ingest-spec-prompt.ts）
+//   content 容器 → 导读（父节点必须解释「为什么」，不是目录）
+//   summary      → 同 content 叶子（小结/疑难点本身就是复习型知识点）
+//   exercise     → 题目（确定性切分，见 exercise-sheet.ts）
+//   answer       → 不作为节点，按「题型 + 题号」回填到相邻习题节的题上
+//
+// 确定性优先：题目边界、选项、答案是原文里就有的结构，交给正则；只有「把讲解重述成
+// 知识点」需要模型。这条分工决定了重跑同一份文档能得到同一批题（查重才有意义）。
+
+import type { DB } from '../db/connection.js'
+import type { LLMConfig } from '../llm/client.js'
+import { LLMError } from '../llm/client.js'
+import {
+  KnowledgeMerger,
+  buildKnowledgeTree,
+  type ExtractedSection,
+  type MergeApplyResult,
+  type MergePlan,
+} from './knowledge-merge.js'
+import { extractSectionKnowledge, extractSectionGuide } from './extract-knowledge.js'
+import {
+  buildOutline,
+  selectChapters,
+  type FlatSection,
+  type OutlineSection,
+  type SectionKind,
+} from './outline.js'
+import type { ParsedDocument } from './parse.js'
+import { applyQuestions } from './apply.js'
+import { QuestionRepository } from '../repositories/question-repo.js'
+import { KnowledgeRepository } from '../repositories/knowledge-repo.js'
+import { parseSheet, bindAnswers, buildQuestions, type BuiltQuestion } from './exercise-sheet.js'
+import { linkQuestions, applyLinks, type LinkInput } from './link.js'
+import { alignTitles, applyAlign, type ExistingNode } from './align-titles.js'
+import { mergeKey } from './knowledge-merge.js'
+import type { ChatFn } from './extract.js'
+
+/**
+ * 挂载点子树里已有的节点（给标题对齐当对照表）。
+ *
+ * 带 `isContainer`：容器只能对容器——库里一个叶子（一段讲解）被新树的某个分组认领，
+ * 合并时正文必然两边各有独有，只会得到一条 conflict，白折腾。
+ */
+function collectExistingNodes(db: DB, parentId: string, topTitles: string[]): ExistingNode[] {
+  const repo = new KnowledgeRepository(db)
+  const parent = repo.findById(parentId)
+  if (!parent) return []
+  const out: ExistingNode[] = []
+  const walk = (id: string, prefix: string): void => {
+    for (const k of repo.findChildren(id)) {
+      const path = prefix ? `${prefix} / ${k.title}` : k.title
+      const kids = repo.findChildren(k.knowledge_id)
+      out.push({
+        path,
+        title: k.title,
+        isContainer: kids.length > 0,
+        brief: (k.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 60),
+      })
+      walk(k.knowledge_id, path)
+    }
+  }
+  // 只取**本次真的要处理的那几章**。整本书的标题一起喂进去，模型会把别的章的
+  // 同名概念当成本章的（实测 `信道容量与信噪比` 被从「本章小结」里拉出来对齐）。
+  const wanted = new Set(topTitles.map((t) => mergeKey(t)))
+  for (const k of repo.findChildren(parentId)) {
+    if (!wanted.has(mergeKey(k.title))) continue
+    walk(k.knowledge_id, `${parent.title} / ${k.title}`)
+  }
+  return out
+}
+
+export interface UnifiedOptions {
+  /** 库连接：预检要与同父兄弟比对，没有库就只能「全部 create」，那是假结论 */
+  db: DB
+  /** 挂载点：新章节树建在这个节点下 */
+  parentId: string
+  /** 溯源书名，写进题目的 source_detail */
+  sourceName: string
+  maxLevel?: number
+  /** `第1章` / `第1章 计算机网络体系结构` */
+  chapter?: string
+  /**
+   * 只跑指定的节（标签精确匹配，或路径包含）。用于**单节重跑**——
+   * 整章跑下来一节失败时，补跑那一节不该把其余 8 节再花一遍 token。
+   */
+  sections?: string[]
+  /** 只抽前 N 个正文叶（分批试跑用） */
+  limitSections?: number
+  cfg?: LLMConfig
+  /**
+   * 注入替身（测试用假模型）。透传给导读与知识点抽取——没有它，任何
+   * 「某节抽取失败会发生什么」的断言都得真打一次模型，结果随网络抖动。
+   */
+  chat?: ChatFn
+  /** 只跑知识点 / 只跑题目 */
+  skipKnowledge?: boolean
+  skipQuestions?: boolean
+  /** 容器节也生成导读（默认开；关掉后父节点会退化成「本节包含…」） */
+  containerGuides?: boolean
+  /** 结构整形：折叠冗余包装层 + 给平铺过多的兄弟分组（默认开） */
+  shape?: boolean
+  /**
+   * 标题对齐（默认开）：整形是模型做的，同一节跑两遍会得到两套叫法。
+   * 先让模型把「换了说法」的标题改回库里原标题，合并器才认得出来。
+   * 库里这棵子树是空的（首次录入）时自动跳过，不花这次调用。
+   */
+  align?: boolean
+  /** 习题节切不出题时，是否需要上层注意（这里只记录，不自动降级到模型） */
+  onProgress?: (msg: string) => void
+}
+
+export interface AttachedQuestion {
+  /** 习题节路径（相对挂载点） */
+  exercise_path: string
+  /** 兜底节点（相对挂载点）：模型一个都没选中时，题退回到它所属的节 */
+  attach_path: string
+  question: BuiltQuestion
+}
+
+export interface UnifiedPlan {
+  parent_id: string
+  knowledge: MergePlan
+  questions: AttachedQuestion[]
+  /** 每个习题节的切分与配对结果，用于「预检说多少就该是多少」 */
+  sheets: Array<{
+    path: string
+    questions: number
+    matched: number
+    missing: string[]
+    extra: string[]
+    warnings: string[]
+  }>
+  counts: Record<SectionKind, number>
+  warnings: string[]
+  /**
+   * 抽取失败的节。**这不是「没抽到」而是「没抽出」**：网络断、模型超时、JSON 坏掉都会落到
+   * 这里，而那一节的原有结构会原样留在库里。计划里混着它落库，看起来「整章跑完了」，
+   * 实际上一节还是旧的——所以必须单列出来，由调用方决定是补跑还是显式接受。
+   */
+  failed_sections: Array<{ path: string; code: string; message: string }>
+  stats: {
+    knowledge_sections: number
+    knowledge_nodes: number
+    questions: number
+    answers_missing: number
+    needs_review: number
+    /** 失败的节数（= `failed_sections.length`，写在 stats 里便于一眼看到） */
+    sections_failed: number
+    /** 标题对齐改回库里原标题的节点数 */
+    aligned: number
+  }
+}
+
+interface Entry {
+  sec: OutlineSection
+  path: string
+  parentPath: string | null
+}
+
+function collectEntries(chapters: OutlineSection[]): Entry[] {
+  const out: Entry[] = []
+  const walk = (sec: OutlineSection, prefix: string, parentPath: string | null): void => {
+    const path = prefix ? `${prefix} / ${sec.title}` : sec.title
+    out.push({ sec, path, parentPath })
+    for (const c of sec.children) walk(c, path, path)
+  }
+  for (const ch of chapters) walk(ch, '', null)
+  return out
+}
+
+/**
+ * 剪出「只含指定叶子」的子树（祖先自动保留）。
+ *
+ * 为什么必须连祖先一起剪：`buildKnowledgeTree` 是按整棵章节树建节点的，
+ * 若只把叶子过滤掉而树不动，未选中的节会以「空容器 + 导读」的身份进入计划，
+ * 于是它们的容器正文被重新生成一遍——一次单节补跑顺带改掉 8 个父节点的正文。
+ *
+ * 返回的是**浅拷贝**：`sec.children` 换成剪过的数组，原树不动（同一份 doc 可能被
+ * 多次计划复用，改原树会让第二次跑看到被剪过的树）。
+ */
+export function pruneToSections(chapters: OutlineSection[], keep: Set<OutlineSection>): OutlineSection[] {
+  const out: OutlineSection[] = []
+  for (const ch of chapters) {
+    const kids = pruneToSections(ch.children, keep)
+    if (keep.has(ch)) out.push(ch)
+    else if (kids.length) out.push({ ...ch, children: kids })
+  }
+  return out
+}
+
+/** 习题与答案按「同一个父节下、出现顺序」配对。 */
+function pairSheets(entries: Entry[]): Array<{ exercise: Entry; answer?: Entry }> {
+  const byParent = new Map<string, { ex: Entry[]; an: Entry[] }>()
+  for (const e of entries) {
+    const key = e.parentPath ?? '__root__'
+    const bucket = byParent.get(key) ?? { ex: [], an: [] }
+    if (e.sec.kind === 'exercise') bucket.ex.push(e)
+    if (e.sec.kind === 'answer') bucket.an.push(e)
+    byParent.set(key, bucket)
+  }
+  const out: Array<{ exercise: Entry; answer?: Entry }> = []
+  for (const { ex, an } of byParent.values()) {
+    ex.forEach((e, i) => out.push({ exercise: e, ...(an[i] ? { answer: an[i] } : {}) }))
+  }
+  return out
+}
+
+/**
+ * 生成计划：跑抽取 + 切题，**一个字节不写库**。
+ *
+ * 抽题会调用模型，所以这一步不是免费的；但它是可重放的——同样的输入得到同样的计划
+ * （`temperature` 在抽取侧固定 0），落库前可以逐条核对。
+ */
+export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOptions): Promise<UnifiedPlan> {
+  const tree = buildOutline(doc, { maxLevel: opts.maxLevel ?? 2 })
+  let chapters = opts.chapter ? selectChapters(tree, opts.chapter) : tree
+  if (opts.chapter && chapters.length === 0) {
+    throw new Error(
+      `--chapter「${opts.chapter}」没匹配到任何章。可选：${tree.map((ch) => `${ch.label} ${ch.title}`).join(' | ')}`,
+    )
+  }
+  // 单节重跑：按其标签或路径挑叶子，再把树剪到只剩这些叶子（祖先保留）
+  const sectionTokens = (opts.sections ?? []).map((s) => s.trim()).filter(Boolean)
+  // 传了 --section 却全是空串：当「没传」处理就等于整章静默重跑（最贵的那个后果）
+  if ((opts.sections?.length ?? 0) > 0 && sectionTokens.length === 0) {
+    throw new Error('--section 里没有有效值（空字符串会让过滤条件失效，等于整章重跑）')
+  }
+  if (sectionTokens.length) {
+    const wanted = new Set<OutlineSection>()
+    for (const e of collectEntries(chapters)) {
+      if (e.sec.children.length > 0) continue
+      // 空串不能进这里：`path.includes('')` 恒真，等于把整章都选中（参数静默失效）
+      if (sectionTokens.some((t) => e.sec.label === t || e.path.includes(t))) wanted.add(e.sec)
+    }
+    if (wanted.size === 0) {
+      const all = collectEntries(chapters)
+        .filter((e) => e.sec.children.length === 0)
+        .map((e) => `${e.sec.label} ${e.sec.title}`)
+      throw new Error(`--section「${sectionTokens.join(',')}」没匹配到任何节。可选：${all.join(' | ')}`)
+    }
+    chapters = pruneToSections(chapters, wanted)
+  }
+  const entries = collectEntries(chapters)
+  const counts: Record<SectionKind, number> = { content: 0, exercise: 0, answer: 0, summary: 0 }
+  for (const e of entries) counts[e.sec.kind]++
+
+  const warnings: string[] = []
+  const extracted = new Map<string, ExtractedSection>()
+  const failedSections: UnifiedPlan['failed_sections'] = []
+  let knowledgeSections = 0
+
+  if (!opts.skipKnowledge) {
+    // 容器导读：正文为空但要有「为什么」，否则父节点是目录
+    if (opts.containerGuides !== false) {
+      for (const e of entries) {
+        if (e.sec.kind === 'exercise' || e.sec.kind === 'answer') continue
+        if (e.sec.children.length === 0) continue
+        try {
+          const guide = await extractSectionGuide(toFlat(e), {
+            ...(opts.cfg ? { cfg: opts.cfg } : {}),
+            ...(opts.chat ? { chat: opts.chat } : {}),
+          })
+          extracted.set(e.path, { nodes: [], guide })
+        } catch (err) {
+          warnings.push(`导读失败 ${e.path}：${(err as Error).message.slice(0, 160)}`)
+        }
+      }
+    }
+
+    const leaves = entries.filter(
+      (e) => (e.sec.kind === 'content' || e.sec.kind === 'summary') && e.sec.children.length === 0 && e.sec.body.trim(),
+    )
+    const targets = opts.limitSections ? leaves.slice(0, opts.limitSections) : leaves
+    let done = 0
+    for (const e of targets) {
+      done++
+      opts.onProgress?.(`[${done}/${targets.length}] ${e.sec.label} ${e.sec.title}`)
+      try {
+        const r = await extractSectionKnowledge(toFlat(e), {
+          ...(opts.cfg ? { cfg: opts.cfg } : {}),
+          ...(opts.chat ? { chat: opts.chat } : {}),
+          ...(opts.shape === false ? { shape: false } : {}),
+        })
+        const prev = extracted.get(e.path)
+        extracted.set(e.path, {
+          nodes: r.nodes,
+          ...(r.guide ? { guide: r.guide } : prev?.guide ? { guide: prev.guide } : {}),
+        })
+        for (const w of r.warnings) warnings.push(`${e.sec.label} ${w}`)
+        if (r.shape && (r.shape.collapsed.length || r.shape.groups.length)) {
+          const bits: string[] = []
+          if (r.shape.collapsed.length) bits.push(`折叠 ${r.shape.collapsed.join('、')}`)
+          if (r.shape.groups.length) bits.push(`分组 ${r.shape.groups.join(' / ')}`)
+          opts.onProgress?.(`  ↳ 结构整形：${bits.join('；')}`)
+        }
+        knowledgeSections++
+      } catch (err) {
+        const code = err instanceof LLMError ? err.code : 'EXTRACT_FAILED'
+        const message = (err as Error).message.slice(0, 200)
+        warnings.push(`${e.path} ${code}：${message}`)
+        // 失败不能只留一条警告：这一节的结构会原样留在库里，而计划看上去是完整的
+        failedSections.push({ path: e.path, code, message })
+      }
+    }
+  }
+
+  // 题目侧：习题节切分 + 相邻答案节配对
+  const questions: AttachedQuestion[] = []
+  const sheets: UnifiedPlan['sheets'] = []
+  let answersMissing = 0
+  if (!opts.skipQuestions) {
+    for (const { exercise, answer } of pairSheets(entries)) {
+      const sheet = parseSheet(exercise.sec.body)
+      const answerSheet = answer ? parseSheet(answer.sec.body) : { groups: [], header_lines: 0, preamble: '', warnings: [] }
+      const binding = bindAnswers(sheet, answerSheet)
+      // 没答案节时 binding 全空，每题都会标 answer_missing —— 这是真话，不是缺陷
+      const meta = {
+        source_detail: `${opts.sourceName} · ${opts.chapter ?? ''}`.replace(/\s·\s$/, '') + ` / ${exercise.sec.label} ${exercise.sec.title}`,
+      }
+      const built = buildQuestions(sheet, binding, meta)
+      answersMissing += built.filter((q) => q.answer_origin === 'missing').length
+      for (const q of built) {
+        questions.push({
+          exercise_path: exercise.path,
+          attach_path: exercise.parentPath ?? exercise.path,
+          question: q,
+        })
+      }
+      sheets.push({
+        path: exercise.path,
+        questions: built.length,
+        matched: binding.matched,
+        missing: binding.missing,
+        extra: binding.extra,
+        warnings: [...sheet.warnings, ...answerSheet.warnings],
+      })
+      if (built.length === 0) {
+        warnings.push(`习题节「${exercise.path}」一题都没切出来（结构可能不是「题号 + 选项」）`)
+      }
+      if (!answer) warnings.push(`习题节「${exercise.path}」没有相邻的答案解析节，全部标 answer_missing`)
+    }
+  }
+
+  const nodes = buildKnowledgeTree(chapters, extracted, { skipKinds: ['exercise', 'answer'] })
+  // 标题对齐：整形每轮都给同一批节点换个说法，先让模型把「换了说法的」改回库里原标题，
+  // 后面的同父/跨层匹配才认得出来。只改标题，正文比对仍由 KnowledgeMerger 独立负责。
+  let alignedNodes = nodes
+  let aligned = 0
+  if (opts.align !== false) {
+    const existing = collectExistingNodes(opts.db, opts.parentId, nodes.map((n) => n.title))
+    if (existing.length > 0) {
+      try {
+        const ap = await alignTitles(alignedNodes, existing, {
+          ...(opts.cfg ? { cfg: opts.cfg } : {}),
+          ...(opts.chat ? { chat: opts.chat } : {}),
+        })
+        warnings.push(...ap.warnings)
+        const r = applyAlign(alignedNodes, ap)
+        alignedNodes = r.nodes
+        aligned = r.applied
+        if (aligned > 0) opts.onProgress?.(`  ↳ 标题对齐：${aligned} 个节点改回库里原标题`)
+      } catch (err) {
+        // 对齐是「锦上添花」，失败不该让整章录不进去——但要留下痕迹
+        const code = err instanceof LLMError ? err.code : 'ALIGN_FAILED'
+        warnings.push(`标题对齐失败（${code}），本次按原样匹配：${(err as Error).message.slice(0, 160)}`)
+      }
+    }
+  }
+
+  // reportMissing 关掉：这是按章分批的录入，库里其余章节本来就不在本批范围内
+  const knowledge = new KnowledgeMerger(opts.db).plan(opts.parentId, alignedNodes, { reportMissing: false })
+
+  const knowledgeNodes = knowledge.items.filter((i) => i.action !== 'missing').length
+  return {
+    parent_id: opts.parentId,
+    knowledge,
+    questions,
+    sheets,
+    counts,
+    warnings,
+    failed_sections: failedSections,
+    stats: {
+      knowledge_sections: knowledgeSections,
+      knowledge_nodes: knowledgeNodes,
+      questions: questions.length,
+      answers_missing: answersMissing,
+      needs_review: questions.filter((q) => q.question.needs_review).length,
+      sections_failed: failedSections.length,
+      aligned,
+    },
+  }
+}
+
+/**
+ * 计划能不能落库。返回 null 表示可以，否则返回要打印的拒绝理由。
+ *
+ * 为什么要拦：一次「抽了 10 节、其中 1 节网络断了」的计划，落库后库里是
+ * 8 节新结构 + 1 节旧结构的混合体，而 CLI 只会在滚动日志里留一行警告；
+ * 下次再跑，那节要么被当成 conflict（正文都有内容），要么整章重来。
+ * 显式 `--allow-partial` 才能过——把手动接受变成一个动作，而不是一个疏忽。
+ */
+export function incompletePlanReason(plan: UnifiedPlan): string | null {
+  const failed = plan.failed_sections ?? []
+  if (failed.length === 0) return null
+  const lines = failed.map((f) => `  · ${f.path}（${f.code}）`)
+  return (
+    `计划不完整：${failed.length} 节抽取失败，落库后这些节会保留库里的旧结构。\n` +
+    `${lines.join('\n')}\n` +
+    `先补跑（--section <标签>）再落库；确实要接受半成品就加 --allow-partial。`
+  )
+}
+
+/**
+ * `plan` 需要 DB 连接（要读同父兄弟做比对），所以 `UnifiedOptions.db` 是必填——
+ * 没有库的计划只能「全部 create」，那是骗人的预检结论。
+ */
+
+function toFlat(e: Entry): FlatSection {
+  return {
+    ...e.sec,
+    path: e.path,
+    path_key: e.path,
+    depth: e.path.split(' / ').length,
+  }
+}
+
+export interface UnifiedApplyResult {
+  knowledge: MergeApplyResult
+  questions: {
+    created: number
+    skipped: number
+    merged: number
+    ids: string[]
+    batch_id: string
+    /**
+     * 待挂载的题。落库阶段**不建挂载边**——归属由挂载阶段（模型判）决定，
+     * 这里只留下「万一模型也说不上来该挂哪」时的兜底目标（题目所属的节）。
+     */
+    pending_link: PendingLink[]
+  }
+}
+
+export interface PendingLink {
+  /** 在 `plan.questions` 里的下标 */
+  index: number
+  question_id: string
+  /** 兜底节点：题目所属的节（模型一个都没选中时退回这里） */
+  fallback_id: string
+  /** 兜底节点路径，打印用 */
+  attach_path: string
+}
+
+/**
+ * 落库：先建/更新知识点树，再建题。
+ *
+ * **建题时不建挂载边**。早先的写法是按文档结构直接写一条 `source='import'` 的边
+ * （习题节 1.1.7 归 1.1），结果是 20 道题全挂在「1.1 计算机网络概述」这一个容器上，
+ * 下面的原子点一道题都没有；而且这条粗边排在 `question_knowledge` 最前面，
+ * 答题记掌握度取「第一条边」时永远落在容器上。
+ *
+ * 现在归属交给挂载阶段（`linkIngestedQuestions`，模型从知识点树里挑），
+ * 没挂上的题才退回这里留下的兜底边。
+ */
+export function applyUnifiedPlan(
+  db: DB,
+  plan: UnifiedPlan,
+  opts: { sourceHash?: string } = {},
+): UnifiedApplyResult {
+  const kr = new KnowledgeMerger(db).apply(plan.knowledge, { dryRun: false })
+
+  const parentTitle = new KnowledgeRepository(db).findById(plan.parent_id)?.title ?? ''
+  const idByPath = new Map<string, string>()
+  for (const it of plan.knowledge.items) {
+    if (it.knowledge_id && it.action !== 'missing') idByPath.set(it.path, it.knowledge_id)
+  }
+  for (const [p, id] of kr.by_path) idByPath.set(p, id)
+
+  const qr = applyQuestions(
+    db,
+    plan.questions.map((q) => q.question),
+    { allowPartial: true, ...(opts.sourceHash ? { sourceHash: opts.sourceHash } : {}) },
+  )
+
+  const pending: PendingLink[] = []
+  for (const item of qr.items) {
+    if (item.status !== 'created' || !item.question_id) continue
+    const qa = plan.questions[item.index]
+    if (!qa) continue
+    const full = parentTitle ? `${parentTitle} / ${qa.attach_path}` : qa.attach_path
+    pending.push({
+      index: item.index,
+      question_id: item.question_id,
+      fallback_id: idByPath.get(full) ?? plan.parent_id,
+      attach_path: full,
+    })
+  }
+
+  return {
+    knowledge: kr,
+    questions: {
+      created: qr.created,
+      skipped: qr.skipped,
+      merged: qr.merged,
+      ids: qr.ids,
+      batch_id: qr.batch_id,
+      pending_link: pending,
+    },
+  }
+}
+
+export interface LinkStageResult {
+  /** 至少挂上一条 AI 边的题数 */
+  linked: number
+  /** 写出的 AI 边数 */
+  links: number
+  /** 模型没挂上、退回结构兜底边的题数 */
+  fallback: number
+  /** 参与选择的树节点数 / 模型调用次数 */
+  nodes: number
+  llm_calls: number
+  /** 整批调用失败的批次数（这些题会走兜底边，但结果要报出来） */
+  judge_failed: number
+}
+
+/**
+ * 挂载候选树的范围：**本次建出来的那一章**，不是挂载点。
+ *
+ * 挂载点常常是「计算机网络」这种书级容器，下面挂着别的章节（实测 235 个节点）——
+ * 拿它当 scope，模型会把第一章的题挂到「可靠数据传输原理」这种别的章的概念上（实测 7 条）。
+ * 本次计划里顶层（`parent_id === plan.parent_id`）只建了一个节点时，就收在它下面；
+ * 建了多个（多章一起录）或一个都没建（只跑题目）时退回挂载点。
+ */
+function scopeIdOf(plan: UnifiedPlan, applied: UnifiedApplyResult): string {
+  const tops = plan.knowledge.items.filter((i) => i.parent_id === plan.parent_id)
+  const ids = tops
+    .map((i) => applied.knowledge.by_path.get(i.path) ?? i.knowledge_id)
+    .filter((x): x is string => typeof x === 'string' && x.length > 0)
+  return ids.length === 1 ? ids[0]! : plan.parent_id
+}
+
+/**
+ * 挂载阶段：让模型从知识点树里选题该挂在哪。
+ *
+ * 三条约束都来自 R40 的实测结论：
+ *   1. **只回答树里的编号**（整棵树编号摊平喂进去），不让它自由起名再拿标题去匹配；
+ *   2. `scopeId` 收敛到本次录进来的子树——整库 800+ 节点既超预算，也会把题挂到别的章节；
+ *   3. **宁可少挂**：一个都没选中就退回结构兜底边（题目所属的节），不留孤儿题。
+ */
+export async function linkIngestedQuestions(
+  db: DB,
+  plan: UnifiedPlan,
+  applied: UnifiedApplyResult,
+  opts: {
+    cfg?: LLMConfig
+    chat?: ChatFn
+    minConfidence?: number
+    batchSize?: number
+    maxPicks?: number
+  } = {},
+): Promise<LinkStageResult> {
+  const pending = applied.questions.pending_link
+  const empty: LinkStageResult = { linked: 0, links: 0, fallback: 0, nodes: 0, llm_calls: 0, judge_failed: 0 }
+  if (pending.length === 0) return empty
+
+  const inputs: LinkInput[] = pending.map((p) => {
+    const q = plan.questions[p.index]?.question
+    return {
+      question_id: p.question_id,
+      content: q?.content ?? '',
+      ...(q?.options?.length ? { options: q.options } : {}),
+      ...(q?.answer ? { answer: q.answer } : {}),
+      ...(q?.type ? { type: q.type } : {}),
+    }
+  })
+
+  const res = await linkQuestions(db, inputs, {
+    ...(opts.cfg ? { cfg: opts.cfg } : {}),
+    ...(opts.chat ? { chat: opts.chat } : {}),
+    scopeId: scopeIdOf(plan, applied),
+    ...(opts.minConfidence !== undefined ? { minConfidence: opts.minConfidence } : {}),
+    ...(opts.batchSize !== undefined ? { batchSize: opts.batchSize } : {}),
+    ...(opts.maxPicks !== undefined ? { maxPicks: opts.maxPicks } : {}),
+  })
+  const written = applyLinks(db, res.decisions, (i) => inputs[i]?.question_id, { source: 'ai' })
+
+  const repo = new QuestionRepository(db)
+  let fallback = 0
+  for (const d of res.decisions) {
+    if (d.picks.length > 0) continue
+    const p = pending[d.index]
+    if (!p) continue
+    // 「已有挂载，跳过」也会得到 `picks: []`——不能把它当成「模型没选中」，
+    // 否则同一份计划重跑一次就给每题再叠一条兜底边（16-10 就是钉这个的）。
+    if (repo.findKnowledgeIds(p.question_id).length > 0) continue
+    if (repo.addKnowledgeLink(p.question_id, p.fallback_id, 'import', 1)) fallback++
+  }
+
+  return {
+    linked: written.questions,
+    links: written.links,
+    fallback,
+    nodes: res.stats.nodes,
+    llm_calls: res.stats.llm_calls,
+    judge_failed: res.stats.judge_failed,
+  }
+}

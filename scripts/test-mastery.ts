@@ -9,17 +9,18 @@ function assert(cond: unknown, msg: string): void {
 
 // ---- 1) 难度加权正确率 ----
 assert(weightedAccuracy([]) === null, '无答题→null')
-// 简单题答错、难题答对：加权后应偏向难题
+// R22：difficulty 是 0-1 的**得分期望比例**（越小越难）。
+// 送分题（0.9）答错、难题（0.1）答对：难度权重 1.4 vs 4.6，加权后应明显偏向难题。
 const acc1 = weightedAccuracy([
-  { correct: false, difficulty: 1 },
-  { correct: true, difficulty: 5 },
+  { correct: false, difficulty: 0.9 },
+  { correct: true, difficulty: 0.1 },
 ])!
-assert(Math.abs(acc1 - 5 / 6) < 1e-9, `难度加权应=5/6，实际 ${acc1}`)
+assert(Math.abs(acc1 - 4.6 / 6) < 1e-9, `难度加权应=4.6/6，实际 ${acc1}`)
 console.log('[1] weightedAccuracy OK ->', acc1.toFixed(3))
 
 // 全对 = 1，全错 = 0
-assert(weightedAccuracy([{ correct: true, difficulty: 3 }]) === 1, '全对→1')
-assert(weightedAccuracy([{ correct: false, difficulty: 3 }]) === 0, '全错→0')
+assert(weightedAccuracy([{ correct: true, difficulty: 0.5 }]) === 1, '全对→1')
+assert(weightedAccuracy([{ correct: false, difficulty: 0.5 }]) === 0, '全错→0')
 console.log('[2] 边界 OK')
 
 // ---- 2) 学习投入修正 ----

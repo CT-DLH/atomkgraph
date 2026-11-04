@@ -1,6 +1,6 @@
 // 左侧导航栏（R2）：可折叠 + shadcn/ui 组件。
 // 折叠状态持久化到 localStorage。折叠时只显示图标（带 tooltip）。
-import { useEffect, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { useCallback, useEffect, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import {
   Network,
   Share2,
@@ -8,12 +8,10 @@ import {
   RotateCcw,
   Tags,
   Route,
-  StickyNote,
+  PenLine,
+  Compass,
   PanelLeftClose,
   PanelLeftOpen,
-  Sun,
-  Moon,
-  Languages,
   Inbox,
   Settings,
 } from 'lucide-react'
@@ -22,8 +20,6 @@ import { Tooltip } from './ui/tooltip.js'
 import { cn } from '../lib/utils.js'
 import type { TreeNode } from '../api.js'
 import type { Knowledge } from '@atomkgraph/shared'
-import type { Theme } from '../theme.js'
-import type { Lang } from '../i18n.js'
 import { ImportPanel } from './ImportPanel.js'
 
 /** 未归档的孤立知识点（R10「未归档岛」），附标签名。 */
@@ -40,8 +36,8 @@ export type ViewMode =
   | 'tags'
   | 'path'
   | 'drafts'
+  | 'discover'
   | 'settings'
-
 const COLLAPSE_KEY = 'akg-sidebar-collapsed'
 
 /** 读取折叠状态。 */
@@ -53,6 +49,35 @@ export function getInitialCollapsed(): boolean {
   }
 }
 
+const EXPAND_KEY = 'akg-tree-expanded'
+
+/** 读取树展开集合（持久化）。返回 null = 无记录，用默认（前两层展开）。 */
+function getInitialExpanded(): Set<string> | null {
+  try {
+    const raw = localStorage.getItem(EXPAND_KEY)
+    if (raw === null) return null
+    const arr = JSON.parse(raw)
+    if (Array.isArray(arr)) return new Set(arr.filter((x): x is string => typeof x === 'string'))
+  } catch {
+    /* ignore */
+  }
+  return null
+}
+
+/** 默认展开集合：根节点与前两层。 */
+function defaultExpandedIds(tree: TreeNode[]): Set<string> {
+  const out = new Set<string>()
+  const walk = (nodes: TreeNode[], depth: number): void => {
+    for (const n of nodes) {
+      if (n.children.length === 0) continue
+      if (depth < 2) out.add(n.knowledge.knowledge_id)
+      walk(n.children, depth + 1)
+    }
+  }
+  walk(tree, 0)
+  return out
+}
+
 const VIEWS: { mode: ViewMode; icon: typeof Network; key: string }[] = [
   { mode: 'tree', icon: Network, key: 'view.tree' },
   { mode: 'graph', icon: Share2, key: 'view.graph' },
@@ -60,40 +85,51 @@ const VIEWS: { mode: ViewMode; icon: typeof Network; key: string }[] = [
   { mode: 'review', icon: RotateCcw, key: 'view.review' },
   { mode: 'tags', icon: Tags, key: 'view.tags' },
   { mode: 'path', icon: Route, key: 'view.path' },
-  { mode: 'drafts', icon: StickyNote, key: 'view.drafts' },
+  { mode: 'discover', icon: Compass, key: 'view.discover' },
+  { mode: 'drafts', icon: PenLine, key: 'view.write' },
   { mode: 'settings', icon: Settings, key: 'view.settings' },
 ]
 
-/** 递归渲染树节点，可展开/收起。 */
+/** 递归渲染树节点，可展开/收起。展开状态由父级统一持有并持久化。 */
 function TreeNodeView({
   node,
   selectedId,
   expandPath,
+  expanded,
+  persisted,
+  onToggle,
+  onExpand,
   onSelect,
   depth,
 }: {
   node: TreeNode
   selectedId: string | null
   expandPath: string[]
+  expanded: Set<string>
+  /** 是否已有持久化记录：没有则用「前两层展开」的默认。 */
+  persisted: boolean
+  onToggle: (id: string, open: boolean) => void
+  onExpand: (id: string) => void
   onSelect: (k: Knowledge) => void
   depth: number
 }) {
-  const [open, setOpen] = useState(depth < 2)
+  const id = node.knowledge.knowledge_id
   const hasChildren = node.children.length > 0
-  const isSelected = selectedId === node.knowledge.knowledge_id
-  const mustExpand = expandPath.includes(node.knowledge.knowledge_id)
+  const isSelected = selectedId === id
+  const open = persisted ? expanded.has(id) : depth < 2
+  const mustExpand = expandPath.includes(id)
 
   useEffect(() => {
     if (!selectedId || !hasChildren) return
     const contains = (n: TreeNode): boolean =>
       n.knowledge.knowledge_id === selectedId || n.children.some(contains)
-    if (node.children.some(contains)) setOpen(true)
-  }, [selectedId, node, hasChildren])
+    if (node.children.some(contains)) onExpand(id)
+  }, [selectedId, node, hasChildren, id, onExpand])
 
   // 会话恢复：强制展开「命中节点到根」的路径（用户手动收起后不再干预，故只在路径变化时执行）
   useEffect(() => {
-    if (mustExpand) setOpen(true)
-  }, [mustExpand])
+    if (mustExpand) onExpand(id)
+  }, [mustExpand, id, onExpand])
 
   return (
     <div>
@@ -108,7 +144,7 @@ function TreeNodeView({
           className="w-4 shrink-0 text-xs text-muted-foreground disabled:opacity-30"
           onClick={(e) => {
             e.stopPropagation()
-            setOpen((v) => !v)
+            onToggle(id, open)
           }}
           disabled={!hasChildren}
           aria-label={open ? '收起' : '展开'}
@@ -133,6 +169,10 @@ function TreeNodeView({
             node={c}
             selectedId={selectedId}
             expandPath={expandPath}
+            expanded={expanded}
+            persisted={persisted}
+            onToggle={onToggle}
+            onExpand={onExpand}
             onSelect={onSelect}
             depth={depth + 1}
           />
@@ -157,30 +197,16 @@ export interface SidebarProps {
   /** 会话恢复时要自动展开的祖先 id 链（空数组 = 无）。 */
   expandPath: string[]
   onSelect: (k: Knowledge) => void
-  newTitle: string
-  setNewTitle: (v: string) => void
-  onCreate: () => void
   /**
-   * R10 渐进式建树：新建意图。
-   * - `orphan`（默认）：存为未归档孤立点 —— 录入零结构负担，归属稍后再定；
-   * - `child`：挂在当前选中节点下（未选中时退化为顶级根）。
-   *
-   * 默认给 `orphan` 是刻意的：先记下来比先想清楚挂哪儿更符合真实学习节奏。
+   * 暂存区（未归档岛）条目数 —— R13 起侧栏只做「只读计数入口」，
+   * 新建与归位统一收敛到创作页（drafts 视图），此处不再提供快捷新建。
    */
-  createAs: 'orphan' | 'child'
-  setCreateAs: (v: 'orphan' | 'child') => void
-  /** 未归档列表（由父组件拉取）。 */
-  orphans: OrphanItem[]
-  onAdoptOrphan: (id: string) => void
+  orphanCount: number
   onReload: () => void
   onDeselect: () => void
   showImport: boolean
   setShowImport: (v: boolean) => void
   error: string | null
-  theme: Theme
-  toggleTheme: () => void
-  lang: Lang
-  toggleLang: () => void
   collapsed: boolean
   setCollapsed: (v: boolean) => void
   width: number
@@ -206,13 +232,57 @@ export function getInitialWidth(): number {
 export function Sidebar(props: SidebarProps) {
   const {
     mode, setMode, tree, selected, expandPath, onSelect,
-    newTitle, setNewTitle, onCreate, onReload, onDeselect,
-    createAs, setCreateAs, orphans, onAdoptOrphan,
+    orphanCount, onReload, onDeselect,
     showImport, setShowImport, error,
-    theme, toggleTheme, lang, toggleLang,
     collapsed, setCollapsed, t,
     width, setWidth,
   } = props
+
+  // 树的展开/折叠状态：整棵树共用一个集合并持久化到 localStorage，
+  // 刷新或重新进入后恢复上次的展开状态，而不是每次默认展开两层。
+  const [expanded, setExpanded] = useState<Set<string>>(() => getInitialExpanded() ?? new Set())
+  const [persisted, setPersisted] = useState<boolean>(() => getInitialExpanded() !== null)
+
+  useEffect(() => {
+    if (!persisted) return
+    try {
+      localStorage.setItem(EXPAND_KEY, JSON.stringify([...expanded]))
+    } catch {
+      /* ignore */
+    }
+  }, [expanded, persisted])
+
+  // 首次变更时先把「默认展开」固化进集合，避免只留下被点的那一个节点。
+  //
+  // 必须**总是返回新 Set**：调用方在 seed 的结果上原地 add/delete 再返回，
+  // 若这里回传同一个 prev 引用，React 会按引用相等跳过重渲染 —— 表现就是
+  // 「点了一次后树再也点不动」（persisted 一旦为 true，后续点击都命中这条）。
+  const seed = useCallback(
+    (prev: Set<string>): Set<string> =>
+      persisted ? new Set(prev) : new Set([...defaultExpandedIds(tree), ...prev]),
+    [persisted, tree],
+  )
+
+  const onToggleNode = useCallback(
+    (id: string, open: boolean) => {
+      setExpanded((prev) => {
+        const next = seed(prev)
+        if (open) next.delete(id)
+        else next.add(id)
+        return next
+      })
+      setPersisted(true)
+    },
+    [seed],
+  )
+
+  const onExpandNode = useCallback(
+    (id: string) => {
+      setExpanded((prev) => (prev.has(id) ? prev : new Set([...seed(prev), id])))
+      setPersisted(true)
+    },
+    [seed],
+  )
 
   // 拖拽调宽
   const onResizeStart = (e: ReactMouseEvent) => {
@@ -249,19 +319,9 @@ export function Sidebar(props: SidebarProps) {
           aria-label="调整侧栏宽度"
         />
       )}
-      {/* 头部：标题 + 主题/语言 + 折叠 */}
+      {/* 头部：标题 + 折叠（R19：主题/语言切换已收进设置页） */}
       <div className={cn('flex items-center gap-1 border-b border-input p-2', collapsed && 'flex-col')}>
         {!collapsed && <h1 className="flex-1 truncate text-sm font-semibold">{t('app.title')}</h1>}
-        <Tooltip content={t('theme.toggle')} side={collapsed ? 'right' : 'top'}>
-          <Button variant="ghost" size="icon" onClick={toggleTheme} className="h-7 w-7">
-            {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          </Button>
-        </Tooltip>
-        <Tooltip content="Language" side={collapsed ? 'right' : 'top'}>
-          <Button variant="ghost" size="icon" onClick={toggleLang} className="h-7 w-7">
-            <Languages className="h-4 w-4" />
-          </Button>
-        </Tooltip>
         <Tooltip content={collapsed ? t('sidebar.expand') : t('sidebar.collapse')} side={collapsed ? 'right' : 'top'}>
           <Button
             variant="ghost"
@@ -297,101 +357,20 @@ export function Sidebar(props: SidebarProps) {
       {/* 折叠时隐藏下方内容 */}
       {!collapsed && (
         <div className="flex min-h-0 flex-1 flex-col px-2 pb-2">
-          {/* 新建（R10：默认「存为未归档」——先记下，归属稍后再定） */}
-          <div className="flex gap-1 pb-1">
-            <input
-              className="h-8 flex-1 rounded-md border border-input bg-background px-2 text-sm"
-              value={newTitle}
-              placeholder={
-                createAs === 'orphan'
-                  ? t('new.placeholderOrphan')
-                  : selected
-                    ? t('new.placeholderChild', { title: selected.title })
-                    : t('new.placeholderTop')
-              }
-              onChange={(e) => setNewTitle(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && onCreate()}
-            />
-            <Button size="sm" className="h-8" onClick={onCreate}>
-              {t('new.button')}
-            </Button>
-          </div>
-          {/* 录入意图二选一：未归档 / 挂在选中节点下 */}
-          <div className="mb-1 flex gap-1">
+          {/*
+            R13：新建与归位统一收敛到创作页。侧栏只保留「暂存区只读计数入口」——
+            点击直接进入创作页（下半区即暂存区），不再提供快捷新建输入框。
+          */}
+          {orphanCount > 0 && (
             <button
-              className={cn(
-                'flex-1 rounded-md border px-2 py-1 text-[11px] transition-colors',
-                createAs === 'orphan'
-                  ? 'border-primary/50 bg-primary/10 text-primary'
-                  : 'border-border text-muted-foreground hover:bg-accent',
-              )}
+              className="mb-1 flex w-full items-center gap-1 rounded-md border border-dashed border-border px-2 py-1.5 text-left text-[11px] text-muted-foreground hover:bg-accent"
               title={t('orphan.hint')}
-              onClick={() => setCreateAs('orphan')}
+              onClick={() => setMode('drafts')}
             >
-              {t('new.asOrphan')}
+              <Inbox className="h-3 w-3" />
+              <span className="font-medium">{t('orphan.title')}</span>
+              <span className="ml-auto">{t('orphan.count', { n: String(orphanCount) })}</span>
             </button>
-            <button
-              className={cn(
-                'flex-1 rounded-md border px-2 py-1 text-[11px] transition-colors',
-                createAs === 'child'
-                  ? 'border-primary/50 bg-primary/10 text-primary'
-                  : 'border-border text-muted-foreground hover:bg-accent',
-              )}
-              onClick={() => setCreateAs('child')}
-            >
-              {t('new.asChild')}
-            </button>
-          </div>
-          {/* 未归档岛（R10）：孤立知识点列表 + 一键归位入口 */}
-          {orphans.length > 0 && (
-            <div className="mb-1 rounded-md border border-dashed border-border">
-              <div className="flex items-center gap-1 px-2 pt-1.5 pb-0.5 text-[11px] text-muted-foreground">
-                <Inbox className="h-3 w-3" />
-                <span className="font-medium">{t('orphan.title')}</span>
-                <span className="ml-auto">{t('orphan.count', { n: String(orphans.length) })}</span>
-              </div>
-              <div className="max-h-32 overflow-auto px-1 pb-1">
-                {orphans.map((o) => (
-                  <div
-                    key={o.knowledge.knowledge_id}
-                    className={cn(
-                      'group flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 text-xs hover:bg-accent',
-                      selected?.knowledge_id === o.knowledge.knowledge_id && 'bg-accent',
-                    )}
-                    onClick={() => onSelect(o.knowledge)}
-                  >
-                    <span className="min-w-0 flex-1 truncate" title={o.knowledge.title}>
-                      {o.knowledge.title}
-                    </span>
-                    {o.tags.length > 0 && (
-                      <span className="hidden shrink-0 gap-0.5 group-hover:flex">
-                        {o.tags.map((tg) => (
-                          <span
-                            key={tg.tag_id}
-                            className="rounded bg-secondary px-1 text-[10px] text-muted-foreground"
-                          >
-                            #{tg.name}
-                          </span>
-                        ))}
-                      </span>
-                    )}
-                    {/* 归位：挂到当前选中节点下（后端自动清除 is_orphan，位置不变） */}
-                    {selected && selected.knowledge_id !== o.knowledge.knowledge_id && (
-                      <button
-                        className="hidden shrink-0 rounded border border-border px-1 text-[10px] text-primary hover:bg-primary/10 group-hover:block"
-                        title={`${t('new.asChild')}：${selected.title}`}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          onAdoptOrphan(o.knowledge.knowledge_id)
-                        }}
-                      >
-                        {t('new.asChild')}
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
           )}
           {selected && (
             <button
@@ -426,7 +405,9 @@ export function Sidebar(props: SidebarProps) {
           {/* 树 */}
           <div className="min-h-0 flex-1 overflow-auto">
             {tree.length === 0 && !error && (
-              <div className="p-2 text-sm text-muted-foreground">暂无知识点，先在上方新建一个</div>
+              <div className="p-2 text-sm text-muted-foreground">
+                {t('tree.empty')}
+              </div>
             )}
             {tree.map((n) => (
               <TreeNodeView
@@ -434,6 +415,10 @@ export function Sidebar(props: SidebarProps) {
                 node={n}
                 selectedId={selected?.knowledge_id ?? null}
                 expandPath={expandPath}
+                expanded={expanded}
+                persisted={persisted}
+                onToggle={onToggleNode}
+                onExpand={onExpandNode}
                 onSelect={onSelect}
                 depth={0}
               />

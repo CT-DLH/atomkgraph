@@ -40,7 +40,7 @@ npx tsx apps/cli/src/index.ts tree --human
 | `akg list` | 全部知识点（扁平） |
 | `akg get <id>` | 详情（含关联关系与标签） |
 | `akg path <id>` | 面包屑（到根的路径） |
-| `akg add --title T [--parent P] [--content C] [--type mechanism\|derivation\|fact\|argument\|skill] [--difficulty 1-5] [--weight N] [--tags id1,id2]` | 新建（**自动分配图谱固定坐标**） |
+| `akg add --title T [--parent P] [--content C] [--type mechanism\|derivation\|fact\|argument\|skill] [--difficulty 0-1] [--weight N] [--tags id1,id2]` | 新建（**自动分配图谱固定坐标**）。难度系数 0-1，**越大越简单** |
 | `akg update <id> [--title T] [--content C] [--difficulty N] [--weight N]` | 更新（自动累加 edit_count） |
 | `akg rm <id>` | 软删除（可追溯） |
 | `akg import <file.md> [--parent P] [--tags id1,id2]` | 导入 Markdown，AI 拆解为原子知识点树入库（依赖在线 LLM） |
@@ -69,7 +69,7 @@ npx tsx apps/cli/src/index.ts tree --human
 |------|------|
 | `akg quiz-answer <questionId> --answer A [--duration 秒]` | 作答并批改；客观题自动判分并更新掌握度，答错进错题集 |
 | `akg wrong-set` | 错题集（按最近错误时间倒序，含错误次数） |
-| `akg draw --knowledge id1,id2 [--count N] [--max-difficulty N]` | 按知识点集合随机抽题 |
+| `akg draw --knowledge id1,id2 [--count N] [--min-score-rate 0-1]` | 按知识点集合随机抽题（`--min-score-rate` 为得分期望比例下限） |
 
 > `quiz-answer` 与 `answer` 的区别：`answer` 直接对知识点打 SM-2 分（0-5）；`quiz-answer` 是对**题目**作答，由题型自动判分再换算成 grade，适合客观题练习。简答题（short）不可自动判分。
 

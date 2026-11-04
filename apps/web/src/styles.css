@@ -129,11 +129,18 @@
 }
 ::-webkit-scrollbar-thumb:hover { background: var(--fg-muted); }
 ::-webkit-scrollbar-corner { background: transparent; }
-body {
-  margin: 0;
-  font-family: -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
-  color: var(--fg);
-  background: var(--bg);
+/* 全局元素样式必须待在 @layer base 里。
+   Tailwind v4 用原生 CSS 层；**未分层**的规则优先级高于任何 @layer（含 utilities），
+   所以早先未分层的 `button { background: var(--panel); border: ... }` 会静默盖掉
+   Tailwind 的 `bg-primary/10` / `border-primary`——选择题选中后没有任何高亮正是这个原因。
+   收进 base 后，工具类该赢的地方就能赢；不带工具类的老按钮照旧拿到这套外观。 */
+@layer base {
+  body {
+    margin: 0;
+    font-family: -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+    color: var(--fg);
+    background: var(--bg);
+  }
 }
 .app { display: flex; height: 100vh; }
 
@@ -149,23 +156,25 @@ body {
   background: var(--bg);
   color: var(--fg);
 }
-button {
-  padding: 6px 10px;
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  background: var(--panel);
-  color: var(--fg);
-  cursor: pointer;
-  font-size: 13px;
-}
-button:hover { background: var(--panel-hover); }
-button:disabled { opacity: .4; cursor: default; }
-button.link {
-  border: none;
-  background: none;
-  color: var(--link);
-  padding: 0 0 8px;
-  text-decoration: underline;
+@layer base {
+  button {
+    padding: 6px 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    background: var(--panel);
+    color: var(--fg);
+    cursor: pointer;
+    font-size: 13px;
+  }
+  button:hover { background: var(--panel-hover); }
+  button:disabled { opacity: .4; cursor: default; }
+  button.link {
+    border: none;
+    background: none;
+    color: var(--link);
+    padding: 0 0 8px;
+    text-decoration: underline;
+  }
 }
 
 .tree { margin-top: 12px; font-size: 14px; }
@@ -258,8 +267,25 @@ button.link {
 .markdown th { background: var(--panel); }
 .markdown img { max-width: 100%; border-radius: 6px; }
 .markdown a { color: var(--link); }
-.markdown .katex-display { overflow-x: auto; overflow-y: hidden; padding: .3em 0; }
+/* 
+ * KaTeX 渲染修复（兼容 Tailwind Preflight）
+ * 1. 允许块级公式垂直方向溢出（否则超高的分式分母会被裁剪）
+ * 2. 强制保持 content-box（Tailwind 默认是 border-box，会破坏 KaTeX 的内部高度计算）
+ */
+.markdown .katex-display { overflow-x: auto; overflow-y: visible; padding: .5em 0; }
+.katex, .katex * { box-sizing: content-box !important; }
 .markdown .md-error { color: var(--error-fg); font-size: 13px; }
+
+/* 图表（mermaid / d2 / tikz）：服务端渲染的 SVG 内联进正文 */
+.akg-diagram { margin: 1em 0; text-align: center; }
+.akg-diagram .diagram-src { display: none; }
+.akg-diagram .diagram-svg { display: inline-block; max-width: 100%; }
+.akg-diagram .diagram-svg svg { max-width: 100%; height: auto; }
+.akg-diagram .diagram-pending { color: var(--fg-muted); font-size: 13px; padding: 10px;
+  border: 1px dashed var(--border); border-radius: 6px; }
+.akg-diagram .diagram-error { color: var(--error-fg); font-size: 13px; padding: 10px;
+  border: 1px solid var(--badge-fg); background: var(--badge-bg); border-radius: 6px;
+  text-align: left; white-space: pre-wrap; }
 
 /* 导入面板已迁至 ImportPanel.tsx（shadcn/ui + Tailwind）；旧 .import-* 已移除 */
 
@@ -305,9 +331,235 @@ button.link {
 .tag-row.selected { background: var(--selected); }
 .tag-name { flex: 1; color: var(--link); }
 .detail-tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+/* R24 参考文献：附在正文最后的一节。用一条上分隔线把它和正文「分开」——
+   视觉上它是正文的尾巴，但读者一眼能看出这是出处而不是讲解本身。 */
+.detail-references { margin-top: 20px; border-top: 1px dashed var(--border-strong); padding-top: 4px; }
+.detail-references .markdown h3 { font-size: 15px; color: var(--fg-muted); margin: 12px 0 6px; }
+.detail-references .markdown ol { margin: 0; padding-left: 22px; font-size: 13px; color: var(--fg-muted); }
+.detail-references .markdown li { margin: 2px 0; }
+
+/* R53 交互可视化：正文正下方的一块「可执行 HTML」承载区。
+   与参考文献同一条思路——独立字段、独立区块，视觉上附在正文尾部。
+   iframe 用固定比例（默认 16:9）撑开，**不按内容撑高**：参考件 body 自带
+   min-height:100vh 并内部自滚，页面高度才不会随演示跳动。 */
+.detail-visualizations { margin-top: 20px; border-top: 1px dashed var(--border-strong); padding-top: 4px; }
+/* R58：标题行右侧多了「+ 添加」，所以折叠按钮不再独占整行——
+   交给 .viz-bar 排布，不带可视化的节点也有入口。 */
+.viz-bar { display: flex; align-items: center; gap: 8px; }
+.viz-toggle {
+  display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0;
+  padding: 4px 0; text-align: left; font-size: 13px; color: var(--fg-muted);
+  background: transparent; border: 0; cursor: pointer;
+}
+.viz-add-toggle {
+  display: inline-flex; align-items: center; gap: 4px; margin-left: auto;
+  padding: 2px 8px; border: 1px solid var(--border-strong); border-radius: 6px;
+  background: transparent; color: var(--fg-muted); font-size: 12px; cursor: pointer;
+}
+.viz-add-toggle:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
+.viz-add-toggle:disabled { opacity: .45; cursor: not-allowed; }
+.viz-add-toggle svg { width: 13px; height: 13px; }
+.viz-toggle:hover { color: var(--fg); }
+.viz-list { display: flex; flex-direction: column; gap: 14px; margin-top: 8px; }
+.viz-card { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--panel); }
+.viz-head {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 10px; border-bottom: 1px solid var(--border);
+}
+.viz-title-input {
+  flex: 0 1 auto; min-width: 0; font-size: 13px; font-weight: 600; color: var(--fg);
+  background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 2px 4px;
+}
+.viz-title-input:hover { border-color: var(--border); }
+.viz-title-input:focus { border-color: var(--primary); outline: none; }
+.viz-title { font-size: 13px; font-weight: 600; color: var(--fg); }
+.viz-desc { font-size: 12px; color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.viz-actions { display: flex; align-items: center; gap: 2px; margin-left: auto; }
+.viz-actions button {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; border-radius: 6px; border: 0; background: transparent;
+  color: var(--fg-muted); cursor: pointer;
+}
+.viz-actions button:hover { background: var(--hover); color: var(--fg); }
+.viz-actions svg { width: 14px; height: 14px; }
+/* 固定比例：默认 16:9，某条写了 height 才改用像素高（由内联样式覆盖）。 */
+.viz-frame { position: relative; width: 100%; aspect-ratio: 16 / 9; background: var(--background); }
+.viz-iframe { display: block; width: 100%; height: 100%; border: 0; }
+.viz-src {
+  display: block; width: 100%; min-height: 160px; resize: vertical;
+  border: 0; border-top: 1px solid var(--border); padding: 8px 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  background: var(--background); color: var(--fg);
+}
+/* R58 手动添加：标题行右侧「+ 添加」展开的粘贴表单。
+   与 `.viz-card` 同一块底色、同一条边框，视觉上它就是「即将成为的第 N+1 张卡片」。 */
+.viz-add {
+  margin-top: 8px; padding: 8px 10px; border: 1px dashed var(--border-strong);
+  border-radius: 8px; background: var(--panel); display: flex; flex-direction: column; gap: 6px;
+}
+.viz-add-row { display: flex; align-items: center; gap: 8px; }
+.viz-add-title {
+  flex: 1 1 auto; min-width: 0; height: 26px; padding: 0 8px;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--background);
+  color: var(--fg); font-size: 13px;
+}
+.viz-add-height {
+  flex: 0 0 170px; height: 26px; padding: 0 8px;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--background);
+  color: var(--fg); font-size: 12px;
+}
+.viz-add-src {
+  display: block; width: 100%; min-height: 160px; resize: vertical;
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--background); color: var(--fg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+}
+.viz-add-err { font-size: 12px; color: var(--danger, #d1242f); }
+.viz-add-actions { display: flex; align-items: center; gap: 8px; }
+.viz-add-actions button {
+  display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px;
+  border: 1px solid var(--border-strong); border-radius: 6px;
+  background: transparent; color: var(--fg); font-size: 12px; cursor: pointer;
+}
+.viz-add-actions button:hover { background: var(--hover); }
+.viz-add-actions svg { width: 13px; height: 13px; }
+/* 主按钮用强调色：表单里唯一的「确认」动作，别和「取消 / 从文件读入」长得一样。 */
+.viz-add-actions .viz-add-ok {
+  border-color: var(--primary); background: var(--primary); color: #fff;
+}
+.viz-add-actions .viz-add-ok:hover { filter: brightness(1.06); }
+.viz-add-size { margin-left: auto; font-size: 11px; color: var(--fg-muted); }
+.viz-zoom {
+  position: fixed; inset: 0; z-index: 60; background: rgba(0, 0, 0, .55);
+  display: flex; align-items: center; justify-content: center; padding: 3vh 3vw;
+}
+.viz-zoom-inner { display: flex; flex-direction: column; width: 100%; height: 100%; background: var(--background); border-radius: 10px; overflow: hidden; }
+.viz-zoom-bar { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
+.viz-zoom-bar button { margin-left: auto; height: 26px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border); background: transparent; color: var(--fg); cursor: pointer; }
+.viz-zoom-inner .viz-iframe { flex: 1; min-height: 0; }
 .tag-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border: 1px solid var(--border-strong); border-radius: 999px; font-size: 12px; cursor: pointer; background: var(--panel); }
 .tag-chip.on { border-color: var(--link); color: var(--link); background: var(--selected); }
 .tag-chip input { margin: 0; }
+
+/* R27 关联关系面板：默认只占一行（与「元信息」折叠面板同一条规矩），
+   展开后每行一条边，行内直接完成「改类型 / 翻转 / 删除」。 */
+.detail-relations { margin-top: 14px; }
+.relations-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--fg-muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+.relations-toggle:hover { background: var(--hover); color: var(--fg); }
+.relations-count {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--selected);
+  color: var(--link);
+  font-size: 11px;
+  text-align: center;
+}
+.relations-body { margin-top: 8px; }
+.relations-empty { color: var(--fg-muted); font-size: 13px; padding: 4px 2px; }
+.relations-empty code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--hover);
+  font-size: 12px;
+}
+.relations-error {
+  padding: 6px 8px;
+  border: 1px solid var(--danger-border, var(--border-strong));
+  border-radius: 6px;
+  color: var(--danger, #e05252);
+  font-size: 12px;
+}
+.relations-list { list-style: none; margin: 0; padding: 0; }
+.relation-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+.relation-row:hover { background: var(--hover); }
+.relation-type {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+.relation-type.is-prereq { border-color: var(--link); color: var(--link); }
+.relation-type.is-conf { border-color: #d08a2a; color: #d08a2a; }
+.relation-peer { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.relation-link {
+  border: none;
+  background: none;
+  padding: 0;
+  color: var(--link);
+  font-size: 13px;
+  cursor: pointer;
+  text-align: left;
+}
+.relation-link:hover { text-decoration: underline; }
+.relation-dir { flex: none; color: var(--fg-muted); font-size: 11px; }
+.relation-actions { flex: none; display: flex; align-items: center; gap: 2px; }
+.relation-btn { height: 22px; padding: 0 6px; font-size: 11px; }
+.relations-hint {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+
+/* 文献查重 */
+.reference-lookup { margin-top: 14px; }
+.lookup-form { display: flex; align-items: center; gap: 6px; }
+.lookup-input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--fg);
+  font-size: 13px;
+}
+.lookup-input:focus { outline: none; border-color: var(--link); }
+.lookup-result { margin-top: 10px; }
+.lookup-summary { color: var(--fg-muted); font-size: 12px; margin-bottom: 4px; }
+.lookup-hit {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+.lookup-hit:hover { background: var(--hover); }
+.lookup-crumb { color: var(--fg-muted); font-size: 11px; }
+.lookup-matches { list-style: none; margin: 2px 0 0; padding: 0; }
+.lookup-matches code {
+  display: block;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--hover);
+  color: var(--fg-muted);
+  font-size: 11px;
+  word-break: break-all;
+}
 
 /* 历史版本 / 学习路径 / 编辑器已迁至 shadcn 组件；旧类已移除 */
 
@@ -325,6 +577,13 @@ button.link {
 .markdown .pitfall::before { content: '⚠ '; font-weight: 700; }
 
 /* 题目错因/易错点/选项已迁至 QuestionPanel.tsx（Tailwind）；旧 .q-diagnosis/.q-pitfall/.q-option* 已移除 */
+
+/* ---- 提示框内嵌 Markdown（易错点 / 误区预判）----
+   这两处以前是纯文本直接输出，导致正文里的 $...$ 公式不渲染、原样显示。
+   改用 MarkdownView 后需要压掉段落外边距，让它与「⚠ 易错」标签保持同一行流。 */
+.md-inline .markdown { line-height: 1.6; }
+.md-inline .markdown p { margin: 0; }
+.md-inline .markdown p + p { margin-top: .4em; }
 
 /* ---- 挖空闪卡（cloze）---- */
 .markdown-wrap { position: relative; }
@@ -344,3 +603,126 @@ button.link {
 .flip-card:hover { background: var(--panel-hover); border-color: var(--link); }
 .flip-hint { font-size: 13px; color: var(--fg-dim); }
 .flip-prompt { font-size: 16px; font-weight: 600; color: var(--link); }
+/* ---- R15 富文本编辑器（TipTap / ProseMirror）----
+   目标：`.akg-prose` 的视觉与 `.markdown`（阅读态）保持一致，
+   让用户感觉「编辑时」与「阅读时」是同一个文档的两种状态，而不是两个东西。 */
+.akg-prose { line-height: 1.75; min-height: 200px; font-size: 14px; color: var(--fg); }
+.akg-prose > *:first-child { margin-top: 0; }
+.akg-prose > *:last-child { margin-bottom: 0; }
+.akg-prose h1, .akg-prose h2, .akg-prose h3 { margin: 1.2em 0 .5em; line-height: 1.3; font-weight: 600; }
+.akg-prose h1 { font-size: 1.5em; }
+.akg-prose h2 { font-size: 1.3em; }
+.akg-prose h3 { font-size: 1.1em; }
+.akg-prose p { margin: .6em 0; }
+.akg-prose ul, .akg-prose ol { padding-left: 1.6em; margin: .6em 0; }
+.akg-prose ul { list-style: disc; }
+.akg-prose ol { list-style: decimal; }
+.akg-prose li { margin: .25em 0; }
+.akg-prose li > p { margin: .15em 0; }
+.akg-prose blockquote {
+  margin: .8em 0; padding: .2em 1em; color: var(--quote-fg);
+  border-left: 3px solid var(--border-strong); background: var(--panel);
+}
+.akg-prose code {
+  background: var(--code-bg); padding: 1px 5px; border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em;
+}
+.akg-prose pre {
+  background: var(--code-bg); padding: 12px 14px; border-radius: 6px;
+  overflow-x: auto; margin: .8em 0;
+}
+.akg-prose pre code { background: none; padding: 0; color: inherit; }
+.akg-prose table {
+  border-collapse: collapse; margin: .8em 0; width: 100%; table-layout: fixed;
+}
+.akg-prose th, .akg-prose td {
+  border: 1px solid var(--border-strong); padding: 6px 10px; text-align: left;
+  vertical-align: top; position: relative;
+}
+.akg-prose th { background: var(--panel); font-weight: 600; }
+.akg-prose img { max-width: 100%; border-radius: 6px; }
+.akg-prose a { color: var(--link); text-decoration: underline; }
+.akg-prose hr { border: none; border-top: 1px solid var(--border); margin: 1.2em 0; }
+
+/* 任务列表 */
+.akg-prose ul[data-type="taskList"] { list-style: none; padding-left: .2em; }
+.akg-prose ul[data-type="taskList"] li { display: flex; align-items: flex-start; gap: .5em; }
+.akg-prose ul[data-type="taskList"] li > label { flex: 0 0 auto; margin-top: .28em; }
+.akg-prose ul[data-type="taskList"] li > div { flex: 1 1 auto; }
+
+/* 占位符（Placeholder 扩展生成） */
+.akg-prose p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left; height: 0; pointer-events: none; color: var(--fg-dim);
+}
+
+/* 公式：编辑器里的渲染必须与阅读态一致 */
+.akg-math-inline { display: inline-block; vertical-align: baseline; padding: 0 1px; }
+.akg-math-block {
+  display: block; margin: .8em 0; padding: .3em 0;
+  overflow-x: auto; overflow-y: hidden; text-align: center;
+}
+.akg-prose .ProseMirror-selectednode .akg-math-inline,
+.akg-prose .ProseMirror-selectednode.akg-math-block {
+  background: var(--selected); border-radius: 3px; outline: 1px solid var(--link);
+}
+
+/* 挖空：编辑态**直接显示答案**（所见即所得），阅读态才隐藏 */
+.akg-cloze {
+  background: var(--badge-bg); border-radius: 3px; padding: 0 3px;
+  cursor: default; box-decoration-break: clone;
+}
+.akg-cloze.has-hint::after { content: ''; }
+.akg-prose .ProseMirror-selectednode.akg-cloze { outline: 1px solid var(--link); }
+
+/* 公式 / 挖空 的**就地编辑表单**（R22：双击节点进入）
+   为什么不用 window.prompt：prompt 模态遮住正文，改公式时恰恰最需要看上下文；
+   块级公式的 LaTeX 往往多行，单行 prompt 也放不下。 */
+.akg-attr-edit {
+  display: inline-flex; align-items: center; gap: 4px;
+  vertical-align: middle; max-width: 100%;
+}
+.akg-attr-input {
+  min-width: 9rem; max-width: 100%;
+  height: 26px; padding: 0 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 24px;
+  color: var(--fg); background: var(--background);
+  border: 1px solid var(--link); border-radius: 4px; outline: none;
+}
+textarea.akg-attr-input {
+  height: auto; min-height: 48px; line-height: 1.5; padding: 4px 6px; resize: vertical;
+}
+/* 块级公式本身是居中的，编辑表单要靠左，否则输入时光标位置会跳 */
+.akg-math-block .akg-attr-edit { text-align: left; width: 100%; }
+.akg-math-block .akg-attr-input { width: 100%; }
+
+/* 表格被选中单元格 / 列宽拖拽把手 */
+.akg-prose .selectedCell::after {
+  position: absolute; inset: 0; content: ''; pointer-events: none;
+  background: var(--selected); opacity: .45;
+}
+.akg-prose .column-resize-handle {
+  position: absolute; right: -2px; top: 0; bottom: 0; width: 4px;
+  background-color: var(--link); pointer-events: none;
+}
+.akg-prose .tableWrapper { overflow-x: auto; }
+
+/* 光标与选区 */
+.akg-prose .ProseMirror-gapcursor::after { border-top-color: var(--fg); }
+.akg-prose ::selection { background: var(--selected); }
+
+/* ---- R15 阅读界面原地编辑外壳 ----
+   详情页里的编辑器不是「一个表单控件」，而是**正文本身**：
+   - 去掉固定 70vh 高度，让文档随内容自然生长（阅读页要能滚，不是一个内嵌滚动框）；
+   - 边框弱化，只在聚焦时用主色勾勒，避免「页面里套了个输入框」的观感；
+   - 工具栏 sticky 吸附在顶部，长文滚动时仍可随手改格式。 */
+.detail-editor { border-color: transparent; background: transparent; }
+.detail-editor:hover { border-color: var(--border); }
+.detail-editor:focus-within { border-color: var(--primary); background: var(--background); }
+.detail-editor > div:first-child {
+  position: sticky; top: 0; z-index: 5;
+  background: var(--background); backdrop-filter: blur(6px);
+}
+.detail-editor .akg-editor-content { max-height: none; padding: 8px 10px; }
+.detail-editor .akg-prose { min-height: 120px; }

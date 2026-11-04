@@ -11,9 +11,16 @@
   "dependencies": {
     "@atomkgraph/shared": "workspace:*",
     "@huggingface/transformers": "^4.3.0",
+    "@terrastruct/d2": "^0.1.33",
     "better-sqlite3": "^13.0.3",
+    "mermaid": "^12.2.0",
     "drizzle-orm": "^0.45.2",
-    "sqlite-vec": "^0.1.9"
+    "katex": "^0.18.7",
+    "marked": "^18.0.13",
+    "marked-katex-extension": "^5.1.13",
+    "sqlite-vec": "^0.1.9",
+    "undici": "^8.12.3",
+    "unpdf": "^1.9.1"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0"

@@ -295,13 +295,7 @@ export function GraphView({
    * ref（非 state）：烘焙在 rAF 帧内增量进行，不触发 React 重渲染。
    * data 变化（territoryLevels 重建）时整表作废重烘。
    */
-  const bakeRef = useRef<Map<string, {
-    canvas: HTMLCanvasElement
-    field: ElevationField
-    contours: Point[][]
-    /** 烘焙时的世界 bbox（贴图覆盖范围） */
-    bbox: { minX: number; minY: number; maxX: number; maxY: number }
-  }>>(new Map())
+  const bakeRef = useRef<Map<string, BakedTile>>(new Map())
   /** 烘焙预算：每帧最多烘 N 块（增量烘焙，避免首帧卡顿）。 */
   const bakeBudgetRef = useRef(2)
   /** 上一次渲染所用的 territoryLevels（身份变化 = data 变化 = 缓存作废）。 */
@@ -418,12 +412,12 @@ export function GraphView({
           if (pid) withChildren.add(pid)
         }
       }
-      ;(built[i] as { withChildren: Set<string> }).withChildren = withChildren
+      ;(built[i] as { withChildren?: Set<string> }).withChildren = withChildren
     }
     // 最深容器层（R3-b4c）：仍有多成员分区（能继续拆出子块）的最深层级。
     // 更深全是单成员叶子块——树已到底，不能再拆；原子节点揭示的门控挂这层
     // （挂最深叶子层的话，~48 世界单位的叶子块永远够不到揭示门槛）。
-    ;(built as { deepestContainer: number }).deepestContainer = deepestContainerLevel(levels)
+    ;(built as { deepestContainer?: number }).deepestContainer = deepestContainerLevel(levels)
     return built
   }, [displayNodes])
 

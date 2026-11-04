@@ -36,8 +36,8 @@ console.log('[2] 可见矩形 OK ->', (r.maxX - r.minX).toFixed(1))
 
 // ---- 3) 裁剪 ----
 const nodes: GraphNode[] = [
-  { id: 'a', title: 'A', x: 100, y: 100, parentId: null, mastery: 50, difficulty: 3, type: 'fact' },
-  { id: 'b', title: 'B', x: 9999, y: 9999, parentId: null, mastery: 50, difficulty: 3, type: 'fact' },
+  { id: 'a', title: 'A', x: 100, y: 100, parentId: null, mastery: 50, difficulty: 0.6, type: 'fact' },
+  { id: 'b', title: 'B', x: 9999, y: 9999, parentId: null, mastery: 50, difficulty: 0.6, type: 'fact' },
 ]
 const visible = cullNodes(nodes, vp, size)
 assert(visible.length === 1 && visible[0]!.id === 'a', '应只保留视口内节点')
@@ -64,7 +64,7 @@ const many: GraphNode[] = Array.from({ length: 20 }, (_, i) => ({
   y: 10 + i * 2,
   parentId: null,
   mastery: 50,
-  difficulty: 3,
+  difficulty: 0.6,
   type: 'fact',
 }))
 const overviewUnits = clusterNodes(many, 0.1) // 远：强聚合
@@ -82,7 +82,7 @@ console.log('[7] 状态色 OK')
 
 // ---- 8) 数据装配 ----
 const now = new Date().toISOString()
-const k1: Knowledge = { knowledge_id: 'k1', title: 'A', content: '', parent_id: null, tag_ids: [], knowledge_type: 'fact', weight: 1, difficulty: 3, sort_order: 0, review_status: 'default', edit_count: 0, content_hash: '', deleted_at: null, pos_x: 10, pos_y: 20, pos_pinned: false, ease_factor: 2.5, interval_days: 0, last_review_at: null, repetitions: 0, source: 'manual', read_count: 0, last_read_at: null, read_duration_sec: 0, create_time: now, update_time: now }
+const k1: Knowledge = { knowledge_id: 'k1', title: 'A', content: '', parent_id: null, tag_ids: [], knowledge_type: 'fact', weight: 1, difficulty: 0.6, sort_order: 0, review_status: 'default', edit_count: 0, content_hash: '', deleted_at: null, pos_x: 10, pos_y: 20, pos_pinned: false, ease_factor: 2.5, interval_days: 0, last_review_at: null, repetitions: 0, source: 'manual', read_count: 0, last_read_at: null, read_duration_sec: 0, create_time: now, update_time: now }
 const k2: Knowledge = { ...k1, knowledge_id: 'k2', title: 'B', pos_x: 30, pos_y: 40 }
 const rel: Relation = { relation_id: 'r1', source_id: 'k1', target_id: 'k2', relation_type: 'prerequisite', weight: 1, source: 'ai', review_status: 'default', create_time: now }
 const data = buildGraphData([k1, k2], [rel], (id) => (id === 'k1' ? 90 : 30))

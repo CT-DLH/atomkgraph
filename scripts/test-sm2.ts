@@ -67,9 +67,9 @@ async function main() {
   // 场景5：父节点聚合
   console.log('\n===== 场景5：父节点掌握度聚合 =====')
   const children = [
-    { score: 90, weight: 1, difficulty: 2 },
-    { score: 40, weight: 1, difficulty: 3 },
-    { score: 60, weight: 1, difficulty: 1 },
+    { score: 90, weight: 1, difficulty: 0.8 },
+    { score: 40, weight: 1, difficulty: 0.5 },
+    { score: 60, weight: 1, difficulty: 0.2 },
   ]
   const aggNoSelf = aggregateMastery(null, children)
   const aggWithSelf = aggregateMastery(70, children)

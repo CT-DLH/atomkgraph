@@ -23,7 +23,7 @@ console.log('[1] 建表 OK ->', tables.join(', '))
 
 // 2) 创建父节点 + 两个子节点
 const root = repo.create({ title: '操作系统', knowledge_type: 'mechanism', tag_ids: ['cs', 'os'] })
-const childA = repo.create({ title: '进程与线程', parent_id: root.knowledge_id, difficulty: 4 })
+const childA = repo.create({ title: '进程与线程', parent_id: root.knowledge_id, difficulty: 0.3 })
 const childB = repo.create({ title: '虚拟内存', parent_id: root.knowledge_id })
 assert(root.knowledge_id.startsWith('kn_'), 'ID 应带 kn_ 前缀')
 assert(childA.parent_id === root.knowledge_id, 'childA 父节点应指向 root')

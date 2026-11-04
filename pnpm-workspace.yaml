@@ -2,6 +2,16 @@ packages:
   - 'packages/*'
   - 'apps/*'
 
+# TipTap 3.x 的包结构在 pnpm 严格隔离下会解析失败：
+# `@tiptap/extension-table-row` / `-cell` / `-header` 的 peerDependencies 里声明了
+# `@tiptap/extension-table`，但它们本身是**被** extension-table 依赖的 —— 方向相反。
+# pnpm 只在「peer 被直接依赖方声明」时才在 .pnpm 隔离目录里建链接，
+# 于是运行时解析 `@tiptap/extension-table` 会失败（vite build 报 Rollup failed to resolve）。
+# 把 @tiptap/* 提升到根 node_modules 即可解开这个死结。
+# 注意：pnpm 11 起该配置必须写在 pnpm-workspace.yaml，而不是 .npmrc。
+publicHoistPattern:
+  - '*@tiptap/*'
+
 allowBuilds:
   better-sqlite3: true
   esbuild: true

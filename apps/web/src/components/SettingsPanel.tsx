@@ -1,7 +1,10 @@
-// 设置页：embedding 后端选择、召回通道开关、判定层开关。
+// 设置页：外观（主题 / 语言）、embedding 后端选择、召回通道开关、判定层开关。
 //
 // 设计取向：默认值必须能开箱可用（在线 API + 全通道开启 + 判定开启），
 // 但每一项都可单独关闭 —— 尤其「本地 embedding」，是给不想依赖外部 API 的场景用的。
+//
+// R19：主题与语言从侧栏头部**收进这里** —— 它们是「设置一次就不动」的偏好，
+// 不该占据每屏都在的工具栏位置（侧栏头部只留折叠按钮）。
 
 import { useCallback, useEffect, useState } from 'react'
 import {
@@ -11,6 +14,16 @@ import {
   type RecallChannelName,
 } from '../api.js'
 import { Button } from './ui/button.js'
+import { cn } from '../lib/utils.js'
+import type { Theme } from '../theme.js'
+import type { Lang } from '../i18n.js'
+
+export interface SettingsPanelProps {
+  theme: Theme
+  setTheme: (t: Theme) => void
+  lang: Lang
+  setLang: (l: Lang) => void
+}
 
 const BACKENDS: Array<{ id: EmbedBackend; label: string; hint: string }> = [
   { id: 'online', label: '在线 API', hint: 'dashscope / openai / nvidia，需要 API key' },
@@ -34,12 +47,23 @@ const ACTIONS: Record<string, string> = {
   relate: '新建并建立关联',
 }
 
-export function SettingsPanel() {
+/** 侧边对话模型可选服务商（均为 OpenAI 兼容接口，与 core 的 LLMConfig 对齐）。 */
+const CHAT_PROVIDERS: Array<{ id: string; label: string }> = [
+  { id: 'nvidia', label: 'nvidia' },
+  { id: 'openai', label: 'openai' },
+  { id: 'dashscope', label: 'dashscope（通义）' },
+  { id: 'deepseek', label: 'deepseek' },
+  { id: 'anthropic', label: 'anthropic' },
+  { id: 'mock', label: 'mock（占位）' },
+]
+
+export function SettingsPanel({ theme, setTheme, lang, setLang }: SettingsPanelProps) {
   const [s, setS] = useState<PublicSettings | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [msg, setMsg] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [apiKey, setApiKey] = useState('')
+  const [chatApiKey, setChatApiKey] = useState('')
   const [probe, setProbe] = useState<{
     backend: string
     ok: boolean
@@ -61,13 +85,16 @@ export function SettingsPanel() {
     void load()
   }, [load])
 
-  const patch = async (p: Parameters<typeof api.updateSettings>[0]): Promise<void> => {
+  const patch = async (
+    p: Parameters<typeof api.updateSettings>[0],
+    note?: string,
+  ): Promise<void> => {
     setBusy(true)
     setMsg(null)
     try {
       const r = await api.updateSettings(p)
       setS(r.settings)
-      setMsg(`已应用 —— 当前后端：${r.backend}`)
+      setMsg(note ?? `已应用 —— 当前后端：${r.backend}`)
     } catch (e) {
       setErr((e as Error).message)
     } finally {
@@ -87,6 +114,18 @@ export function SettingsPanel() {
     }
     if (apiKey) body.apiKey = apiKey
     void patch({ embedding: body as never }).then(() => setApiKey(''))
+  }
+
+  // 侧边对话模型：provider / model / baseUrl / apiKey，改完下一轮对话即生效。
+  const saveChat = (): void => {
+    if (!s) return
+    const chat: { provider: string; model: string; baseUrl: string; apiKey?: string } = {
+      provider: s.chat.provider,
+      model: s.chat.model,
+      baseUrl: s.chat.baseUrl,
+    }
+    if (chatApiKey) chat.apiKey = chatApiKey
+    void patch({ chat }, '对话模型已保存').then(() => setChatApiKey(''))
   }
 
   const runProbe = async (): Promise<void> => {
@@ -114,8 +153,72 @@ export function SettingsPanel() {
     }
   }
 
+  // R19：外观偏好（纯本机设置，不依赖后端）—— 放在早返回之前，
+  // 这样即使后端设置加载失败，用户仍能改主题 / 语言。
+  const appearance = (
+    <section className="space-y-3" data-settings-appearance>
+      <div>
+        <h3 className="text-sm font-medium">外观</h3>
+        <p className="text-xs text-muted-foreground">
+          主题与界面语言，存在本机浏览器，不影响知识数据。
+        </p>
+      </div>
+      <div className="flex flex-wrap gap-8">
+        <div className="text-xs">
+          <div className="mb-1.5 text-muted-foreground">主题</div>
+          <div className="flex gap-2">
+            {(['light', 'dark'] as Theme[]).map((th) => (
+              <button
+                key={th}
+                type="button"
+                data-theme-option={th}
+                onClick={() => setTheme(th)}
+                className={cn(
+                  'rounded-md border px-3 py-1.5 text-sm transition-colors',
+                  theme === th ? 'border-ring bg-accent' : 'border-border hover:bg-accent/50',
+                )}
+              >
+                {th === 'light' ? '☀ 浅色' : '🌙 暗黑'}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="text-xs">
+          <div className="mb-1.5 text-muted-foreground">界面语言</div>
+          <div className="flex gap-2">
+            {(
+              [
+                ['zh', '中文'],
+                ['en', 'English'],
+              ] as Array<[Lang, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                data-lang-option={id}
+                onClick={() => setLang(id)}
+                className={cn(
+                  'rounded-md border px-3 py-1.5 text-sm transition-colors',
+                  lang === id ? 'border-ring bg-accent' : 'border-border hover:bg-accent/50',
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    </section>
+  )
+
   if (!s) {
-    return <div className="p-6 text-sm text-muted-foreground">{err ?? '加载设置中…'}</div>
+    return (
+      <div className="space-y-8 p-6">
+        <h2 className="text-base font-medium">设置</h2>
+        {appearance}
+        <div className="text-sm text-muted-foreground">{err ?? '加载设置中…'}</div>
+      </div>
+    )
   }
 
   const e = s.embedding
@@ -132,6 +235,77 @@ export function SettingsPanel() {
 
       {err && <div className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{err}</div>}
       {msg && <div className="rounded-md bg-secondary px-3 py-2 text-sm">{msg}</div>}
+
+      {appearance}
+
+      <section className="space-y-3">
+        <div>
+          <h3 className="text-sm font-medium">侧边对话模型</h3>
+          <p className="text-xs text-muted-foreground">
+            右侧「知识助手」用的模型，需要支持视觉（可直接发图）。baseUrl 留空用服务商默认地址，
+            API Key 留空回退到该服务商的 .env。改完下一轮对话即生效。
+          </p>
+        </div>
+        <div className="space-y-2 rounded-lg border border-border p-3">
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="text-xs">
+              <div className="mb-1 text-muted-foreground">服务商</div>
+              <select
+                className="rounded-md border border-border bg-background px-2 py-1 text-sm"
+                value={s.chat.provider}
+                onChange={(ev) => setS({ ...s, chat: { ...s.chat, provider: ev.target.value } })}
+              >
+                {CHAT_PROVIDERS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex-1 text-xs">
+              <div className="mb-1 text-muted-foreground">模型</div>
+              <input
+                className="w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+                placeholder="如 z-ai/glm-5.3-flash"
+                value={s.chat.model}
+                onChange={(ev) => setS({ ...s, chat: { ...s.chat, model: ev.target.value } })}
+              />
+            </label>
+          </div>
+          <label className="block text-xs">
+            <div className="mb-1 text-muted-foreground">
+              Base URL
+              <span className="ml-2 text-muted-foreground/70">留空 = 服务商默认地址</span>
+            </div>
+            <input
+              className="w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+              placeholder="如 https://integrate.api.nvidia.com/v1"
+              value={s.chat.baseUrl}
+              onChange={(ev) => setS({ ...s, chat: { ...s.chat, baseUrl: ev.target.value } })}
+            />
+          </label>
+          <label className="block text-xs">
+            <div className="mb-1 text-muted-foreground">
+              API Key
+              {s.chat.hasApiKey && (
+                <span className="ml-2 text-foreground">
+                  已配置{s.chat.apiKeyFromEnv ? '（来自 .env）' : ''}
+                </span>
+              )}
+            </div>
+            <input
+              type="password"
+              className="w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+              placeholder={s.chat.hasApiKey ? '留空则不修改' : '粘贴 API key'}
+              value={chatApiKey}
+              onChange={(ev) => setChatApiKey(ev.target.value)}
+            />
+          </label>
+          <Button size="sm" variant="outline" onClick={saveChat} disabled={busy}>
+            保存
+          </Button>
+        </div>
+      </section>
 
       <section className="space-y-3">
         <div>

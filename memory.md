@@ -333,3 +333,76 @@ R6 分两子任务完成：
 **踩坑记录**：
 - 一次 `Edit` 误把 `routes.ts` 的 `POST /api/relations` 整个 handler 连带替换掉（我的 old_string 恰好跨过了它），及时发现并在同一次编辑里补回。**教训：改 `routes.ts` 这种长文件时，old_string 只取目标块，不要把相邻路由当上下文一起圈进去**
 - `test-partition.ts` 里 `N(id, parentId, x, y, title?)` 是 5 参签名，环状 fixture 写成了 2 参 → TS2554
+
+---
+
+## 三.9、R59 侧边对话工具面对齐 MCP（2026-11-03）
+
+> 需求见 `docs/13-功能需求.md` R59 节。
+
+**根因**：R50 把 MCP 的 63 个「一动作一工具」合并成 12 个 action 派发工具后**只有 MCP 拿到了合并结果**；`packages/core/src/services/chat-service.ts` 里仍写着自造 8 个扁平工具（`knowledge_tree` / `knowledge_detail` / `knowledge_neighborhood` / `search_knowledge` / `create_knowledge` / `update_knowledge` / `create_question` / `create_relation`）——名字对不上还算轻的，**参数悄悄缺失**才是要害：R25/R26/R29/R53 陆续加的 `references` / `content_file` / `sub_questions` / `visualizations` / `visualization_file`，chat 侧那份定义里一个都没有，模型想传也无从传起，且**没有任何机制会报错**。
+
+**做法：单一工具目录 + 注入传输层**
+
+- **新增 `packages/shared/src/agent/`**（`types.ts` 契约 + `api.ts` HTTP 方法清单 + `catalog.ts` 目录 + `index.ts`）：`createToolCatalog(api)` 装配 12 个对外工具；`createApi(transport)` 的传输层由调用方注入（`ApiTransport = (method, path, body?) => Promise<{status, body}>`）。`ToolDef = { name, description, inputSchema, write?, handler }`。
+- **`packages/shared/package.json`** 加子路径导出 `./agent` → `./src/agent/index.ts`（**Node-only**：根 `src/index.ts` 必须保持浏览器安全，所以不做进根导出）。
+- **MCP 侧**注入 `fetch` 传输（`apps/mcp/src/client.ts`，连 `127.0.0.1:3939`）；`apps/mcp/src/server.ts` 从 **2265 行缩到 68 行**，只留 MCP 协议注册；`LEGACY_TOOLS` / `TOOLS` 仍导出供既有 `verify-*.mjs` 用。
+- **侧边对话侧**注入 Fastify `app.inject` 传输（`apps/server/src/routes.ts`）——**直接打本进程同一套路由**，免去自连端口（端口被占 / 反代 / HTTPS 都能踩坑），且校验 / 历史版本 / `md_check` / 向量索引与手工录入走同一条路径。响应体自己 `JSON.parse`（inject 返回裸字符串，非 JSON 包成 `{error}` 交给 `ApiError`）。
+- **`chat-service.ts`**：删掉 `AGENT_TOOLS` 与 8 个扁平工具及其 helpers；工具来自 `createToolCatalog(deps.api).tools`，`listTools()` 返回 `ToolDef[]`，`execTool()` 按名查目录；`AGENT_SYSTEM_PROMPT` 改写为按 action 说明（读结构 `akg_knowledge_query` 的 tree/detail、写 `akg_knowledge` 的 create/update）。
+- **`ToolDef.write?: boolean`** + 11 个合并工具标 `write: true`；`/api/chat/tools` 直出 `name/description/write`；`ChatPanel` 的工具卡据此渲染「写操作」琥珀色角标。
+
+**新增验证 `apps/mcp/verify-agent-parity.mjs`（26/26）**：三方（HTTP `/api/chat/tools` / `ChatService.listTools()` / MCP `TOOLS`）名称+顺序、`description` 逐字、`inputSchema` 深比较、`write` 标记、action enum 与未知 action 报错、静态检查（chat-service 无第二份工具定义 / 经 `createToolCatalog` / 从 `@atomkgraph/shared/agent` 导入）、`api.ts` 71 个调用点对 `routes.ts` 106 条路由的路径 parity，以及 `[8]` 段**执行链路**——把 `app.inject` 传输接到同一份目录上真跑建点 / 读树 / detail 回全文 + `md_check` / 建题 / 建关系 / 404 透传 `ApiError(404)` / 未知 action 报错。
+
+**踩坑**：
+
+- 生成器切 `api.ts` 时把老的 BASE-based `request()` 也带上，文件里同时存在两套请求实现 → 在 `typeDecls` 里剥掉并加自检断言。
+- `createApi` 标 `: Api` 返回类型而 `Api = ReturnType<typeof createApi>` → `TS2577` / `TS2456` 循环引用，**去掉返回类型注解**即可。
+- parity 路径检查器的假阴性：`api.ts` 路径里有 `` `/api/questions${qs.length ? `?a=${x}` : ''}` `` 这种**嵌套模板串**，正则啃不动 → 手写花括号配平扫描器（跳过字符串与嵌套模板，整体换占位符）。
+- `[5c]` 断言口径写错：62 个 action **去重后动作名只有 41 个**（`create` 同时用于知识 / 标签 / 题 / 关系 / 草稿），断言应是「动作总数 62」。
+- `[8e]` 起初写 `detail.content`——实际返回结构是 `detail.knowledge.content`（路由层层包了一层）；`[8h]` 起初断言错误消息含 `404`，实际 `ApiError` 的 message 只带后端原文，**status 在 `err.status`**，断言改为 `err instanceof ApiError && err.status === 404`。
+
+**验证**：`verify-agent-parity.mjs` **26/26**、`verify-protocol.mjs` **16/16**、`test-mcp.ts` 全通过、`verify-r1/r26/r27/r28/r29/question/references/field-ops/move-batch/neighborhood` 全绿、`tsc -p apps/{web,server,mcp,cli}/tsconfig.json --noEmit` 四包全 0。
+
+> 已知噪音：`verify-feed-api.mjs` 断言全绿（6/6）但退出码 `-1073740791`——Node 24 在 Windows 上 libuv 关闭句柄的既有崩溃，与 R59 无关。
+> 根级 `npx tsc -b` 仅剩一条**既有**失败：`scripts/test-filter.ts(1,45) TS2307`（引用了不存在的 `../src/mcp/lib/storage`，未跟踪的遗留脚本）。
+
+## 三.10、R60 可视化判定流水线（2026-11-04）
+
+> 需求见 `docs/13-功能需求.md` R60 节；实现细节见 `docs/15-内容录入流水线.md` 第三十二章。
+
+**要治的病是「静默多产」**（前三十一章的病基本是静默丢失，这一章反过来）：把「给知识点做可视化」交给模型，它几乎必然退化成「每个都做」，产出「把正文分段塞进 `<p>`/`<li>`」的**假可视化**——语法合法、语义沾边，在详情页里和正文没有任何区别。它比「没有可视化」更糟：占了位置、拉长了页面、让人以为「这里有个能交互的东西」。
+
+**核心不是「怎么生成 HTML」，是「怎么在生成之前拦下来」。**
+
+**两次独立调用，判定在前**：
+- 判定只输出 `{worth, kind, reason, plan}` 的 JSON，**输出契约里没有 HTML 的位置**。实测合成一次（「判断并生成」）时 8 个节点产出 8 份、其中 5 份假可视化——成本沉没：模型写 HTML 的过程中已经投入预算，它会倾向「既然都写了就算值得」。
+- 生成只在 `worth=true` 时被调用，输出**裸 HTML + 注释头**（`<!--TITLE:…-->` / `<!--DESC:…-->` / `<!--HEIGHT: n-->`）而**不是 JSON**：5~40KB 的 HTML 塞进 JSON 要多转义一层，转义错误率随体积线性上升（`json-repair.ts` 那堆补丁全是为这个坑写的）。`parseVizArtifact()` 只做「剥围栏 → 读注释头 → 从第一个 `<!DOCTYPE`/`<html`/`<svg`/`<canvas` 截到最后一个 `</html>`」。
+
+**硬审核是唯一闸门**（模型说「我做了交互演示」是最不可信的自述）。`auditHtml()` 顺序：空 → 无交互（`VIZ_NO_INTERACTION`）→ 外链（`VIZ_EXTERNAL_REF`）→ 超 256KB（`VIZ_TOO_LARGE`）。
+- **「无交互」必须排在「外链」之前**：假可视化通常也没有外链，先判外链会把它放过去。
+- 超 256KB 不能省：写入层 `normalizeVisualizations()` 对超限项是**静默丢弃**的，不先拦就变成「日志说生成成功、库里什么都没有」。
+- 外链唯一豁免：内联 SVG 的 `xmlns="http://www.w3.org/2000/svg"`（少了它部分浏览器不渲染 SVG，而它长得完全像外链）。
+- **截断（`finish_reason=length`）要单独拦**：半份 HTML 里 `<script>` 与 `</html>` 往往都已出现，审核两条判据都满足 → 落库后表现为「某个按钮点了没反应」，而「本来没这个按钮」和「按钮坏了」长得一模一样。
+
+**提示词被实测打脸两次**：第一版开头写「你的任务**不是**尽可能多做，而是筛掉不该做的——绝大多数知识点都不需要交互 HTML」。8 个体系结构节点只留 1 个：「存储器分Bank设计」（正文给了 4 个可调量 + 1330 bank 算式，典型 `parameter`）被判「纯数值计算」，「两级存储层次性能参数」（AMAT 公式）被判「纯代数推导」。这不是筛得准，是把**「有参数可调」和「有一堆数字」混为一谈**；开头那句倾向把模型推向「能不做就不做」，然后它给所有东西找借口。**判据写得越像口号，模型越会拿它当免责声明。**
+改法：① 开头改「按判据**如实**判断。能就判 true」+「不要为了省事一律判 false」；② 每条「不该做」标**反例边界**（「纯符号推导」后紧跟「只把公式排版出来确实不值得，但公式里『某量变→结果变』是可交互的」）；③ 加**五步判断顺序**（量变 → 过程 → 结构 → 可对比 → 都不是才 false），把判 true 变成走完清单的结果。校准后同批 **3 值得 / 5 跳过**，5 条 reason 都准确指名类别。
+
+**「判不出来」必须当「不值得」**：`parseVizVerdict()` 宽容 `worth` 写法（`true`/`"true"`/`1`/`"是"`）与围栏夹带，但**缺省一律 `false`**。「判不出来就做」会让整条流水线退化成「全都做」；宁可漏掉一个还能手工补（R58），也不要在库里堆假可视化。
+
+**模型配置必须单独一套 `LLM_VIZ_*`**（`loadVisualizeConfig()`，不回退 CHAT，默认 `nvidia/nemotron-3.5-bolt-e4b`）：
+- 最初复用 CHAT（`minimax-m3.1-flash`）。**11-03 深夜还是好的，11-04 凌晨已退化到「1 token 请求挂 1696 秒才报错」**——8 节点批量跑全军覆没在 `请求超过 180000ms 没有响应` 上。
+- 换 `nemotron-3.5-bolt-e4b`：判定 8 节点 **22 秒**，生成 5~9KB 交互 HTML **约 1 分钟**，`reasoning=0`。
+- **生成必须用非推理模型**（同一坑的第三次复发，前两次在 R30 拆解阶段）：推理模型把正文写进 `reasoning_content`、`message.content` 交**空串**，而 `finish_reason` 仍是 `stop`（不是 `length`）——**任何按截断判断的逻辑都看不见**。表现为整批随机掉一个节点、报「判定返回的不是合法 JSON：(空)」，单跑同一个节点又是好的。兜底：判定正文为空时**加大预算重试一次**（1024 → 4096），多花的是思维链的钱。
+- 生成超时必须显式给（`GEN_TIMEOUT_MS = 600_000`）：默认 180s 是给「抽题/挂知识点」这类短输出定的，写 40KB HTML 必然被掐断，而掐断后重试仍是 180s → 这个功能在默认配置下压根跑不起来。
+
+**落库**：`visualization_upsert` 单条追加，**不用 `visualizations` 整组替换**（会抹平别人/上一轮做的）。已断言：已有且无 `--force` → `existing` 不覆盖不追加；`--force` 是**追加**（库里 2 条、id `viz-1,viz-2`）；落库**不动正文 `content_hash`**。
+
+**实测落库**（真实库）：寄存器换名消除WAR/WAW **9.4KB**(algorithm)、存储器分Bank设计 **5.8KB**(parameter，滑块默认值就取正文的 32 处理器 / 4 load + 2 store / 2.167ns，实时算出 1330)、乱序执行与流水线改造 **7.2KB**(structure)。
+**已知误判**：「两级存储层次性能参数」仍归到「纯符号推导」。修它要**加具体反例，不能放宽判据**——放宽会让整条流水线退回「全都做」。
+
+**工具与验证**：
+- `npx tsx scripts/viz-ingest.ts --filter <标题> --judge-only`（先只判，几十秒）/ 默认 dry-run / `--apply` / `--force` / `--retries` / `--out`。
+- `scripts/test-visualize.ts` **53/53**（离线单测，模型替身）：判定解析 11 / 硬审核 16 / 编排落库 26。
+- `scripts/verify-viz-pipeline.mjs` **53/53**（在线端到端，真打模型真写库；`--skip-generate` 只验判定约 30s）。两者分工刻意：前者验逻辑分支可进 CI，后者验「配置和模型现在还活着」——模型可用性是动态的。
+- 关键断言（一旦退化成全都做必须红）：`[C2]` 判定 false 时**生成调用次数为 0**、`[E4]` 被拒产物**一字节不落库**、`[E12]/[E13]` 截断产物被拒、`[A5]` 缺 `worth` → 不值得、`[D7]/[D8]` 已有则跳过（dry-run 也不越过）。
+- `tsc -p apps/{web,server,mcp,cli}/tsconfig.json --noEmit` 四包全 0。

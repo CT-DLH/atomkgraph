@@ -183,9 +183,15 @@ export class CommentService {
     const q = this.questions.findById(targetId)
     if (!q) return null
     const opts = q.options.length > 0 ? `\n选项：\n${q.options.join('\n')}` : ''
-    const analysis = q.analysis ? `\n\n【解析】\n${q.analysis}` : ''
+    // 一题多解：把每条解析都喂进去，模拟学生才能针对不同解法分别挑刺
+    const blocks =
+      q.analyses.length > 0 ? q.analyses : q.analysis ? [{ title: '', content: q.analysis }] : []
+    const analysis = blocks.length
+      ? '\n\n【解析】\n' +
+        blocks.map((b) => (b.title ? `### ${b.title}\n${b.content}` : b.content)).join('\n\n')
+      : ''
     return {
-      title: q.content.slice(0, 40),
+      title: q.summary || q.content.slice(0, 40),
       content: `${q.content}${opts}${analysis}`,
       materialKind: '习题（含解析）',
       context: q.pitfall ? `易错点：${q.pitfall}` : undefined,

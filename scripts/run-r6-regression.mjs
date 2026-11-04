@@ -23,6 +23,10 @@ const tests = [
   'test-territory.ts',
   // R3-b3 语义噪声地形（树布局 + 有机领土）
   'test-terrain.ts',
+  // R18 字段级操作（标签增删 / 正文局部编辑 / 类型枚举 / 排序锚点）
+  'test-field-ops.ts',
+  // R19 题目概述 + 一题多解（含题干兜底截断）
+  'test-question-ops.ts',
 ]
 
 let failed = 0

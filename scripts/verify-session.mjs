@@ -15,9 +15,15 @@ if (!CHROME) {
   process.exit(1)
 }
 
-const NODE = 'kn_3068b51052bf4f8b' // 麦克劳林展开（第 3 层，默认折叠）
 const TITLE = '麦克劳林展开'
-const BASE = 'http://localhost:5173/'
+const BASE = process.env.AKG_WEB ?? 'http://localhost:5173/'
+// 按标题解析 id，不要硬编码：这个知识点历史上被重建过（重建会换 id），
+// 硬编码的 id 一旦过期，[2][6] 两步会莫名其妙失败，看起来像产品回归实则是夹具过期。
+const API = process.env.AKG_API ?? 'http://127.0.0.1:3939'
+const allKnowledge = await (await fetch(`${API}/api/knowledge`)).json().catch(() => [])
+const NODE =
+  (Array.isArray(allKnowledge) ? allKnowledge.find((k) => k.title === TITLE) : null)
+    ?.knowledge_id ?? ''
 
 const log = (...a) => console.log(...a)
 let pass = 0

@@ -31,10 +31,12 @@ assert(gradeAnswer('multiple', 'A,B', 'A,C').correct === false, 'multiple 不等
 assert(gradeAnswer('short', '略', '任意').autoGradable === false, 'short 不可自动判分')
 console.log('[2] gradeAnswer OK')
 
-assert(toSm2Grade(true, 5) === 5, '难题答对→5')
-assert(toSm2Grade(true, 2) === 4, '简单答对→4')
-assert(toSm2Grade(false, 3) === 1, '答错→1')
-assert(toSm2Grade(null, 3) === null, '不可判分→null')
+// R22：difficulty 是 0-1 的得分期望比例，越小越难。
+// 难题（0.2，得分期望低）答对 → 给满级 5；送分题（0.9）答对 → 4。
+assert(toSm2Grade(true, 0.2) === 5, '难题答对→5')
+assert(toSm2Grade(true, 0.9) === 4, '简单答对→4')
+assert(toSm2Grade(false, 0.5) === 1, '答错→1')
+assert(toSm2Grade(null, 0.5) === null, '不可判分→null')
 console.log('[3] toSm2Grade OK')
 
 // ---- 2) QuizService 编排 ----
@@ -43,7 +45,7 @@ const qrepo = new QuestionRepository(db)
 const quiz = new QuizService(db)
 
 const k = ks.create({ title: '操作系统', knowledge_type: 'mechanism' })
-const q1 = qrepo.create({ content: '进程和线程的区别？', type: 'single', answer: 'A', relate_knowledge_ids: [k.knowledge_id], difficulty: 3 })
+const q1 = qrepo.create({ content: '进程和线程的区别？', type: 'single', answer: 'A', relate_knowledge_ids: [k.knowledge_id], difficulty: 0.7 })
 const q2 = qrepo.create({ content: '进程有哪三种状态？', type: 'multiple', answer: 'A,B,C', relate_knowledge_ids: [k.knowledge_id] })
 const q3 = qrepo.create({ content: '操作系统是硬件管理软件。', type: 'judge', answer: '正确', relate_knowledge_ids: [k.knowledge_id] })
 

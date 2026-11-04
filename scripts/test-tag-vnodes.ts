@@ -12,7 +12,7 @@ function assert(c: boolean, m: string) {
 // 构造两个子树各一个「中值定理」知识点，共享 #中值定理 标签
 const K = (id: string, title: string, x: number, y: number, mastery: number, tagIds: string[]): Knowledge => ({
   knowledge_id: id, title, content: '', parent_id: null, tag_ids: tagIds,
-  knowledge_type: 'derivation', weight: 1, difficulty: 3, sort_order: 0,
+  knowledge_type: 'derivation', weight: 1, difficulty: 0.6, sort_order: 0,
   review_status: 'default', edit_count: 0, content_hash: '', deleted_at: null,
   pos_x: x, pos_y: y, pos_pinned: false, ease_factor: 2.5, interval_days: 0,
   last_review_at: null, repetitions: 0, source: 'manual',
@@ -34,7 +34,7 @@ const base: GraphData = {
   nodes: knowledge.map(k => ({
     id: k.knowledge_id, title: k.title, x: k.pos_x, y: k.pos_y,
     parentId: null, mastery: k.weight * 0 + (k.knowledge_id === 'k1' ? 80 : k.knowledge_id === 'k2' ? 60 : k.knowledge_id === 'k3' ? 100 : 40),
-    difficulty: 3, type: 'derivation',
+    difficulty: 0.6, type: 'derivation',
   })),
   edges: [],
 }
