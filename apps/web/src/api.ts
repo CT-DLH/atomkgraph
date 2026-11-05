@@ -2,6 +2,7 @@
 
 import type {
   Knowledge,
+  KnowledgeNavNode,
   Tag,
   Draft,
   DraftProcessResult,
@@ -208,6 +209,16 @@ const json = (method: string, body: unknown): RequestInit => ({
 export const api = {
   tree: (rootId?: string) =>
     req<TreeNode[]>(`/api/knowledge/tree${rootId ? `?rootId=${encodeURIComponent(rootId)}` : ''}`),
+  /**
+   * 导航版树（`?slim=1`）：侧栏 / 路径查找 / 父节点候选用，节点里没有正文。
+   *
+   * 拿它当详情用会把正文编辑器打空（`selected.content` 变 undefined），
+   * 字段与后果见 shared 的 `KnowledgeNav` 注释；正文一律再走 `detail(id)`。
+   */
+  treeNav: (rootId?: string) =>
+    req<KnowledgeNavNode[]>(
+      `/api/knowledge/tree?slim=1${rootId ? `&rootId=${encodeURIComponent(rootId)}` : ''}`,
+    ),
   create: (payload: {
     title: string
     parent_id?: string | null

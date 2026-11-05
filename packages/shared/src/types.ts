@@ -114,6 +114,38 @@ export interface Knowledge {
   update_time: string
 }
 
+/**
+ * 导航用的知识点骨架：`Knowledge` 去掉一切**大字段**，只留树渲染需要的东西。
+ *
+ * 为什么必须有它：`/api/knowledge/tree` 原先返回完整实体，实测 995 节点 = **2023KB**，
+ * 其中 `content` 占 1281KB（80.2%）、`viz` 占 83KB。而侧栏 / 路径查找 / 父节点候选
+ * 这三个消费方只用 `knowledge_id` + `title`（侧栏多一个 `edit_count` 判「新建未编辑」）。
+ * 瘦身后同一份结构约 162KB（1/12），首屏总下载从 4146KB 降到约 1MB。
+ *
+ * ⚠️ 骨架**不能**当详情用，也不能进任何写入路径——正文编辑器是「失焦即保存」，
+ * 判据是 `md === selected.content`（见 `apps/web/src/App.tsx` 的 `saveContent`）；
+ * 骨架的 `content` 是 `undefined`，一次失焦就会把 `''` 存进去**覆盖真实正文**。
+ * 所以侧栏点节点必须先 `GET /api/knowledge/:id` 拿到完整实体再 `setSelected`。
+ * 这也是本类型刻意不复用 `Partial<Knowledge>` 的原因：要的是「结构上就装不下正文」。
+ */
+export interface KnowledgeNav {
+  knowledge_id: string
+  title: string
+  parent_id: string | null
+  knowledge_type: KnowledgeType
+  sort_order: number
+  /** R10 未归档暂存点（顶层 `parent_id === null` 且本字段为真 = 孤立点，不是根） */
+  is_orphan?: boolean
+  /** 人工编辑次数（侧栏用 `=== 0` 标「新建未编辑」） */
+  edit_count: number
+}
+
+/** 导航树的节点形状，与 core 的 `KnowledgeTreeNode` 同构，供前后端共用。 */
+export interface KnowledgeNavNode {
+  knowledge: KnowledgeNav
+  children: KnowledgeNavNode[]
+}
+
 /** 掌握度（派生值，不存储） */
 export interface Mastery {
   score: number

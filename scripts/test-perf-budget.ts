@@ -22,6 +22,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { openDatabase, type DB } from '../packages/core/src/db/connection.js'
 import { QuestionQueryService } from '../packages/core/src/services/question-query-service.js'
+import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
 import { QUESTION_DEPTH_CTE_SQL, QUESTION_DOMAIN_CTE_SQL, knowledgeSubtreeCteSql } from '../packages/shared/src/question-order.js'
 
 let pass = 0
@@ -83,6 +84,18 @@ function assertBudget(tag: string, m: ReturnType<typeof measure>, b: Budget): vo
     `${m.scopedQuery.toFixed(1)}ms`,
   )
   assert(m.groups <= b.groups, `${tag} groupsByKnowledge ≤ ${b.groups}ms`, `${m.groups.toFixed(1)}ms`)
+  const kb = (n: number) => `${(n / 1024).toFixed(0)}KB`
+  assert(
+    m.treeNavBytes <= b.treeBytes,
+    `${tag} 侧栏导航树 ≤ ${Math.round(b.treeBytes / 1024)}KB`,
+    kb(m.treeNavBytes),
+  )
+  // 瘦身必须真的瘦：导航版若超过完整版的 1/4，说明正文之类的大字段又漏回来了
+  assert(
+    m.treeNavBytes * 4 < m.treeFullBytes,
+    `${tag} 导航树 < 完整树的 1/4（大字段没漏回侧栏）`,
+    `${kb(m.treeNavBytes)} vs ${kb(m.treeFullBytes)}`,
+  )
   for (const [name, plan] of Object.entries(m.plans)) {
     const step = recursiveStepOf(plan)
     assert(!step.includes('idx_knowledge_deleted'), `${tag} ${name} 递归步未被 idx_knowledge_deleted 勾走`, step)
@@ -176,14 +189,18 @@ interface Budget {
   depthCte: number
   queryOne: number
   groups: number
+  /** 侧栏导航树（`?slim=1`）的 JSON 字节上限 */
+  treeBytes: number
 }
 
-const BUDGET_1x: Budget = { depthCte: 10, queryOne: 80, groups: 100 }
+const BUDGET_1x: Budget = { depthCte: 10, queryOne: 80, groups: 100, treeBytes: 250 * 1024 }
 // 10× 数据：线性放大的容忍上限取 8×（留 20% 余量给缓存效应），O(n²) 会慢 100× 必然红
 const BUDGET_10x: Budget = {
   depthCte: BUDGET_1x.depthCte * 8,
   queryOne: BUDGET_1x.queryOne * 8,
   groups: BUDGET_1x.groups * 8,
+  // 树的字节数本来就是节点数的线性函数，10× 数据允许它长到 8×
+  treeBytes: BUDGET_1x.treeBytes * 8,
 }
 
 function measure(db: DB) {
@@ -199,6 +216,11 @@ function measure(db: DB) {
     depth: medianMs(() => db.prepare(depthSql).get()),
     up: medianMs(() => db.prepare(upSql).get()),
     sub: medianMs(() => db.prepare(subSql).get(rootId)),
+    // 侧栏导航树的响应体大小（JSON.stringify 是 HTTP 载荷的忠实代理：
+    // 同一条 treeNav() 结果，Fastify 序列化出来的就是这个字节数量级）。
+    treeNavBytes: Buffer.byteLength(JSON.stringify(new KnowledgeService(db).treeNav()), 'utf8'),
+    // 完整树（默认路径）留作对照：瘦身端点如果哪天又开始夹带正文，这个比值会告。
+    treeFullBytes: Buffer.byteLength(JSON.stringify(new KnowledgeService(db).tree()), 'utf8'),
     queryOne: medianMs(() => svc.query({ limit: 1 })),
     // 侧栏点节点 = 带范围的列表首页。范围条件是一段 `EXISTS(... IN (子树 CTE))`，
     // 与「全部」那条路径的计划完全不同，必须单独量——否则「点树节点变慢」这类
@@ -219,7 +241,8 @@ function report(tag: string, m: ReturnType<typeof measure>): void {
   console.log(
     `[${tag}] depth=${m.depth.toFixed(1)} up=${m.up.toFixed(1)} sub=${m.sub.toFixed(2)} ` +
       `query(1)=${m.queryOne.toFixed(1)} query范围内(1)=${m.scopedQuery.toFixed(1)} ` +
-      `query(50)=${m.queryPage.toFixed(1)} groups=${m.groups.toFixed(1)} facets=${m.facets.toFixed(1)}`,
+      `query(50)=${m.queryPage.toFixed(1)} groups=${m.groups.toFixed(1)} facets=${m.facets.toFixed(1)} ` +
+      `导航树=${(m.treeNavBytes / 1024).toFixed(0)}KB(完整 ${(m.treeFullBytes / 1024).toFixed(0)}KB)`,
   )
 }
 

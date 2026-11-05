@@ -19,8 +19,7 @@ import {
 import { Button } from './ui/button.js'
 import { Tooltip } from './ui/tooltip.js'
 import { cn } from '../lib/utils.js'
-import type { TreeNode } from '../api.js'
-import type { Knowledge } from '@atomkgraph/shared'
+import type { Knowledge, KnowledgeNav, KnowledgeNavNode } from '@atomkgraph/shared'
 import { ImportPanel } from './ImportPanel.js'
 
 /** 未归档的孤立知识点（R10「未归档岛」），附标签名。 */
@@ -67,9 +66,9 @@ function getInitialExpanded(): Set<string> | null {
 }
 
 /** 默认展开集合：根节点与前两层。 */
-function defaultExpandedIds(tree: TreeNode[]): Set<string> {
+function defaultExpandedIds(tree: KnowledgeNavNode[]): Set<string> {
   const out = new Set<string>()
-  const walk = (nodes: TreeNode[], depth: number): void => {
+  const walk = (nodes: KnowledgeNavNode[], depth: number): void => {
     for (const n of nodes) {
       if (n.children.length === 0) continue
       if (depth < 2) out.add(n.knowledge.knowledge_id)
@@ -107,7 +106,7 @@ function TreeNodeView({
   onSelect,
   depth,
 }: {
-  node: TreeNode
+  node: KnowledgeNavNode
   selectedId: string | null
   expandPath: string[]
   expanded: Set<string>
@@ -115,7 +114,7 @@ function TreeNodeView({
   persisted: boolean
   onToggle: (id: string, open: boolean) => void
   onExpand: (id: string) => void
-  onSelect: (k: Knowledge) => void
+  onSelect: (k: KnowledgeNav) => void
   depth: number
 }) {
   const id = node.knowledge.knowledge_id
@@ -126,7 +125,7 @@ function TreeNodeView({
 
   useEffect(() => {
     if (!selectedId || !hasChildren) return
-    const contains = (n: TreeNode): boolean =>
+    const contains = (n: KnowledgeNavNode): boolean =>
       n.knowledge.knowledge_id === selectedId || n.children.some(contains)
     if (node.children.some(contains)) onExpand(id)
   }, [selectedId, node, hasChildren, id, onExpand])
@@ -159,6 +158,9 @@ function TreeNodeView({
         <span
           ref={isSelected ? scrollIntoViewOnMount : undefined}
           className="flex-1 cursor-pointer truncate"
+          // 真机验证的定位锚（同 `data-question-card` 的用法）：按标题文本找元素
+          // 会被「未审」徽标和重名节点干扰，按 id 找才是确定的。
+          data-tree-node={id}
           onClick={() => onSelect(node.knowledge)}
         >
           {node.knowledge.title}
@@ -197,11 +199,11 @@ function scrollIntoViewOnMount(el: HTMLElement | null): void {
 export interface SidebarProps {
   mode: ViewMode
   setMode: (m: ViewMode) => void
-  tree: TreeNode[]
+  tree: KnowledgeNavNode[]
   selected: Knowledge | null
   /** 会话恢复时要自动展开的祖先 id 链（空数组 = 无）。 */
   expandPath: string[]
-  onSelect: (k: Knowledge) => void
+  onSelect: (k: KnowledgeNav) => void
   /**
    * 暂存区（未归档岛）条目数 —— R13 起侧栏只做「只读计数入口」，
    * 新建与归位统一收敛到创作页（drafts 视图），此处不再提供快捷新建。

@@ -86,21 +86,36 @@ const READ_SCOPE_TOTAL = () => {
   return null
 }
 
-/** 点左栏范围项（按标签前缀），并轮询等计数**等于期望值**。 */
-async function clickScopeAndWait(page, labelPrefix, expected) {
+/**
+ * R61-P3 后范围由**侧栏**驱动（题库自己的「范围」左栏已删）。
+ * 所以这里按 `data-tree-node` 点侧栏节点，并轮询等计数**等于后端给的期望值**。
+ *
+ * 期望值一律现算（`expected` 由调用方从 API 取），不写死 68/205/18 这种数——
+ * 写死的数字会在下一次导入题目后集体变红，而 `test-question-view` 已经栽过一次。
+ */
+async function clickTreeNodeAndWait(page, id, expected) {
   await page.evaluate(
-    (prefix) => {
-      for (const a of document.querySelectorAll('aside')) {
-        const btns = [...a.querySelectorAll('button')]
-        if (!btns.some((b) => (b.textContent ?? '').includes('未关联'))) continue
-        const btn = btns.find((b) => (b.textContent ?? '').trim().startsWith(prefix))
-        btn?.click()
-        return
-      }
+    (nodeId) => {
+      document.querySelector(`[data-tree-node="${nodeId}"]`)?.click()
     },
-    labelPrefix,
+    id,
   )
   return waitForValue(page, READ_SCOPE_TOTAL, expected)
+}
+
+/** 点列表顶部的「未关联」提示条（P3：它不是树节点，改成提示条了）。 */
+async function clickUnlinkedAndWait(page, expected) {
+  await page.evaluate(() => {
+    const b = [...document.querySelectorAll('button')].find((x) => (x.textContent ?? '').includes('未关联'))
+    b?.click()
+  })
+  return waitForValue(page, READ_SCOPE_TOTAL, expected)
+}
+
+/** 从后端取某个范围的题数（作为前端应显示的期望值）。 */
+async function scopeTotal(scopeParam) {
+  const r = await apiJson(`/api/questions?limit=1&sort=priority&scope=${scopeParam}`)
+  return r.scope.total
 }
 
 // 挑一个挂题最多的知识点做详情页「只显示部分」的被试。
@@ -199,7 +214,9 @@ try {
   await sleep(2500)
 
   const inLibrary = await page.evaluate(() => {
-    const h2 = [...document.querySelectorAll('h2')].find((e) => e.textContent?.trim() === '题库')
+    // P3 后标题带范围后缀（「题库 · 泰勒展开」），所以判据从「等于」放宽到「开头是」。
+    // 范围有没有真显示出来由 2-4 的面包屑断言负责，不靠这里顺带验。
+    const h2 = [...document.querySelectorAll('h2')].find((e) => (e.textContent ?? '').trim().startsWith('题库'))
     return !!h2
   })
   assert(inLibrary, '2-1 跳到了题库视图')
@@ -209,53 +226,76 @@ try {
   assert(url.includes('view=questions'), '2-2 URL 含 view=questions', url)
   assert(url.includes(`scope=${kid}`), '2-3 URL 预设了 scope=被试知识点', url)
 
-  // 范围已选中（左栏该项高亮）
-  const scopeActive = await page.evaluate(() => {
-    const btns = [...document.querySelectorAll('aside button')]
-    const active = btns.filter((b) => b.className.includes('font-medium'))
-    return active.map((b) => b.textContent?.trim() ?? '')
+  // R61-P3：范围显示在题库顶部的面包屑里（左栏已删，不再有「选中项」）
+  const crumb = await page.evaluate(() => {
+    const h = [...document.querySelectorAll('h2')].find((e) => (e.textContent ?? '').startsWith('题库'))
+    return h ? h.textContent.trim() : null
   })
-  assert(scopeActive.length > 0, '2-4 左栏有选中的范围项', scopeActive)
+  assert(
+    (crumb ?? '').includes('·'),
+    '2-4 面包屑显示当前范围（从详情页带过来的范围可见）',
+    crumb,
+  )
 
   // =========================================================================
-  console.log('\n[R61-UI] §3 范围切换（数学 / 计算机 / 未关联）')
+  console.log('\n[R61-UI] §3 范围切换（改由侧栏驱动：数学 / 计算机 / 未关联）')
   // =========================================================================
   // 直接点侧栏「题库」进入（不带 scope）——顺带验证「上次带过来的范围不会粘住」。
+  const allTotal = await scopeTotal('all')
   await page.evaluate(() => {
     const btn = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim().includes('题库'))
     btn?.click()
   })
-  const defaultTotal = await waitForValue(page, READ_SCOPE_TOTAL, 291)
+  const defaultTotal = await waitForValue(page, READ_SCOPE_TOTAL, allTotal)
   assert(
-    defaultTotal === 291,
-    '3-0 从侧栏进入题库时范围回到「全部」（上次的范围不粘住）',
+    defaultTotal === allTotal,
+    `3-0 从侧栏进入题库时范围回到「全部」（上次的范围不粘住，全库 ${allTotal} 题）`,
     defaultTotal,
   )
-  const scopeLabels = await page.evaluate(() => {
-    for (const a of document.querySelectorAll('aside')) {
-      const btns = [...a.querySelectorAll('button')].map((b) => b.textContent?.trim() ?? '')
-      if (btns.some((t) => t.includes('未关联'))) return btns
-    }
-    return []
+
+  // R61-P3：范围不再有自己的左栏——导航就是侧栏那棵树，所以断言的是
+  // 「侧栏里有这两个根节点」+「点它们能改范围」。
+  const tree = await apiJson('/api/knowledge/tree?slim=1')
+  const roots = tree.map((n) => n.knowledge)
+  const byTitle = new Map(roots.map((r) => [r.title, r.knowledge_id]))
+  const mathId = byTitle.get('数学')
+  const csId = byTitle.get('计算机')
+  assert(!!mathId && !!csId, '3-1 侧栏树里有「数学」与「计算机」两个根', roots.map((r) => r.title))
+  const navCount = await page.evaluate(
+    (ids) => ids.filter((id) => !!document.querySelector(`[data-tree-node="${id}"]`)).length,
+    [mathId, csId],
+  )
+  assert(navCount === 2, '3-2 两个根在侧栏里都点得到（不再有第二套导航）', navCount)
+  const stripText = await page.evaluate(() => {
+    const b = [...document.querySelectorAll('button')].find((x) => (x.textContent ?? '').includes('未关联'))
+    return b ? b.textContent.replace(/\s+/g, ' ').trim() : null
   })
-  const allLabel = scopeLabels.find((s) => s?.startsWith('全部'))
-  assert(!!allLabel, '3-1 左栏有「全部」范围', allLabel)
-  assert(!!scopeLabels.find((s) => s?.startsWith('数学')), '3-2 左栏有「数学」', scopeLabels)
-  assert(!!scopeLabels.find((s) => s?.startsWith('计算机')), '3-3 左栏有「计算机」', scopeLabels)
-  assert(!!scopeLabels.find((s) => s?.includes('未关联')), '3-4 左栏有「未关联」（永远显示）', scopeLabels)
-  console.log('    范围列表：' + scopeLabels.filter(Boolean).join(' | '))
+  assert(!!stripText, '3-3 「未关联」作为顶部提示条存在（永远显示）', stripText)
 
-  // 点「数学」→ 计数应为 68（轮询等它真的渲染出来）
-  const mathTotal = await clickScopeAndWait(page, '数学', 68)
-  assert(mathTotal === 68, '3-5 选数学后「范围内 68 题」', mathTotal)
+  const mathTotal = await scopeTotal(mathId)
+  const gotMath = await clickTreeNodeAndWait(page, mathId, mathTotal)
+  assert(gotMath === mathTotal, `3-4 点侧栏「数学」后「范围内 ${mathTotal} 题」`, gotMath)
 
-  // 点「未关联」→ 18
-  const unTotal = await clickScopeAndWait(page, '未关联', 18)
-  assert(unTotal === 18, '3-6 选未关联后「范围内 18 题」', unTotal)
+  const unTotal = await scopeTotal('unassigned')
+  const gotUn = await clickUnlinkedAndWait(page, unTotal)
+  assert(gotUn === unTotal, `3-5 点提示条后「范围内 ${unTotal} 题」`, gotUn)
 
-  // 点「计算机」→ 205
-  const csTotal = await clickScopeAndWait(page, '计算机', 205)
-  assert(csTotal === 205, '3-7 选计算机后「范围内 205 题」', csTotal)
+  const csTotal = await scopeTotal(csId)
+  const gotCs = await clickTreeNodeAndWait(page, csId, csTotal)
+  assert(gotCs === csTotal, `3-6 点侧栏「计算机」后「范围内 ${csTotal} 题」`, gotCs)
+
+  // 「× 全部」必须能一键退出范围
+  const crumbHasScope = await page.evaluate(() => {
+    const h = [...document.querySelectorAll('h2')].find((e) => (e.textContent ?? '').startsWith('题库'))
+    return (h?.textContent ?? '').includes('·')
+  })
+  assert(crumbHasScope, '3-7 带范围时面包屑标出了范围', crumbHasScope)
+  await page.evaluate(() => {
+    const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === '× 全部')
+    btn?.click()
+  })
+  const cleared = await waitForValue(page, READ_SCOPE_TOTAL, allTotal)
+  assert(cleared === allTotal, '3-8 「× 全部」清除范围回到全库', cleared)
 
   // =========================================================================
   console.log('\n[R61-UI] §4 两个 Tab')

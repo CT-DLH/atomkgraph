@@ -9,9 +9,9 @@
 
 import { useEffect, useMemo, useState } from 'react'
 import { ChevronRight, ImagePlus, Loader2 } from 'lucide-react'
-import type { Knowledge, Tag } from '@atomkgraph/shared'
+import type { Knowledge, KnowledgeNavNode, Tag } from '@atomkgraph/shared'
 import { normalizeReferences } from '@atomkgraph/shared'
-import { api, uploadImage, type TreeNode } from '../../api.js'
+import { api, uploadImage } from '../../api.js'
 import { Input } from '../ui/input.js'
 import { Textarea } from '../ui/textarea.js'
 import { cn } from '../../lib/utils.js'
@@ -46,7 +46,7 @@ export function MetaPanel({
   saving?: boolean
 }) {
   const [open, setOpen] = useState(false)
-  const [candidates, setCandidates] = useState<TreeNode[]>([])
+  const [candidates, setCandidates] = useState<KnowledgeNavNode[]>([])
   const [uploading, setUploading] = useState(false)
   const [err, setErr] = useState<string | null>(null)
 
@@ -78,11 +78,11 @@ export function MetaPanel({
     onCommit: (references) => onPatch({ references }),
   })
 
-  /** 父节点候选：拉全树；失败静默（仍可不选父节点）。仅在展开时拉，省一次请求。 */
+  /** 父节点候选：拉导航版全树（只要 id/标题，不需要正文）；失败静默（仍可不选父节点）。仅在展开时拉，省一次请求。 */
   useEffect(() => {
     if (!open) return
     void api
-      .tree()
+      .treeNav()
       .then(setCandidates)
       .catch(() => setCandidates([]))
   }, [open])
@@ -93,14 +93,14 @@ export function MetaPanel({
    */
   const parentOptions = useMemo(() => {
     const excluded = new Set<string>([knowledge.knowledge_id])
-    const mark = (n: TreeNode): void => {
+    const mark = (n: KnowledgeNavNode): void => {
       for (const c of n.children) {
         excluded.add(c.knowledge.knowledge_id)
         mark(c)
       }
     }
     const out: Array<{ id: string; label: string }> = []
-    const walk = (list: TreeNode[], depth: number): void => {
+    const walk = (list: KnowledgeNavNode[], depth: number): void => {
       for (const n of list) {
         if (!excluded.has(n.knowledge.knowledge_id)) {
           out.push({ id: n.knowledge.knowledge_id, label: `${'　'.repeat(depth)}${n.knowledge.title}` })

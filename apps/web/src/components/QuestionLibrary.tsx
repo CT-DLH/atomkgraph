@@ -49,14 +49,21 @@ type Tab = 'paper' | 'knowledge'
 const PAGE_SIZE = 50
 
 export function QuestionLibrary({
-  initialScope,
+  scope,
+  onScopeChange,
   onJump,
 }: {
-  /** 从详情页「查看全部」跳进来时的预设范围（知识点 id） */
-  initialScope?: string | null
+  /**
+   * 当前范围：知识点 id / `'all'` / `'unassigned'`。
+   *
+   * **由侧栏导航持有**（R61-P3）。题库自己不养 scope 状态，也不自带左栏——
+   * 侧栏已经有一棵完整的知识点树，两处各一棵等于让用户学两遍导航，
+   * 而且题库的左栏还会把题目正文挤窄。
+   */
+  scope: string
+  onScopeChange: (next: string) => void
   onJump?: (knowledgeId: string) => void
 }) {
-  const [scope, setScope] = useState<string>(initialScope ?? 'all')
   const [tab, setTab] = useState<Tab>('paper')
   const [includeSubtree, setIncludeSubtree] = useState(true)
   const [singleDomain, setSingleDomain] = useState(false)
@@ -74,6 +81,11 @@ export function QuestionLibrary({
   const [cursor, setCursor] = useState<string | null>(null)
   const [hasMore, setHasMore] = useState(false)
   const [facets, setFacets] = useState<QuestionFacets | null>(null)
+  /** 当前范围的标题与路径（后端随列表返回，面包屑用，不用前端再拼一次树）。 */
+  const [scopeInfo, setScopeInfo] = useState<{ title: string; path: string }>({
+    title: '全部',
+    path: '',
+  })
   /** 分组数据（后端算，归属口径与答题记掌握度同源）。 */
   const [paperGroups, setPaperGroups] = useState<
     Array<{
@@ -113,10 +125,12 @@ export function QuestionLibrary({
    */
   const [foldRefreshKey, setFoldRefreshKey] = useState(0)
 
-  // 从详情页跳进来时同步预设范围（initialScope 可能晚于首次渲染才到）
+  // 范围由侧栏驱动，所以清范围/换范围时面包屑要跟着换；
+  // 先置成占位（'全部'），列表回来后由 load() 覆盖成真标题。
   useEffect(() => {
-    if (initialScope) setScope(initialScope)
-  }, [initialScope])
+    if (scope === 'all') setScopeInfo({ title: '全部', path: '' })
+    else if (scope === 'unassigned') setScopeInfo({ title: '未关联', path: '' })
+  }, [scope])
 
   /**
    * 组装查询参数。
@@ -154,6 +168,7 @@ export function QuestionLibrary({
         setItems((prev) => (opts.append ? [...prev, ...r.items] : r.items))
         setTotal(r.total)
         setScopeTotal(r.scope.total)
+        setScopeInfo({ title: r.scope.title, path: r.scope.path })
         setCursor(r.next_cursor)
         setHasMore(r.has_more)
         if (r.facets) setFacets(r.facets)
@@ -289,79 +304,35 @@ export function QuestionLibrary({
     return [...groups.values()]
   }, [items])
 
+  /** 未关联题数（facets 的 scopes 里那条虚拟范围）。facets 未到先按 0，不阻塞列表。 */
+  const unlinkedCount = facets?.scopes.find((s) => s.key === 'unassigned')?.count ?? 0
+
   return (
     <div className="flex h-full min-h-0 gap-3 p-3">
-      {/* ---------- 左：范围（知识点子树，可下钻） ---------- */}
-      <aside className="flex w-56 shrink-0 flex-col gap-2 overflow-y-auto border-r pr-3">
-        <div className="text-xs font-semibold text-muted-foreground">范围</div>
-        <ScopeButton
-          active={scope === 'all'}
-          label="全部"
-          count={scope === 'all' ? scopeTotal : undefined}
-          onClick={() => setScope('all')}
-        />
-        {facets?.scopes
-          .filter((s) => s.key !== 'unassigned')
-          .map((s) => (
-            <ScopeButton
-              key={s.key}
-              active={scope === s.key}
-              label={s.label}
-              count={s.count}
-              onClick={() => setScope(s.key)}
-            />
-          ))}
-        {/* 「未关联」永远显示（哪怕 0 题）——它是那 18 道题的唯一入口 */}
-        {(() => {
-          const un = facets?.scopes.find((s) => s.key === 'unassigned')
-          return (
-            <button
-              type="button"
-              onClick={() => setScope('unassigned')}
-              className={cn(
-                'flex items-center justify-between rounded-md px-2 py-1 text-left text-sm hover:bg-accent',
-                scope === 'unassigned' && 'bg-accent font-medium',
-              )}
-              title="没有任何活关联的题：无法按知识点训练，也无法记掌握度"
-            >
-              <span className="flex items-center gap-1">
-                <AlertTriangle className="h-3.5 w-3.5 text-destructive" />
-                未关联
-              </span>
-              <span className="text-xs text-muted-foreground">{un?.count ?? 0}</span>
-            </button>
-          )
-        })()}
-
-        <div className="mt-2 border-t pt-2">
-          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
-            <input
-              type="checkbox"
-              className="h-3.5 w-3.5 accent-primary"
-              checked={includeSubtree}
-              onChange={(e) => setIncludeSubtree(e.target.checked)}
-            />
-            含子孙节点
-          </label>
-          <div className="mt-1 text-[11px] text-muted-foreground">
-            实测题都挂在叶子节点上，父节点直接挂 0 题
-          </div>
-          <label className="mt-2 flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
-            <input
-              type="checkbox"
-              className="h-3.5 w-3.5 accent-primary"
-              checked={singleDomain}
-              onChange={(e) => setSingleDomain(e.target.checked)}
-            />
-            只看单一领域
-          </label>
-        </div>
-      </aside>
-
-      {/* ---------- 右：筛选项 + 题列表 ---------- */}
+      {/* ---------- 题列表（范围来自侧栏，这里不再有第二套导航） ---------- */}
       <main className="flex min-w-0 flex-1 flex-col gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-sm font-semibold">题库</h2>
+          {/* 面包屑：我在哪个范围 + 一键回到全部。范围是侧栏改的，
+              这里必须能看见、也能退出，否则用户会以为列表「凭空少了大半」。 */}
+          <h2 className="text-sm font-semibold">
+            题库
+            {scope !== 'all' && (
+              <>
+                <span className="text-muted-foreground"> · </span>
+                <span title={scopeInfo.path || undefined}>{scopeInfo.title}</span>
+              </>
+            )}
+          </h2>
+          {scope !== 'all' && (
+            <button
+              type="button"
+              className="text-xs text-muted-foreground hover:text-foreground hover:underline"
+              onClick={() => onScopeChange('all')}
+              title="清除范围，看整个题库"
+            >
+              × 全部
+            </button>
+          )}
           {/* Tab 切换：两种切法 */}
           <div className="flex rounded-md border border-input p-0.5">
             {(
@@ -388,6 +359,28 @@ export function QuestionLibrary({
             范围内 {scopeTotal} 题
             {total !== scopeTotal ? ` · 筛出 ${total}` : ''}
           </span>
+          {/* 两个视图开关（原先在左栏里；左栏没了，它们跟「范围」无关，是切法） */}
+          <label
+            className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground"
+            title="实测题都挂在叶子节点上，父节点直接挂 0 题"
+          >
+            <input
+              type="checkbox"
+              className="h-3.5 w-3.5 accent-primary"
+              checked={includeSubtree}
+              onChange={(e) => setIncludeSubtree(e.target.checked)}
+            />
+            含子孙
+          </label>
+          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+            <input
+              type="checkbox"
+              className="h-3.5 w-3.5 accent-primary"
+              checked={singleDomain}
+              onChange={(e) => setSingleDomain(e.target.checked)}
+            />
+            只看单一领域
+          </label>
           <div className="ml-auto flex items-center gap-2">
             <select
               className="h-7 rounded-md border border-input bg-transparent px-2 text-xs"
@@ -407,6 +400,23 @@ export function QuestionLibrary({
             </Button>
           </div>
         </div>
+
+        {/* 「未关联」提示条：它不是一个知识点节点，塞进树里是错的，
+            但那 18 道题必须有入口（实测 12 道零关联 + 6 道只有失效关联），
+            所以做成列表顶部一条可点的横条，且**永远显示**（0 题时也要能验证「真的清干净了」）。 */}
+        {scope !== 'unassigned' && (
+          <button
+            type="button"
+            onClick={() => onScopeChange('unassigned')}
+            className="flex items-center gap-1.5 self-start rounded-md border border-destructive/40 px-2 py-1 text-xs text-destructive hover:bg-destructive/10"
+            title="没有任何活关联的题：无法按知识点训练，也无法记掌握度"
+          >
+            <AlertTriangle className="h-3.5 w-3.5" />
+            未关联
+            <span className="font-medium">{unlinkedCount}</span>
+            题
+          </button>
+        )}
 
         {/* 筛选条：facet 计数在「除自己之外」的条件下算，所以勾了基础题、
             综合题的计数仍在（否则用户以为综合题一道都没有） */}
@@ -618,33 +628,6 @@ export function QuestionLibrary({
         </div>
       </main>
     </div>
-  )
-}
-
-/** 左侧范围按钮。 */
-function ScopeButton({
-  active,
-  label,
-  count,
-  onClick,
-}: {
-  active: boolean
-  label: string
-  count?: number
-  onClick: () => void
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={cn(
-        'flex items-center justify-between rounded-md px-2 py-1 text-left text-sm hover:bg-accent',
-        active && 'bg-accent font-medium',
-      )}
-    >
-      <span className="truncate">{label}</span>
-      {count !== undefined && <span className="shrink-0 text-xs text-muted-foreground">{count}</span>}
-    </button>
   )
 }
 

@@ -362,10 +362,22 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
     })
   })
 
-  /** 树视图（列表/树视图接口，Phase 1 核心）。含讲解正文，给 Web 前端用。 */
+  /**
+   * 树视图（列表/树视图接口，Phase 1 核心）。
+   *
+   * `?slim=1` → 导航版：每个节点只剩 id/title/parent/type/sort/is_orphan/edit_count。
+   * 侧栏、路径查找、父节点候选三个消费方只用这几个字段，而完整树实测 2023KB
+   * 里正文占 80.2%（995 节点）。瘦身版约 162KB，首屏总下载从 4146KB 降到约 1MB。
+   *
+   * 默认**仍是完整实体**：CLI 与 agent 工具走默认路径，且瘦身节点的正文是
+   * `undefined`——前端正文编辑器「失焦即保存」的判据是 `md === selected.content`，
+   * 谁要是不小心把它当详情用了，一次失焦就会把空串存进库覆盖真实正文。
+   * 所以侧栏点节点必须再走一次 `GET /api/knowledge/:id`。
+   */
   app.get('/api/knowledge/tree', async (req) => {
-    const q = req.query as { rootId?: string }
-    return knowledge.tree(q.rootId ?? null)
+    const q = req.query as { rootId?: string; slim?: string }
+    const slim = q.slim === '1' || q.slim === 'true'
+    return slim ? knowledge.treeNav(q.rootId ?? null) : knowledge.tree(q.rootId ?? null)
   })
 
   /**

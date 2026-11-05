@@ -1,7 +1,8 @@
 // Phase 1 Web 视图：知识树 + 详情/答题侧栏（列表/树视图是 Phase 1 要求，图谱留 Phase 2）
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, type TreeNode } from './api.js'
+import { api } from './api.js'
+import type { KnowledgeNav, KnowledgeNavNode } from '@atomkgraph/shared'
 import { MarkdownView } from './components/MarkdownView.js'
 import { KnowledgeReferences } from './components/KnowledgeReferences.js'
 import { KnowledgeVisualizations } from './components/KnowledgeVisualizations.js'
@@ -140,12 +141,12 @@ function fmtTime(iso: string | null): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
-/** 递归在树里按 id 找知识点（返回「命中节点到根」的祖先链，用于自动展开侧栏）。 */
+/** 递归在导航树里按 id 找节点（返回「命中节点到根」的祖先链，用于自动展开侧栏）。 */
 function findInTree(
-  nodes: TreeNode[],
+  nodes: KnowledgeNavNode[],
   id: string,
-  path: TreeNode[] = [],
-): { knowledge: Knowledge; path: string[] } | null {
+  path: KnowledgeNavNode[] = [],
+): { knowledge: KnowledgeNav; path: string[] } | null {
   for (const n of nodes) {
     const next = [...path, n]
     if (n.knowledge.knowledge_id === id) {
@@ -169,7 +170,7 @@ export function App() {
       questionScope: url.questionScope ?? ui.questionScope ?? null,
     }
   })
-  const [tree, setTree] = useState<TreeNode[]>([])
+  const [tree, setTree] = useState<KnowledgeNavNode[]>([])
   const [error, setError] = useState<string | null>(null)
   const [selected, setSelected] = useState<Knowledge | null>(null)
   const [progress, setProgress] = useState<Record<string, number>>({})
@@ -234,7 +235,7 @@ export function App() {
     try {
       // orphans 单独容错：它是 R10 的增强功能，接口不可用时不应拖垮整个侧栏
       const [t, p, tg, orph] = await Promise.all([
-        api.tree(),
+        api.treeNav(),
         api.progress(),
         api.tagList(),
         api.orphans().catch(() => [] as OrphanItem[]),
@@ -307,9 +308,13 @@ export function App() {
 
   /**
    * 树就绪后执行恢复：
-   * - 命中 → 选中 + 记下祖先展开路径 + 用 detail 换最新 content（失败则用树里的兜底）
+   * - 命中 → 展开祖先路径，正文交给 detail（**不能**用树里的对象当 selected）
    * - 未命中（已被软删）→ 用 detail 兜底试一次；仍失败则清空记录，避免每次启动白跑请求
    * - 恢复前用户已手动选过节点 → 直接放弃恢复，不抢用户操作
+   *
+   * 为什么这里不「先用树里的节点顶上、detail 回来再换」：侧栏树是导航瘦身版，
+   * 结构里没有 `content`。而正文编辑器失焦时按 `md === selected.content` 判要不要保存，
+   * `undefined` 对不上空串 → 一次失焦就会把 `''` 写进库覆盖真实正文。
    */
   useEffect(() => {
     if (restoreDone || !pendingRestore || tree.length === 0) return
@@ -317,18 +322,15 @@ export function App() {
     if (selected) return // 用户抢先操作了，尊重用户
     const sid = pendingRestore
     const hit = findInTree(tree, sid)
-    if (hit) {
-      setSelected(hit.knowledge)
-      setExpandPath(hit.path)
-      void api.detail(sid).then((d) => setSelected(d.knowledge)).catch(() => undefined)
-      return
-    }
+    if (hit) setExpandPath(hit.path)
     void api
       .detail(sid)
       .then((d) => setSelected(d.knowledge))
       .catch(() => {
-        const prev = loadUi()
-        saveUi({ ...prev, selectedId: null })
+        if (!hit) {
+          const prev = loadUi()
+          saveUi({ ...prev, selectedId: null })
+        }
       })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tree, restoreDone, pendingRestore])
@@ -454,10 +456,23 @@ export function App() {
         selected={selected}
         expandPath={expandPath}
         onSelect={(k) => {
-          setSelected(k)
+          // R61-P3 三态：题库视图里点树 = **改范围**（留在题库）；
+          // 其它视图点树 = 打开这个节点读讲解。判据只能是当前视图——
+          // 侧栏是全局导航，两种意图都得支持，一律切走或一律留下都错。
           setExpandPath([])
+          if (mode === 'questions') {
+            setQuestionScope(k.knowledge_id)
+            return
+          }
           setShowHistory(false)
           setReadMode('read')
+          // 侧栏树是导航瘦身版，节点里没有 content。直接 setSelected(树对象)
+          // 会让正文编辑器的失焦判据（`md === selected.content`）落空，
+          // 一次失焦就把 '' 存进库覆盖真实正文——所以这里必须走 detail。
+          void api
+            .detail(k.knowledge_id)
+            .then((d) => setSelected(d.knowledge))
+            .catch(() => undefined)
         }}
         orphanCount={orphans.length}
         onReload={() => void reload()}
@@ -537,16 +552,14 @@ export function App() {
         </main>
       ) : mode === 'questions' ? (
         /* R61 题库：完整题目的独立视图（知识点详情页只显示前 3 条）。
-           组件自带左右两栏（范围树 + 题目列表），所以这里给足宽度、不加 .detail 的内边距。
-
-           `key` 绑 questionScope：从详情页「查看全部」进来时（scope 有值）要重新挂载，
-           这样 `useState(initialScope)` 才会取到新范围；而**直接**点侧栏「题库」
-           （scope 为 null）时 key 变成 `lib:`，也会重新挂载 → 范围回到「全部」。
-           不做这一步的话，上次带过来的范围会一直粘着，看起来像筛选坏了。 */
+           R61-P3：范围改由侧栏持有，所以这里**不再**用 `key` 强制重挂载——
+           原先 key 绑 questionScope 是为了绕开「组件内部 useState(initialScope)
+           不随 prop 更新」；范围变成受控 prop 后那个问题不存在了，而重挂载
+           反而会把筛选条件、翻页位置、滚动一起丢掉。 */
         <main className="detail questions-main">
           <QuestionLibrary
-            key={`lib:${questionScope ?? ''}`}
-            initialScope={questionScope}
+            scope={questionScope ?? 'all'}
+            onScopeChange={setQuestionScope}
             onJump={(id) => {
               void api.detail(id).then((d) => {
                 setSelected(d.knowledge)

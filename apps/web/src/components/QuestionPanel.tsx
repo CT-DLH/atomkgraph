@@ -628,13 +628,18 @@ export function QuestionCard({
     void loadAttempts()
   }, [loadAttempts])
 
-  // R4：题目同样可挂学生提问（待处理数作角标）
+  // R4：题目同样可挂学生提问（待处理数作角标）。
+  //
+  // 刻意**等卡片展开再拉**：这是每张题目卡片都会发的请求（详情页预览 3 张 +
+  // 列表若干张），折叠时那个角标根本看不见，白付 N 次查询。
+  // 点「学生提问」按钮会同时 `setOpen(true)`（见下方 onClick），所以角标不会缺数。
   useEffect(() => {
+    if (!open && !showComments) return
     void api
       .commentCount('question', q.question_id)
       .then((c) => setCommentCount(c.open))
       .catch(() => undefined)
-  }, [q.question_id, showComments])
+  }, [q.question_id, open, showComments])
   const opts = (q.options ?? []).length > 0 ? q.options : (inline?.options ?? [])
   const stem = inline ? inline.stem : q.content
   const subs = q.sub_questions ?? []

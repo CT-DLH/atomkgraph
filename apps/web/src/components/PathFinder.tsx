@@ -3,7 +3,8 @@
 // UI 使用 shadcn/ui + Tailwind（R2 迁移）。
 import { useMemo, useState } from 'react'
 import { ArrowDown } from 'lucide-react'
-import { api, type TreeNode } from '../api.js'
+import { api } from '../api.js'
+import type { KnowledgeNavNode } from '@atomkgraph/shared'
 import { Button } from './ui/button.js'
 
 interface FlatNode {
@@ -11,9 +12,9 @@ interface FlatNode {
   title: string
 }
 
-function flatten(tree: TreeNode[]): FlatNode[] {
+function flatten(tree: KnowledgeNavNode[]): FlatNode[] {
   const out: FlatNode[] = []
-  const walk = (nodes: TreeNode[]) => {
+  const walk = (nodes: KnowledgeNavNode[]) => {
     for (const n of nodes) {
       out.push({ id: n.knowledge.knowledge_id, title: n.knowledge.title })
       if (n.children.length) walk(n.children)
@@ -30,7 +31,7 @@ export function PathFinder({
   tree,
   onJump,
 }: {
-  tree: TreeNode[]
+  tree: KnowledgeNavNode[]
   onJump: (id: string) => void
 }) {
   const flat = useMemo(() => flatten(tree), [tree])

@@ -7,6 +7,8 @@ import type {
   KnowledgeSource,
   KnowledgeRevision,
   KnowledgeVisual,
+  KnowledgeNav,
+  KnowledgeNavNode,
   Relation,
   ReferenceMatch,
   ReferenceSearchHit,
@@ -933,6 +935,32 @@ export class KnowledgeService {
     if (rootId === null) return build(null)
     const root = this.repo.findById(rootId)
     return root ? [{ knowledge: root, children: build(rootId) }] : []
+  }
+
+  /**
+   * 树视图的导航版：**结构与 `tree()` 逐位相同，只把每个节点裁成 `KnowledgeNav`**。
+   *
+   * 从 `tree()` 的输出投影（而不是另写一遍 byParent + build），是为了让
+   * 「排序规则」「根顺序」只有一份实现——两处各写一份迟早漂成
+   * 「侧栏的顺序和详情页的兄弟顺序不一样」。
+   *
+   * 存在的理由是字节：完整树 995 节点 = 2023KB，其中正文占 80.2%，而侧栏只需要
+   * id/title/edit_count。投影后约 162KB。约束见 `KnowledgeNav` 的注释——
+   * 这个形状里**没有** content，所以它不可能被误当详情用（也进不了失焦保存的写路径）。
+   */
+  treeNav(rootId: string | null = null): KnowledgeNavNode[] {
+    const nav = (k: Knowledge): KnowledgeNav => ({
+      knowledge_id: k.knowledge_id,
+      title: k.title,
+      parent_id: k.parent_id,
+      knowledge_type: k.knowledge_type,
+      sort_order: k.sort_order,
+      ...(k.is_orphan ? { is_orphan: true } : {}),
+      edit_count: k.edit_count,
+    })
+    const strip = (nodes: KnowledgeTreeNode[]): KnowledgeNavNode[] =>
+      nodes.map((n) => ({ knowledge: nav(n.knowledge), children: strip(n.children) }))
+    return strip(this.tree(rootId))
   }
 
   /**
