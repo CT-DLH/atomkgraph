@@ -1,7 +1,7 @@
 // AtomKGraph 数据层 Schema（依据计划书 5.1-5.7）
 // 采用 better-sqlite3 原生 SQL 建表，保持零 ORM 心智负担、便于向量扩展。
 
-export const SCHEMA_VERSION = 23
+export const SCHEMA_VERSION = 24
 
 /** 全部建表 DDL，按依赖顺序排列；使用 IF NOT EXISTS 保证幂等。 */
 export const SCHEMA_SQL = `
@@ -109,14 +109,22 @@ CREATE TABLE IF NOT EXISTS question (
   -- （变式本身是独立题目，不该跟着消失）。
   variant_of          TEXT NOT NULL DEFAULT '',
   deleted_at          TEXT,
-  source              TEXT NOT NULL DEFAULT 'manual', -- ai/manual
+  source              TEXT NOT NULL DEFAULT 'manual', -- ai/manual/exam（宽松取值，见 shared QuestionSource）
   -- 来源说明（R20）：自由文本，如「高数期末卷 A·第 3 题」「MIT 6.824 2017 Final」「AI 生成」
-  -- 与 source 的分工：source 是「怎么来的」（枚举），source_detail 是「具体出处」（给人看）
+  -- 与 source 的分工：source 是「怎么来的」（类别），source_detail 是「具体出处」（给人看）
   source_detail       TEXT NOT NULL DEFAULT '',
   -- 导入批次号（v18，docs/15 §7.3）：一次 apply 落库的题共用一个 batch_id，
   -- 导错了能整批撤销。空串 = 非批量导入（手工/单条创建）。
   -- 之所以单独加列而不是复用 source_detail 前缀：回滚按前缀匹配要 LIKE 扫全表。
   import_batch        TEXT NOT NULL DEFAULT '',
+  -- v24（R61）卷归属：空串 = 散题池（未归卷）。卷**只在录入时设置**，不从 source_detail 反解。
+  paper_id            TEXT NOT NULL DEFAULT '',
+  paper_part_id       TEXT NOT NULL DEFAULT '', -- 空串 = 卷内不分大题
+  -- 卷面题号，**原样保留**（'3' / '(1)' / '2.1' / '一'）。给人看，不参与主排序。
+  paper_no            TEXT NOT NULL DEFAULT '',
+  -- 卷内排序键 = part.sort_order * 10000 + 卷内序号。由落库层顺序生成，**不由模型给**
+  -- （模型给顺序 = 每次跑都不一样 = 卷面顺序会漂）。0 = 未归卷。
+  paper_order         INTEGER NOT NULL DEFAULT 0,
   create_time         TEXT NOT NULL,
   update_time         TEXT NOT NULL
 );
@@ -125,6 +133,7 @@ CREATE INDEX IF NOT EXISTS idx_question_hash ON question(content_hash);
 -- 而老库的 question 表还没有 import_batch 列（CREATE TABLE IF NOT EXISTS 是空操作）
 -- → 在这里建会让老库 openDatabase 直接抛 "no such column"，server 起不来。
 -- 它由 connection.ts 的 migrate() 在 addColumn 之后创建。
+-- 同理 idx_question_paper（v24 的 paper_id 等四列）也在 migrate() 里建。
 
 -- 作答历史（R20）：同一道题可以反复做，每次都留痕。
 -- 与 learning_record 的分工：那里记的是「对掌握度的影响」（grade），这里记的是「作答本身」
@@ -341,6 +350,65 @@ CREATE TABLE IF NOT EXISTS chat_message (
   create_time  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chat_message_session ON chat_message(session_id, create_time);
+
+-- 卷：一场考试 / 一本题集 / 一份作业（R61）。
+--
+-- 为什么卷必须是显式实体、而不是从 source_detail 反解：
+--   「2025 期末真题」的整卷视角需要两样东西——**卷面顺序**与**配分**。
+--   顺序只有录入时才知道（exercise-sheet.ts 切出来的 groups[].questions[].no 就是有序的），
+--   靠事后从 source_detail 字符串反解题号这条路 R37 已经判死刑（题号正则没有尽头：
+--   中文数字、(1) 子问、2.1 节号、行中间的题号……每换一份卷子就补一条规则）。
+--   所以：**卷在录入时设置**，存量题进散题池（question.paper_id = ''）。
+--
+-- 与知识点树的关系：卷**不建在树里**。它是溯源容器，不是知识结构——
+-- 挂成知识点父节点会污染 aggregateMastery 的按 parent 聚合（多出几十个假子节点）。
+CREATE TABLE IF NOT EXISTS paper (
+  paper_id     TEXT PRIMARY KEY,
+  -- 幂等身份：同一份材料重复导入不产生第二张卷。
+  --   · 卷组（试题 + 答案两份文件）：groupSourceHash(各文件 content_hash)
+  --   · 单文件：该文件 content_hash
+  --   · 手工建卷 / 粘贴文本：空串（不参与查重，部分索引已排除空串）
+  identity_key TEXT NOT NULL DEFAULT '',
+  title        TEXT NOT NULL,
+  -- exam=一场具体考试 / collection=题集汇编 / worksheet=作业练习 / manual=手工散卷
+  kind         TEXT NOT NULL DEFAULT 'exam',
+  year         INTEGER,
+  term         TEXT NOT NULL DEFAULT '',   -- 春季/秋季/上/下
+  -- 科目是**自由文本**而不是知识点 id：卷的科目归属与知识树结构不必一致
+  -- （「高等数学」在树里可能叫「微积分」），强行绑定会在改名时失效。
+  subject      TEXT NOT NULL DEFAULT '',
+  org          TEXT NOT NULL DEFAULT '',
+  total_score  REAL NOT NULL DEFAULT 0,    -- 0 = 未声明
+  duration_min INTEGER NOT NULL DEFAULT 0, -- 0 = 未声明
+  source_file  TEXT NOT NULL DEFAULT '',
+  source_hash  TEXT NOT NULL DEFAULT '',
+  note         TEXT NOT NULL DEFAULT '',
+  -- 0 = 导入预检产物（尚未确认）；1 = 确认过。
+  -- 只有 confirmed=1 的卷参与 identity_key 复用判断——否则一次 dry-run 就会
+  -- 让后续导入「复用」一张根本没确认过的空卷。
+  confirmed    INTEGER NOT NULL DEFAULT 0,
+  create_time  TEXT NOT NULL,
+  update_time  TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_identity ON paper(identity_key) WHERE identity_key <> '';
+CREATE INDEX IF NOT EXISTS idx_paper_year ON paper(year DESC, create_time DESC);
+
+-- 卷内大题（「一、单项选择题」）。sort_order 决定卷面顺序。
+--
+-- 为什么要单独一张表而不是卷里存 JSON：按大题统计（本题型得分率/题量）需要 JOIN，
+-- 而且「往已有卷里补录一道大题」是常见操作，JSON 里插一段要读改写整行。
+CREATE TABLE IF NOT EXISTS paper_part (
+  part_id      TEXT PRIMARY KEY,
+  paper_id     TEXT NOT NULL REFERENCES paper(paper_id),
+  title        TEXT NOT NULL,
+  -- choice/multiple/fill/judge/solve/proof/other
+  kind         TEXT NOT NULL DEFAULT 'other',
+  sort_order   INTEGER NOT NULL DEFAULT 0,
+  full_score   REAL NOT NULL DEFAULT 0,   -- 本大题满分（0 = 未声明）
+  instruction  TEXT NOT NULL DEFAULT '',  -- 大题说明（「每题 2 分，共 20 分」）
+  create_time  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_paper_part_paper ON paper_part(paper_id, sort_order);
 
 -- 元信息表：记录 schema 版本，便于后续迁移
 CREATE TABLE IF NOT EXISTS meta (

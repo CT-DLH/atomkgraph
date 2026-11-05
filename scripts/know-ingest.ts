@@ -66,6 +66,11 @@ interface Args {
   allowPartial: boolean
   /** 从已保存的计划落库 */
   fromPlan?: string
+  /**
+   * R61：不建卷（题全进散题池）。临时试跑、或材料性质不明时用。
+   * 默认**建卷**——「卷只在录入时设置」，不在这里建就永远没有卷。
+   */
+  noPaper: boolean
 }
 
 /** `22-25,48` → [22,23,24,25,48] */
@@ -98,7 +103,7 @@ function parseArgs(argv: string[]): Args {
   const fromPlan = get('from-plan')
   if (!fromPlan && (!parent || (!token && !file))) {
     console.error(
-      '用法：--token <hash> | --file <pdf> | --from-plan <json>；--parent <knowledge_id> [--chapter 第1章] [--section 1.2.3] [--limit N] [--only knowledge|questions] [--no-link] [--no-vision] [--vision-pages 22-25,48] [--vision-max-tokens 16384] [--no-vision-native] [--no-container-guides] [--no-shape] [--no-align] [--save-plan out.json] [--allow-partial] [--apply]',
+      '用法：--token <hash> | --file <pdf> | --from-plan <json>；--parent <knowledge_id> [--chapter 第1章] [--section 1.2.3] [--limit N] [--only knowledge|questions] [--no-link] [--no-paper] [--no-vision] [--vision-pages 22-25,48] [--vision-max-tokens 16384] [--no-vision-native] [--no-container-guides] [--no-shape] [--no-align] [--save-plan out.json] [--allow-partial] [--apply]',
     )
     process.exit(2)
   }
@@ -133,6 +138,7 @@ function parseArgs(argv: string[]): Args {
     check: argv.includes('--check'),
     visionForce: argv.includes('--vision-force'),
     allowPartial: argv.includes('--allow-partial'),
+    noPaper: argv.includes('--no-paper'),
   }
 }
 
@@ -153,11 +159,25 @@ async function loadDoc(args: Args): Promise<ParsedDocument> {
   return doc
 }
 
-/** 书名：文件名去掉扩展名。source_detail 靠它溯源，不能空。 */
-function sourceNameOf(args: Args, doc: ParsedDocument): string {
+/**
+ * 书名：文件名去掉扩展名。source_detail 靠它溯源，不能空。
+ *
+ * `doc` 允许为 `null`：`--from-plan` 路径下**根本没有文档**（计划是从 JSON 读回来的），
+ * 早先这里签名写死 `ParsedDocument`、调用处传 `doc!`，于是
+ * `know-ingest --from-plan x.json --apply` 必崩在 `Cannot read properties of null (reading 'title')`。
+ * 那条路径正是脚本自己推荐的「审阅后落库」用法（`--save-plan` 的配套），
+ * 也就是说**推荐用法一跑就崩**，而 dry-run 不经过这里，所以从没被发现。
+ *
+ * `--from-plan` 下依次回退：`--source` → 计划文件名 → '未命名材料'。
+ */
+function sourceNameOf(args: Args, doc: ParsedDocument | null): string {
   if (args.source) return args.source
-  if (doc.title?.trim()) return doc.title.trim()
-  return (args.file ?? '').split(/[\\/]/).pop()?.replace(/\.pdf$/i, '') ?? '未命名材料'
+  if (doc?.title?.trim()) return doc.title.trim()
+  const fromFile = (args.file ?? '').split(/[\\/]/).pop()?.replace(/\.pdf$/i, '')
+  if (doc) return fromFile || '未命名材料'
+  // from-plan：没有文档，用计划文件名当书名（比 '未命名材料' 可追溯得多）
+  const fromPlan = (args.fromPlan ?? '').split(/[\\/]/).pop()?.replace(/\.json$/i, '')
+  return fromPlan || fromFile || '未命名材料'
 }
 
 async function main(): Promise<void> {
@@ -216,10 +236,13 @@ async function main(): Promise<void> {
       plan = JSON.parse(readFileSync(fromPlan, 'utf8')) as UnifiedPlan
     } else {
       console.log(`\n计划中…（${args.only ?? '知识点 + 题目'}）`)
-      plan = await planUnifiedIngest(doc!, {
+      // 这个分支里 doc 一定非空（第 179 行 fromPlan 时才是 null），
+      // 但用显式收窄而不是 `doc!`——`!` 会把这个不变量藏起来，改坏时是运行时崩而不是类型报错。
+      if (!doc) throw new Error('内部错误：非 --from-plan 路径缺少解析结果')
+      plan = await planUnifiedIngest(doc, {
         db,
         parentId: args.parent,
-        sourceName: sourceNameOf(args, doc!),
+        sourceName: sourceNameOf(args, doc),
         ...(args.chapter ? { chapter: args.chapter } : {}),
         ...(args.sections ? { sections: args.sections } : {}),
         ...(args.limit ? { limitSections: args.limit } : {}),
@@ -343,11 +366,47 @@ async function main(): Promise<void> {
       return
     }
 
-    const sourceHash = args.token ?? (doc ? createHash('sha256').update(doc.markdown).digest('hex') : undefined)
-    const r = applyUnifiedPlan(db, plan, sourceHash ? { sourceHash } : {})
+    /**
+     * 材料级身份（用于题目查重 + 卷的 identity_key）。
+     *
+     * 三条输入路径必须都能给出一个**稳定**的值，否则「同一份材料导两次」会建两张卷、
+     * 题也会翻倍。历史坑：这里原先只认 `--token` 和文档，**`--from-plan` 两条都没有**，
+     * 于是 sourceHash=undefined → `applyUnifiedPlan` 里 `identityKey` 传不下去
+     * （见 unified.ts 的 `...(opts.sourceHash ? {identityKey} : {})`）→ 卷根本建不起来。
+     * 而 `--from-plan` 正是 `--save-plan` 推荐的「审阅后落库」用法。
+     *
+     * `--from-plan` 下改用**计划本体**的 hash：同一份 JSON 再导一次 hash 相同，
+     * 卷复用、题被指纹查重跳过——与直接解析文件的效果一致。
+     */
+    const sourceHash =
+      args.token ??
+      (doc ? createHash('sha256').update(doc.markdown).digest('hex') : undefined) ??
+      (fromPlan ? createHash('sha256').update(JSON.stringify(plan)).digest('hex') : undefined)
+    const r = applyUnifiedPlan(db, plan, {
+      ...(sourceHash ? { sourceHash } : {}),
+      // R61：建卷。题按 `paper_part`（原文题头）分组，`paper_order` 由落库层顺序生成。
+      // 没给 --no-paper 时才建：临时试跑不该在库里留一张卷。
+      ...(args.noPaper
+        ? {}
+        : {
+            paper: {
+              title: sourceNameOf(args, doc),
+              // 试卷 → exam；只跑知识点（`--only knowledge`）时不该冒出卷
+              kind: (args.only === 'knowledge' ? 'collection' : 'exam') as 'exam' | 'collection',
+              sourceFile: args.file ?? doc?.file_path ?? '',
+              confirmed: true,
+            },
+          }),
+    })
     console.log(`\n已落库：知识点 created=${r.knowledge.created} updated=${r.knowledge.updated}；` +
       `题目 created=${r.questions.created} skipped=${r.questions.skipped}`)
     console.log(`  批次号 ${r.questions.batch_id}`)
+    if (r.paper.paper_id) {
+      console.log(`  卷 ${r.paper.paper_id}「${sourceNameOf(args, doc)}」：${r.paper.attached} 题归入卷内`)
+    } else {
+      console.log('  （未建卷：题进散题池）')
+    }
+    for (const w of r.paper.warnings) console.log(`  ⚠ ${w}`)
     if (r.knowledge.mismatch.length) {
       console.log('⚠️ 知识点预检与实际不符：')
       for (const m of r.knowledge.mismatch) console.log('  ', m)

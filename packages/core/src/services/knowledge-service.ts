@@ -61,6 +61,52 @@ import { assignPosition, assignOrphanPosition, SpatialGrid, type PositionedNode 
  */
 export const KNOWLEDGE_TYPES = ['mechanism', 'derivation', 'fact', 'argument', 'skill'] as const
 
+/**
+ * 常见「模型会写但库不接受」的 knowledge_type，映射到最接近的合法值。
+ *
+ * 只用于**报错时的建议**，不用于静默改写：这些词各有明确语义（`method` 是方法、
+ * `theorem` 是定理），自动改写会把「方法」悄悄压成「技能」，污染分类且不可逆。
+ * 但报错只列 5 个合法值也不够——实测模型被拒后并不总能自己选对，
+ * 日志里同一个 `method` 连错两次。所以给一句「你要的是不是 X」。
+ *
+ * 为什么模型会记成这些词：库中历史上确实存过 `concept`(13) / `method`(9) / `theorem`(3)，
+ * 且通用教材普遍用「概念/方法/定理」三分——它记住的是旧口径，不是瞎编。
+ */
+const KNOWLEDGE_TYPE_HINTS: Record<string, string> = {
+  concept: 'fact',
+  theorem: 'fact',
+  definition: 'fact',
+  method: 'skill',
+  technique: 'skill',
+  procedure: 'skill',
+  algorithm: 'mechanism',
+  process: 'mechanism',
+  proof: 'derivation',
+  problem: 'skill',
+  exercise: 'skill',
+  example: 'fact',
+  principle: 'mechanism',
+  rule: 'fact',
+  model: 'mechanism',
+  theory: 'argument',
+}
+
+/**
+ * 非法 `knowledge_type` 时给出最接近的合法值（没有对应项则返回空串）。
+ *
+ * 只返回**值**、不返回整句：消息的措辞属于调用点的事，这里保持成一个可断言的纯映射。
+ */
+export function suggestKnowledgeType(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  return KNOWLEDGE_TYPE_HINTS[value.trim().toLowerCase()] ?? ''
+}
+
+/** 由 {@link suggestKnowledgeType} 拼出可直接接在报错后面的一句（无建议则空串）。 */
+export function knowledgeTypeHint(value: unknown): string {
+  const hit = suggestKnowledgeType(value)
+  return hit ? `；你要的是不是 "${hit}"？` : ''
+}
+
 /** 兄弟节点排序步长：新建子节点按 10/20/30… 递减分配，留出插入空间。 */
 export const SORT_ORDER_STEP = 10
 
@@ -740,7 +786,8 @@ export class KnowledgeService {
     ) {
       throw new KnowledgeValidationError(
         `非法 knowledge_type: ${JSON.stringify(input.knowledge_type)}。` +
-          `允许值：${KNOWLEDGE_TYPES.join(' / ')}`,
+          `允许值：${KNOWLEDGE_TYPES.join(' / ')}` +
+          knowledgeTypeHint(input.knowledge_type),
         'INVALID_KNOWLEDGE_TYPE',
       )
     }
@@ -1363,7 +1410,8 @@ export class KnowledgeService {
     ) {
       throw new KnowledgeValidationError(
         `非法 knowledge_type: ${JSON.stringify(patch.knowledge_type)}。` +
-          `允许值：${KNOWLEDGE_TYPES.join(' / ')}`,
+          `允许值：${KNOWLEDGE_TYPES.join(' / ')}` +
+          knowledgeTypeHint(patch.knowledge_type),
         'INVALID_KNOWLEDGE_TYPE',
       )
     }
@@ -1508,7 +1556,11 @@ export class KnowledgeService {
       throw new KnowledgeValidationError(
         '没有可更新的字段：请求里不含任何可写字段。' +
           '若本想更新正文，请确认 content 确实随请求发出（已知 MCP 桥接层偶发丢弃长字符串参数，' +
-          '长文可改用 content_append / content_search_replace 分段写入）。',
+          '长文可改用 content_append / content_search_replace 分段写入）。' +
+          // 实测模型想「换父节点」时会用 update 传 parent_id，而 update 不是移动接口，
+          // parent_id 在这里被当作未知字段丢掉 → 落到这条空 patch 报错，它不知道下一步该干什么。
+          '若要换父节点/调整位置，update 不是移动接口：请用 move（单节点，子树跟随）' +
+          '或 reparent（整棵子树改挂），它们才接受 parent_id。',
         'EMPTY_UPDATE',
       )
     }

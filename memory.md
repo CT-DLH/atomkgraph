@@ -406,3 +406,433 @@ R6 分两子任务完成：
 - `scripts/verify-viz-pipeline.mjs` **53/53**（在线端到端，真打模型真写库；`--skip-generate` 只验判定约 30s）。两者分工刻意：前者验逻辑分支可进 CI，后者验「配置和模型现在还活着」——模型可用性是动态的。
 - 关键断言（一旦退化成全都做必须红）：`[C2]` 判定 false 时**生成调用次数为 0**、`[E4]` 被拒产物**一字节不落库**、`[E12]/[E13]` 截断产物被拒、`[A5]` 缺 `worth` → 不值得、`[D7]/[D8]` 已有则跳过（dry-run 也不越过）。
 - `tsc -p apps/{web,server,mcp,cli}/tsconfig.json --noEmit` 四包全 0。
+
+## 三.11、侧边对话日志分析与工具面修复（2026-11-04）
+
+> 分析全文见 `docs/19-侧边对话日志分析.md`；验证脚本 `scripts/test-chat-tools.ts`（33/33）。
+
+**数据**：`chat_session` + `chat_message` 两表，18 会话 / 374 消息 / 150 次工具调用（11-02 ~ 11-04）。
+导出与分析脚本在 `.cache/chat-{export,analyze,args,errors,tokens,ids,probe}.{ts,mjs}`。
+
+**总量画像**：工具报错 8 次（5.3%）；累计 prompt token **2,370,125**；单会话峰值 61,076（仅 5 轮）。
+
+**根因（一次说清所有参数类报错）**：`buildMergedTool`（`catalog.ts`）把 12 个资源域的多个旧工具平铺进一个 schema，
+`required` 只能是 `['action']` —— **每个 action 自己的必填参数在 schema 里完全不可见**，
+只在运行时由 handler 抛错。于是模型只能靠试错：`akg_question` 有 39 个平铺属性，
+模型看到 `query`（属于 `search`）就拿去调 `similar`，被拒后再猜一次。8 次报错里 5 次是这么来的。
+
+**修的五处（原则：让模型看得见，而不是让它更努力）**：
+
+1. **逐动作必填写进 `action.description`**（`similar→content；detail→question_id；…`）。
+   不用 `if/then/allOf` 条件 schema —— OpenAI 兼容层支持不稳，而 description 所有端点都保证喂给模型。
+2. **`similar` 接受 `query` 别名**：handler 里兜底（`content` 显式给出时不覆盖）。
+3. **`root_id` 落空不再误报「知识图谱为空」**：拆成「root_id X 不存在（库里有 N 个节点，不是空的）」
+   + **回给可用根节点列表（含 id）**。原文案把模型带沟里了 —— 库里有 994 个节点，
+   模型编了 `root_id="__math__"` 拿到「为空」后以为图谱是空的，停止下钻。root_id 有效时不多打接口。
+4. **`knowledge_type` 报错带替代建议**：`suggestKnowledgeType()` 映射（`method→skill`、`concept/theorem→fact`…），
+   报错变「允许值：…；你要的是不是 "skill"？」。**只建议、不静默改写** —— 把「方法」自动压成「技能」
+   会污染分类且不可逆。判据没放宽（仍是 5 个值）：库中留存的 `concept`(13)/`method`(9)/`theorem`(3)
+   说明这曾是合法口径、模型记住的是旧版本，该补的是报错指引。
+5. **锚点 id 必须注入上下文**：`buildPrompt` 原先只注入 `nb.path`（标题链「数学 / 微积分 / 泰勒展开」），
+   **锚点自己的 id 从没进过上下文** → 模型编了个 uuid（`7c0c5bd0-…`）去调 neighborhood。
+   现在注入「锚点自身 id」+「子节点(标题(id))」+「id 只能来自这里或工具返回值，不要自己造」，
+   系统提示词同步加规则。选「显式注入」而非「工具默认取锚点」：显式优于隐式，模型知道自己操作的是什么。
+6. 附带：`update` 描述与 `EMPTY_UPDATE` 报错都点明「**不接受 parent_id，换父节点用 move/reparent**」
+   （日志里模型用 update 传 parent_id → 空 patch 报错，白跑一轮）。
+
+**未做（收益大但要动 schema / 有风险）**：
+- **历史全量装入**：`buildPrompt` 注释明说「不做窗口截断」，每轮把全部历史（含工具调用与结果纯文本）重装。
+  实测 chat_bd95f24636a041c1 13 轮从 11924 涨到 36836；chat_7179aad090a8493d 首轮就 56,955。
+  累计 237 万 prompt token 绝大部分是重复装入的历史。
+- **schema 瘦身**：12 个工具 schema 合计 26,751 字符（每次调用固定付）。首轮 prompt 1,304 token 几乎全是它。
+- **日志缺口**：`tool` 消息的 meta 只有 `full`，**没有 args** —— 分析时必须去前一条 assistant 的
+  `tool_calls` 里按 `tool_call_id` 配对；按「同会话同工具名」猜会得出一堆**假的重复调用**（我第一版就踩了）。
+  另外没有耗时、没有 `ok` 布尔标记，都要靠正则猜。
+
+**验证**：`scripts/test-chat-tools.ts` **33/33**、`apps/mcp/verify-agent-parity.mjs` **26/26**
+（工具面仍与 MCP 逐字一致）、`verify-protocol.mjs` **16/16**、`tsc -p apps/{web,server,mcp,cli}` 四包全 0、
+`test-{services,outline,neighborhood,revision,visualizations,visualize,references,question-ops}` 全绿。
+
+> 修复效果**未做线上验证**：改的是「模型看得到什么」，只能在真实新对话里体现。
+> 下次用侧边对话实际录一道题，看是否还出现参数猜测与编造 id。
+
+---
+
+## 三.9、R61 题库视图（P0 地基 + P1 查询层，2026-11-05）
+
+> 需求：知识点处只展示部分题目，完整题目给独立视图；要能按「数学/计算机」这类范围筛；
+> 范围确定后能在「按卷」与「按知识点」两个视角间切换；综合题排在基础题之后并按关联知识点数排序。
+> 三条用户决定：**卷不设门槛**（1 题也是卷）、**卷只在录入时设置**（不从 source_detail 反解）、
+> **18 道未关联题要重新关联**；掌握度仍在调研，全案**零掌握度依赖**。
+
+### 实测基线（真库 291 活题 / 994 活知识点）
+
+| 指标 | 值 |
+|---|---|
+| 关联数分布 | 0→18 / 1→**154** / 2→79 / 3→34 / 4→5 / 5→1 |
+| 层级 | 基础 154 / 综合 119 / 未关联 18 |
+| 数学子树 | 68 题 |
+| 计算机子树 | 205 题 |
+| 两子树重叠 | **0**（设计上不假设永远如此） |
+| 微积分子树 | 67 题（**直接挂 0**，全在子节） |
+| `source='exam'` | 24 题（旧实现筛不到） |
+| 有失效关联的活题 | **6**（12 零关联 + 6 失效 = 18） |
+
+**「未关联 18」的构成是本轮的关键发现**：旧口径只看得见「零关联」的 12 道，
+另外 6 道因「关联指向已软删知识点」而隐形。
+
+### P0 三处修复（都有真 bug，不是新功能）
+
+1. **`source` 筛选静默丢弃**。库里有 24 道 `source='exam'`，但 `Question.source` 声明为
+   `'ai' | 'manual'`，且 repo/路由/MCP 三处都按白名单过滤 →
+   `?source=exam` 的条件被丢掉、**返回全库 291 道**。修法：类型放宽为 `QuestionSource = string`；
+   repo 只如实过滤；路由用 `distinctSources()`（库里实际值）校验，未知值 **400 并列出可选值**
+   （既不限制新来源，也不静默回落）。
+
+2. **失效关联导致「永久跳过重挂」**。`linkQuestions` 用 `findKnowledgeIds`（**不过滤软删**）
+   判「已有挂载」，于是关联指向已删节点的题被永久跳过。新增 `liveKnowledgeIds()` /
+   `staleLinkCount()`；`hydrate` / `linkQuestions` / `unified.linkIngestedQuestions` 三处改用它；
+   `deepestKnowledgeId` 补 `JOIN knowledge deleted_at IS NULL`（否则答题 `recordAnswer`
+   可能写进已删节点、**掌握度静默不动**）。
+   **失效边刻意保留不删**（软删可恢复，恢复即复活），只在读路径过滤。
+
+3. **排序无真相源**。新增 `packages/shared/question-order.ts`：
+   `questionTier` / `compareQuestions` / `questionOrderKeys` / `questionOrderSql` /
+   `questionCursorPredicate`。**SQL ORDER BY、keyset 游标、JS 比较器三者同源**，
+   由 `test-question-order.ts` 的 500 条随机数据逐位锁定。
+   两个踩坑：① `paper_no` 必须用**裸字符串比较**（SQLite 默认 BINARY，`'10' < '2'`），
+   用 `localeCompare({numeric:true})` 会在第 1 位就与 SQL 分叉；
+   ② `questionOrderSql` 一度接受 `coverageExpr` 参数——那是陷阱（传错别名只在运行时
+   `no such column`）。改成**别名由模块规定**（调用方必须用 `QUESTION_LIVE_CTE_SQL`）。
+
+### P1 查询层
+
+- **schema v24**：`paper` / `paper_part` 两表 + `question` 四列
+  （`paper_id` / `paper_part_id` / `paper_no` / `paper_order`）。
+  索引**必须**在 `migrate()` 的 `addColumn` 之后建（R31 教训）。
+- **`QuestionQueryService`**：范围（`all` / `knowledge` 子树 / `unassigned` / `orphan`）、
+  层级、题型、难度带、卷、完整性、关键词过滤 + Facets + keyset 游标分页。
+  范围展开走**递归 CTE**，不预先查 id 列表（宽子树会撞 SQLite 999 变量上限）。
+- **`total` 与 `scope.total` 是两个数**：前者「筛出来多少」（分页要用），
+  后者「这个范围本来有多少」——混成一个数就无法区分「范围是空的」与「筛得太窄」。
+- **Facets 在「除自己之外」的过滤条件上算**：勾了「基础题」后，「综合题」的计数
+  仍是 119 而不是 0（否则用户以为综合题一道都没有）。
+- **HTTP**：`GET /api/questions` 双路径。**旧路径保持裸数组**（MCP/CLI 依赖），
+  只有带「视图信号」参数（`scope`/`tier`/`sort`/`cursor`/`with_facets`/…）才走视图路径。
+  ⚠️ `limit` / `mode` **不算信号**（两条路径共用，MCP 常只传 limit）。
+  新增 `/api/papers`（列表含散题池虚拟条目）/ `/:id` / `/:id/parts` / `/:id/attach`。
+- **卷删了不删题**：题退回散题池（`paper_id=''`），与知识点软删「子节点上提」同思路。
+
+### 契约（不可随意改）
+
+- **卷只在录入时设置**。存量 291 题**全部是散题**，这不是缺陷是设计的必然结果——
+  整卷视角的价值在「卷面顺序 + 配分」，而顺序只有录入时才知道
+  （`exercise-sheet.ts` 切出来的 `groups[].questions[].no` 就是有序的）；
+  事后从 `source_detail` 反解题号已被 R37 证伪（题号正则没有尽头）。
+- **`paper_order` 由落库层顺序生成，不由模型/调用方给**（给了等于每次跑都换卷面顺序）。
+- **`identity_key` 复用只认 `confirmed=1`**：否则一次 dry-run 就会让后续导入
+  「复用」一张没确认过的空卷。
+- **一切计数按「活关联」口径**。`question_knowledge` 的边在知识点软删时保留，
+  读路径必须 JOIN 活知识点。⚠️ 写这类统计 SQL 时**必须带 `q.deleted_at IS NULL`**——
+  漏掉会得到 265 而不是 6（那 259 道是已软删的历史测试夹具），这个错我犯过一次。
+
+### 验证
+
+| 脚本 | 结果 |
+|---|---|
+| `scripts/test-question-order.ts` | **47/47**（含 SQL≡JS 等价性、500 条随机数据） |
+| `scripts/test-question-view.ts` | **102/102**（真库副本：范围/排序/分页/facets/卷/分组） |
+| `scripts/test-relink.ts` | **52/52**（目标口径同源/四种结局/不硬凑/prune 干跑） |
+| `scripts/test-paper-ingest.ts` | **58/58**（PaperPlanner/覆盖卷/幂等/降级散题池/`--from-plan` 字段映射） |
+| `scripts/verify-r61-p0.ts` | 真库 P0 验证（source=24、未关联=18、SQL≡JS 逐位相同） |
+| `scripts/verify-r61-api.mjs` | **125/125**（app.inject：双路径/参数校验/卷 CRUD/重挂/with_total/录入建卷） |
+| `scripts/verify-r61-live.mjs` | **38/38**（打真实端口，证明 tsx watch 重载 + schema 迁移生效） |
+| `scripts/verify-r61-ui.mjs` | **30/30**（真实 Chrome：详情页只显示 3 条 / 跳转预设范围 / 范围切换 / 两个 Tab / 排序 / 零 JS 错误） |
+| `scripts/run-r6-regression.mjs` | **25 套件全绿** |
+
+### P3 录入建卷（`ingest/paper-plan.ts`）
+
+- **`PaperPlanner.plan()`**：按 `identity_key` 建或复用卷，按传入顺序建大题
+  （`ensurePart` 同名幂等——往已有卷补录不叠重复大题）。
+- **`paper_order` 由落库层顺序生成**，不信调用方也不信模型。编法就是
+  **全卷连续递增**（起点 = 该卷现有最大值，所以补录不撞号）。
+- 三条降级都有明确归宿：
+  · 无 `identity_key` / 空标题 → 不建卷（**一份没名字的材料不该冒充一张卷**）；
+  · 题的 `paper_part` 匹配不上预建大题 → **仍挂进卷**，只是 `paper_part_id=''`
+    （宁可「在卷里但没大题归属」，也不要因大题对不上就把它踢出卷）；
+  · 卷创建失败 → 返回 null，题全进散题池（题是主产物，卷是增值信息）。
+- 预检卷（`confirmed=false`）**不参与 `identity_key` 复用**，但再次 `plan` 时会被
+  **提为已确认并复用**，且这件事留 warning（不能静默——否则用户不知道
+  自己上次 dry-run 留下的卷被转正了）。
+- 入口：`know-ingest.ts`（新增 `--no-paper`）、`POST /api/ingest/apply` 的 `paper` 字段、
+  `applyUnifiedPlan({ paper })`。
+
+### 本轮踩到的六个真 bug（都不是测试写错）
+
+1. **分组 id 选错列**（`groupsByKnowledge`）：子查询里写
+   `SELECT qk.question_id`（应为 `qk.knowledge_id`），于是每个分组标题变成
+   题目 id（`q_00bf…`）、`infoOf` 查不到 → 全部显示 id。
+   **隔离测试没抓到**（那里只断言分组数），是靠 `verify-r61-live.mjs`
+   打印分组标题才发现的。修完立刻在 `test-question-view.ts` 补了
+   「分组 id 必须 `kn_` 开头」「标题不是 id」两条断言。
+2. **`with_total` 没实现**：`/api/knowledge/:id/questions?limit=3` 只回 3 条，
+   前端把 `array.length`(3) 当总数 → 标题显示「配套题目（3）」、
+   「查看全部」按钮因 `total > items.length` **恒假而永不出现**，
+   用户根本没有入口看到剩下的 7 条。是真的**功能不可达**，不是显示问题。
+3. **前端分桶口径与后端不一致**：前端用 `relate_knowledge_ids[0]`（插入顺序）
+   分桶，后端按「最深」分组 → 前端分到的 id 在后端分组里不存在 →
+   标题显示 `(加载中…)`。修法：查询返回值加 `owner_knowledge_id`
+   （与 `deepestKnowledgeId` 同一个子查询），前端改用它。
+4. **统计 SQL 漏 `q.deleted_at IS NULL`**：口径错成 265 而不是 6
+   （那 259 条是已软删的历史测试夹具）。这个错我在 `verify-r61-p0.ts`、
+   `pruneStaleLinks`、测试里**各犯一次**，现在三处都钉了正确值。
+5. **`paper_order` 按 part 重置**（最严重，会直接毁卷面顺序）：
+   `makeOrderAllocator(paperId, partId)` 按 `(卷, 大题)` 各自查最大值，
+   于是「一、单项选择题」的第 1 题与「二、解答题」的第 1 题拿到**同一个**
+   `paper_order = 1`（实测 `[1,1,2,2]` 而不是 `[1,2,3,4]`）。
+   `paper_order` 是**全卷**排序键，必须全卷唯一递增。
+   这个 bug 是 `test-paper-ingest.ts` 抓到的（断言直接比对号码序列，
+   而不是只断言「有几道题归入卷」）。
+6. **测试自己污染了库**：`verify-r61-api.mjs` 的 §8 造了 5 道无关联的题，
+   导致后面 §7 的「未关联 = 18」变成 23，把**正确实现判成失败**。
+   教训：往同一个库副本里写数据的测试必须自己收尾（§8 结尾逐题软删 + 断言恢复 18）。
+7. **`--from-plan --apply` 必崩**（2026-11-05 复盘时发现，**此前从未跑过**）：
+   `sourceNameOf(args, doc!)` 里的 `doc` 在 `fromPlan` 分支下恒为 `null`
+   （第 179 行 `let doc = fromPlan ? null : await loadDoc(...)`），
+   于是 `Cannot read properties of null (reading 'title')`。
+   崩的这条路径正是脚本**自己推荐的**用法（`--save-plan` 的配套「审阅后落库」），
+   而 dry-run 不经过这段（早 `return` 了），所以一直没暴露。
+   修法：`sourceNameOf` 签名改收 `ParsedDocument | null`，
+   `from-plan` 下依次回退 `--source` → 计划文件名 → `未命名材料`。
+8. **`--from-plan` 时卷建不起来**：`sourceHash` 只从 `--token` 或文档算，
+   `from-plan` 两条都没有 → `undefined` → `applyUnifiedPlan` 里
+   `...(opts.sourceHash ? {identityKey} : {})` 传不下去 → `PaperPlanner.plan` 直接返回 null。
+   修法：`from-plan` 补一条 `sha256(JSON.stringify(plan))`——同一份计划再导 hash 相同，
+   卷复用、题被指纹查重，与直接解析文件效果一致。
+9. **`paper_part_id` / `paper_no` 全落空**（最隐蔽，**不报错**）：
+   `plan.questions[i].question` 是 `BuiltQuestion`，字段名是 `group` / `no`；
+   而 `applyQuestions` 读的是 `ExtractedQuestion` 的 `paper_part` / `question_no`。
+   **建计划那条路映射了**（`unified.ts` 原第 340/343 行），
+   **落库那条路没映射**（`plan.questions.map((q) => q.question)` 直接喂）。
+   结果：卷建起来了、两个大题也建好了，但**5 道题的 `paper_part_id` 全是 `''`**、
+   `paper_no` 全空——也就是「题在卷里，但不属于任何大题」，卷面题号这个排版事实也丢了。
+   之所以静默：`apply.ts` 的 `placeInPaper` 对匹配不上的大题是**故意降级**的
+   （仍挂卷、`partId=''`），于是缺陷行为与设计行为长得一模一样。
+   修法：抽 `attachPaperFields()`，**两条路径共用**（正如 `paper-plan.ts` 头注释反对的
+   「两份实现迟早分叉」）。`test-paper-ingest.ts` 新增 §5 四条断言锁死，
+   并把变异测试验证过：去掉映射后 `5-3`/`5-4` 立刻红（`[null,null]` / `["",""]`）。
+
+### 工具链教训（本轮新增）
+
+- **SQL 模板字符串里不能出现反引号**：`schema.ts` / `question-query-service.ts`
+  的 SQL 都是 JS 模板字面量，注释里写 `` `qk.knowledge_id` `` 会**提前结束模板**，
+  报出一堆莫名其妙的 `TS1005 ',' expected`。踩了两次。SQL 注释里的标识符用
+  普通引号或直接裸写。
+- **改测试的 PowerShell 管道会毁掉 UTF-8**：`(Get-Content -Raw) -replace ... |
+  Set-Content -NoNewline` 把中文字符串写成乱码（`invalid UTF-8 text`）。
+  要改文件用 `edit` 工具，别用 PS 做文本替换。
+- **UI 测试不要用固定 `sleep`**：点击 → setState → 重算 params → fetch →
+  重渲染，这条链耗时不定；固定等待会得到「一步落后」的假失败。要用
+  **等值轮询**（`waitForValue(fn, expected)`）。而且判据必须是「等于期望值」
+  而不是「truthy」——旧值（如 10）在点击后仍会渲染一帧，truthy 判据会立刻
+  返回那个过期值，于是所有范围切换都被判成「没生效」（一次错了四行）。
+- **定位题库视图的 `aside` 不能用 `h2.closest('main')`**：结构是
+  `<main class="questions-main"><aside/><main/></main>`，含 h2 的 `<main>`
+  与 `<aside>` 是**兄弟**。用「含『未关联』按钮的 aside」定位才稳。
+- **Vite dev 只监听 IPv6**：UI 测试要用 `http://localhost:5173/`，
+  写 `127.0.0.1` 会 ERR_CONNECTION_REFUSED（memory.md 早有记录，又踩一次）。
+- **`source` 用宽松 string**：收窄成联合类型会让读路径白名单过滤，
+  未知取值被静默丢弃 → 筛选失效。校验放在**路由层**（按库里实际值，未知 400），
+  类型本身保持开放。
+
+### P5 变式题族（`services/variant-service.ts`）
+
+用户原始需求里的一条：「有些题目还有变式题，应当被整合在一起」。
+
+**起点数据**：`variant_of` 字段 v19（R39）就建好了，但实测**全库 0 条**——
+它只在导入时 `dedupe.ts` 判定为 `variant` 才写，而历史数据都是手工/脚本录入的，
+从没走过那条路。同时扫 219 条 `source_detail` 发现 **6 道**明确标了派生关系
+（`自编变式·…` ×5、`经典积分不等式变体` ×1）——人脑里早有变式概念，只是库不知道。
+
+**三段式**（成本递增，可分别执行）：
+
+| 段 | 做法 | 成本 | 实测覆盖 |
+|---|---|---|---|
+| ① 源文本反填 | 从 `source_detail` 抽派生标记 + **骨架前缀必须相同** | 零 | **6 道全部** |
+| ② 骨架召回 | 前缀相同 → 候选（不判定） | 零 | — |
+| ③ 模型判定 | 复用 `dedupe.ts` 四态 | 每题 1 次调用 | 未做 |
+
+**标记词分两级**（误判风险不同）：
+
+| 级别 | 词 | 条件 |
+|---|---|---|
+| 强 | 变式 / 变体 / 改编 / 仿照 / 仿题 | 出现即可 |
+| 弱 | 推广 | 必须另有强词或《书名号》引用 |
+
+「推广」弱化的理由：它是常用动词，可能出现在任意自由文本里
+（`source_detail` 是用户可编辑字段，有人会把题干描述粘进来）。
+实测那条例外（`变式1的推广`）本来带强词，**弱化它不丢召回**。
+
+**真正的防误判主力是骨架前缀**：词表只管「这题声称自己是派生题」，
+骨架才管「派生于谁」。两条必须同时满足。
+
+**找根的优先级**：① 同前缀的**非变式**题（按录入时间最早的）→
+② 同组变式里序号最小的（`变式1` 最接近原题）→ ③ 都没有就进 `unresolved`（**不硬凑**）。
+
+**出题去重**（`QuizService.drawQuestions` 的 `dedupeVariantFamilies`，默认开）：
+同一族只抽一道。这是整合变式的最终目的——**练迁移不练记忆**，同一道题抽三遍
+测出来的是记忆力。`keepVariantRoot: true` 时优先抽变式（想练迁移时用）。
+
+`dedupeFamilies` 的实现刻意拆成「**先算族 id → 每族选谁 → 按输入顺序过滤**」，
+而不是两遍循环互相让位：后者我写了一版，`keepRoot:false` 时数量算错（3 而不是 2），
+而且「与输入顺序无关」这个性质变成了靠运气。拆开之后它是结构性保证。
+
+**Web**：`QuestionPanel` 里加 `VariantFamilyBlock`（折叠）。三种情形都要能说清：
+自己是根 → 「本族有 N 道变式」；自己是变式 → 「原题是…」+ 同族其它；
+**没有族 → 整块不渲染**（绝大多题如此）。不显示的话，去重行为看起来像丢了题。
+
+`variant_of` **允许 PATCH**（含清空）：反填是机器推断、可能有错，
+人必须能改掉。若只能由系统写，一次误判就永久留在库里。
+
+**实机验证**（`verify-r61-variant-live.mjs`，21 断言）：真库检出 6 道 → 关联成 **3 个族**
+（size 5/2/2）→ 幂等重跑不翻倍 → 单题查 role/root 正确 → **清理还原、不污染真库**。
+
+### 全层验证（R61 最终）
+
+| 脚本 | 结果 |
+|---|---|
+| `scripts/run-r6-regression.mjs` | **26 套件全绿** |
+| `scripts/test-question-order.ts` | 47/47 |
+| `scripts/test-question-view.ts` | 102/102 |
+| `scripts/test-relink.ts` | 52/52 |
+| `scripts/test-paper-ingest.ts` | 54/54 |
+| `scripts/test-variant.ts` | **63/63** |
+| `scripts/verify-r61-p0.ts` | 真库 P0（source=24 / 未关联=18 / SQL≡JS 逐位相同） |
+| `scripts/verify-r61-api.mjs` | **125/125** |
+| `scripts/verify-r61-live.mjs` | 38/38 |
+| `scripts/verify-r61-variant-live.mjs` | **21/21** |
+| `scripts/verify-r61-fold-ui.mjs` | **21/21**（真实 Chrome：多选→归新卷→归已有卷→清理） |
+| `scripts/verify-r61-ui.mjs` | 30/30（真实 Chrome） |
+
+### 多选归卷 UI（`QuestionLibrary` 的 selectMode）
+
+这是「卷只在录入时设置」的**配套件**：不给这个入口，存量 291 道散题永远进不了卷。
+`多选归卷` 按钮 → 每题左侧勾选框 → 目标下拉（「＋ 新建卷…」或已有卷）→ 归卷。
+`paper_order` 由**后端**顺序生成，前端不传（传了就会与已有题撞号）。
+
+**归卷后的刷新是个坑**：必须**同时**刷「题列表」和「卷分组」。
+只刷前者的话，下拉里的卷列表还是旧的 → 刚建的卷选不到 →
+用户会再新建一张，卷越建越多（实测症状：「归卷成功」提示出现了，
+但下一次想归入同一张卷时下拉里没有它）。用 `foldRefreshKey` 触发两处 effect。
+
+### 本轮踩到的最后两个坑（都与测试卫生有关）
+
+1. **往共享真库写数据的脚本，清理必须按标识扫、不能只信内存里的 id**。
+   `verify-r61-fold-ui.mjs` 第一次跑时有条断言提前失败（下拉定位写错），
+   `createdPapers` 还没 push 就被 `finally` 接走 → 留下一张测试卷 + 1 道归卷题
+   → `test-question-view.ts` 的「散题池 = 291」变成 290 而**假红**。
+   改成 finally 里按标题前缀 `R61 多选归卷测试卷` 扫全表兜底清理。
+   **教训**：共享库上的集成测试，清理逻辑要与断言失败路径无关。
+
+2. **`edit` 工具把 `goto` 吞进注释行**，导致整个脚本所有断言全红
+   （页面根本没导航）。表现是「13 条全红、但两个服务器都健康」。
+   这类错误的特征是**全红且第 1 条就红**——遇到这种形态先怀疑脚本本身
+   （语法/导航/选择器），而不是怀疑功能。
+   现在脚本里加了 `1-0 题库视图完成渲染` 这条前置断言，一旦页面没起来
+   会直接指出来，而不是让后面 13 条一起红。
+
+3. **Vite HMR 大改后可能发旧模块**（memory.md 早有记录，这次又踩）：
+   UI 脚本现在用 `page.setCacheEnabled(false)` + `?v=<ts>` + 等「题库」标题出现。
+
+### 仍未做（明确记录，不是遗漏）
+
+- 卷内大题拖拽重排（后端 `paper_order` 编法已支持，缺 UI）。
+- 多骨架视图（按卷 / 按知识点 / 按题型三骨架切换）。
+- scope 子树集的内存缓存（当前每次查询现算递归 CTE；实测 291 题毫秒级，未到瓶颈）。
+- 变式第三段（模型判定）：①② 段已覆盖真库全部 6 道，③ 留待有更多变式数据时做。
+
+## 三.12、侧边对话「画可视化」超时与落库失败（2026-11-05）
+
+> 症状：用户在侧边对话说「给 BGP 画一个 html 可视化方便理解」，点发送后转圈很久，最后没有可视化。
+> 日志在 `chat_message`：`chat_a45f71a6b0154089` 里连着 3 条**只有 user、没有 assistant** 的消息
+> （10:04 / 10:41 / 10:42 各催一次），三次全失败。
+
+**拆出四层原因，每一层单独看都足以让这一轮白跑：**
+
+### 1. 预算是硬瓶颈：推理模型把 4096 全烧在思维链上
+
+侧边对话走 `loadVisionConfig()`（`LLM_VISION_MODEL=z-ai/glm-5.3-flash`），这是**推理模型**。
+实测同一句提示词：
+
+| 模型 | max_tokens | 耗时 | finish | content | reasoning |
+|---|---|---|---|---|---|
+| `z-ai/glm-5.3-flash`（推理） | 4096 | 112.1s | **length** | **0 字符** | **7474** |
+| `nvidia/nemotron-3.5-bolt-e4b`（非推理） | 4096 | 57.6s | stop | **9671 字符** | 0 |
+
+原来 `chatWithTools(... { maxTokens: 4096 })` 是给「讲解答疑」定的（那些回答几百 token 就够），
+而一份自包含交互 HTML 要 2.6k~4k 输出 token——推理模型再叠思维链必然不够。
+改：`MAX_OUTPUT_TOKENS` 默认 **16384**（`AGENT_MAX_OUTPUT_TOKENS` 可覆盖）。
+
+### 2. 同预算下换模型才是正解：`wantsHeavyOutput` 分流
+
+只调大预算治标不治本——推理模型会继续把预算烧完再交出空白。
+新增 `wantsHeavyOutput(userText)`：用户明确要 HTML/可视化/代码时，这一轮改用
+`loadVisualizeConfig()`（`LLM_VIZ_*`，默认非推理的 `nemotron-3.5-bolt-e4b`）。
+判定**只做正向识别**（宁可漏判走推理模型、也不要误判把普通问答路由到弱模型），
+且只看**本轮用户说的话**（第一轮问概念、第五轮才要图，这时才切）。
+
+### 3. 300s 是 undici 的天花板，不是我们的超时
+
+把超时设到 600s 后仍报 `fetch failed（UND_ERR_HEADERS_TIMEOUT）`——因为 **Node 内置 fetch
+（undici）有自己的 `headersTimeout`，默认 300s，独立于 AbortSignal 生效、先到者胜**。
+试过给全局 fetch 传 `dispatcher` 调大它，这个 Node 版本直接回 `UND_ERR_INVALID_ARG`
+（`undici` 也不是本项目依赖，不能用 `setGlobalDispatcher`）。
+所以改成**接受 300s 这个物理上限**：`fetchWithTimeout` 里把信号压到 290s，
+让「我们自己的哨兵」先响，报错才是「请求超过 290000ms 没有响应」这种能看懂的话；
+同时把 `UND_ERR_HEADERS_TIMEOUT` 翻译成超时而不是「请求失败」——
+否则会去查 DNS、查代理、查防火墙，方向全错。
+另外给 chat 的模型调用加**瞬时错误重试**（attempts 2）：一次没写完就再来一次。
+
+### 4. 模型会发空参数、会把工具调用写成正文、还带畸形转义
+
+日志里依次出现三种坏形态：
+- `akg_knowledge {}` —— **完全空参数**，连 `action` 都没有。原报错「action 必须是 …」是纯否定，
+  模型读完**直接放弃**并反问用户（`我还是需要您提供材料…`）。改成带「逐动作必填清单 +
+  一个可照抄的例子」的报错，它会自己重试。另加 `inferAction`：只在**字段无歧义**时反推
+  （`visualization_upsert`→update、`title+content`→create），推不出来才报错。
+  **安全红线**：只给 `knowledge_id` 时绝不猜（那是最容易误删的组合），已单测覆盖。
+- `{"action":"visualization_upsert","html":"…"}` —— 把**字段名当 action**。新增
+  `rescueVisualizationCall`：参数里确实有完整 HTML 且会话有锚点时，就地改写成合法的
+  `update + knowledge_id + visualization_upsert`。
+- `<|"|>action<|"|>` —— 推理模型表示字符串的**私有记号**漏进了正式输出。危害不只是难看：
+  它会**进入历史上下文**，之后每轮都带着这个坏形状。新增 `stripGlitchTokens` 清洗。
+
+### 5. 最关键的一层：产物必须落进 `visualizations` 字段，不能留在聊天正文
+
+**聊天正文只走 `MarkdownView`，`<script>` 不执行**——用户看到一坨源码，详情页里什么都没有。
+所以新增**代码兜底**（`extractStandaloneHtml` + `salvageVisualization`）：
+只在「用户明确要可视化」且「会话有锚点」的轮次，若最终文本里有一份**完整的、自包含的、
+带交互的** HTML（`<!DOCTYPE`/`<html` 起、`</html>` 止、≥400B、有 script/canvas/svg/button、
+无外链），就直接走**工具同一条写入路径**（`akg_knowledge` 的 `visualization_upsert`，
+`response_mode: minimal`）落到锚点知识点，并把正文里那坨换成一句「已存到 X」。
+片段/静态图/带外链的一律不认——那是假可视化，比没有更糟。
+
+**另一个必须给的上下文**：锚点原先只注入「标题 + id + 子节点」，**没有正文**——
+模型拿不到内容就只能反问「请提供材料」。现在注入**锚点正文前 1200 字**，
+并明确写「用户让你针对这个知识点做可视化时，这段就是内容来源」。
+
+### 验证
+
+`scripts/test-chat-viz-landing.ts` **19/19**（连跑 3 次稳定）：用**主库**建锚点（`__viz_test__` 前缀，
+测完自动 `remove`）、真实 HTTP 传输、真打模型，断言 HTML 真的进了 `visualizations`、
+有交互、无外链、`content_hash` 不变、聊天正文不再含整份 HTML。
+> 踩过的测试坑：① 用假 api 会返回空壳，模型合理地停下，测的就不是落库路径；
+> ② 用临时库副本时，工具走真实 HTTP 服务读的是主库，模型会回「该知识点不存在」。
+两者都会让人误判成产品 bug。
+
+回归：`test-chat-tools` 33/33、`test-visualize` 53/53、`test-visualizations` 37/37、
+`test-outline` 46、`test-services` 9/9、`test-neighborhood` 9/9、`test-references` 70/70、
+`test-question-ops` 70/70、`test-field-ops` 48/48、parity 26/26、四包 typecheck 全 0。
+
+**未做**：真正的解是**流式输出**（边生成边收，不让单次请求悬在 300s 上）。
+在流式之前，290s 是这个环境的物理上限；长可视化偶尔仍可能顶到线，靠重试兜住。

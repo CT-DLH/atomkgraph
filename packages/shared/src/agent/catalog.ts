@@ -476,8 +476,28 @@ export function createToolCatalog(api: Api): ToolCatalog {
     roots: OutlineNode[]
     total_nodes: number
     returned_nodes: number
+    /** 请求里给的 root_id（用于区分「库是空的」与「你给的 root_id 不存在」） */
+    rootId?: string
+    /** 真实可用的根节点（root_id 落空时回给模型，避免它编一个） */
+    availableRoots?: Array<{ id: string; title: string }>
   }): string {
-    if (o.roots.length === 0) return '（知识图谱为空，或 root_id 不存在）'
+    if (o.roots.length === 0) {
+      // 这条兜底文案原先只有一句「（知识图谱为空，或 root_id 不存在）」——
+      // 实测它把模型带沟里了：库里有 994 个节点，模型传了编造的 root_id="__math__"，
+      // 拿到这句后以为「图谱是空的」，于是停止下钻。两件事必须分开说，并且给可用 id。
+      if (o.rootId) {
+        const avail =
+          o.availableRoots && o.availableRoots.length > 0
+            ? `\n可用根节点：${o.availableRoots.map((r) => `${r.title}=${r.id}`).join('、')}`
+            : ''
+        return (
+          `root_id「${o.rootId}」不存在（知识图谱本身有 ${o.total_nodes} 个节点，不是空的）。` +
+          `${avail}\n提示：root_id 必须是真实节点 id（形如 kn_xxx），不能自造；` +
+          '也可以省略 root_id 从顶层看起，或用 filter 按标题关键词过滤。'
+        )
+      }
+      return '（知识图谱为空：当前没有任何知识点）'
+    }
     const lines: string[] = []
     const walk = (
       nodes: NonNullable<typeof o.roots[number]['children']>,
@@ -708,13 +728,36 @@ export function createToolCatalog(api: Api): ToolCatalog {
         required: [],
       },
       handler: async (a) => {
+        const rootId = a.root_id as string | undefined
         const o = await api.knowledgeOutline({
-          rootId: a.root_id as string | undefined,
+          rootId,
           maxDepth: a.depth as number | undefined,
           maxChildren: a.children as number | undefined,
           filter: a.filter as string | undefined,
         })
-        return a.format === 'json' ? o : renderOutlineText(o)
+        if (a.format === 'json') return o
+        // 上游返回体不合规（缺 roots）时不崩溃：报一句能查的话，别把 TypeError 丢给模型
+        if (!Array.isArray(o?.roots)) {
+          return (
+            '（tree 视图返回体异常：缺少 roots 字段。这通常是后端 /api/knowledge/outline ' +
+            '没按契约返回——先确认后端在跑、再看服务端日志；改用 skeleton 也能列出全部知识点。）'
+          )
+        }
+        // root_id 落空时补一次「顶层有哪些根」——模型就是因为不知道 id 才编的
+        // （日志里它编了个 `__math__`）。多打一次接口，换掉一整轮试错。
+        if (rootId && o.roots.length === 0) {
+          let availableRoots: Array<{ id: string; title: string }> = []
+          try {
+            const top = await api.knowledgeOutline({ maxDepth: 1, maxChildren: 1 })
+            if (Array.isArray(top?.roots)) {
+              availableRoots = top.roots.map((r) => ({ id: r.id, title: r.title }))
+            }
+          } catch {
+            // 补料失败不影响主错误信息
+          }
+          return renderOutlineText({ ...o, rootId, availableRoots })
+        }
+        return renderOutlineText(o)
       },
     },
     {
@@ -1241,7 +1284,12 @@ export function createToolCatalog(api: Api): ToolCatalog {
           },
           diagnosis_hint: str('错因预判：学生若答错，大概率是哪个误区'),
           pitfall: str('易错点提醒（支持 Markdown 与 $公式$）'),
-          source: { type: 'string', enum: ['manual', 'ai'], description: '来源类型，默认 manual' },
+          source: {
+            type: 'string',
+            description:
+              '来源类别，默认 manual。**不做白名单限制**（R61）：ai=AI 抽取、manual=手工录入、' +
+              'exam=真题卷。自定义取值也会如实落库，且立刻可被 akg_list_questions 的 source 过滤命中。',
+          },
           source_detail: str('来源说明（自由文本），如「高数期末卷 A·第 3 题」「MIT 6.824 2017 Final」'),
         },
         required: ['content'],
@@ -1403,8 +1451,10 @@ export function createToolCatalog(api: Api): ToolCatalog {
           },
           source: {
             type: 'string',
-            enum: ['ai', 'manual'],
-            description: '可选：按来源类别过滤（具体出处看题的 source_detail 字段）',
+            description:
+              '可选：按来源类别过滤（具体出处看题的 source_detail 字段）。' +
+              '**取值不做白名单限制**——库里实际存在的值都能筛（已知：ai / manual / exam）。' +
+              '传库里没有的值不会静默返回全库，后端会回 400 并列出可选值。',
           },
           since: str('可选：只要该时间（含）之后创建的题，ISO 时间串，如 2026-10-01T00:00:00Z'),
           until: str('可选：只要该时间（含）之前创建的题，ISO 时间串'),
@@ -1995,15 +2045,131 @@ export function createToolCatalog(api: Api): ToolCatalog {
     return t
   }
 
-  /** 把一个资源域的多个旧工具合成一个 action 派发工具。 */
+  /**
+   * 为一个合并工具生成「照着抄就能用」的调用示例（用它的第一个 action）。
+   *
+   * 报错里给例子比给列表有效：模型对「action 必须是 A/B/C」这种否定式描述会停在原地，
+   * 而对一个具体形状（`{"action":"update","knowledge_id":"kn_xxx","content":"…"}`）
+   * 通常直接模仿。只取第一个 action，避免示例过长反而挤占上下文。
+   */
+  function exampleForFirstAction(actions: Array<[string, string]>): string {
+    const first = actions[0]
+    if (!first) return '{}'
+    const [action, legacyName] = first
+    const schema = findLegacy(legacyName).inputSchema
+    const req = ((schema.required as string[] | undefined) ?? []).filter((k) => k !== 'action')
+    const props = Object.keys((schema.properties ?? {}) as Record<string, unknown>)
+    const sample = (k: string): unknown => {
+      if (/^knowledge_id$|^question_id$|^id$|^target_id$|^draft_id$|^tag_id$|^comment_id$|^revision_id$|^queue_id$|^relation_id$|^source_id$/.test(k)) {
+        return 'kn_xxxx（真实 id，取自工具返回）'
+      }
+      if (k === 'action') return action
+      if (/^(tag_ids|knowledge_ids|relations|ops)$/.test(k)) return []
+      if (/^(limit|count|depth|children|height|grade|weight|difficulty)$/.test(k)) return 1
+      if (/^(dry_run|is_orphan|all|subtree)$/.test(k)) return false
+      return '…'
+    }
+    const parts: string[] = [`"action": ${JSON.stringify(action)}`]
+    // 必填优先，再补一两个可选关键字段（让示例像真的）
+    for (const k of req) parts.push(`${JSON.stringify(k)}: ${JSON.stringify(sample(k))}`)
+    for (const k of props.filter((x) => !req.includes(x) && x !== 'action').slice(0, 2)) {
+      parts.push(`${JSON.stringify(k)}: ${JSON.stringify(sample(k))}`)
+    }
+    return `{${parts.join(', ')}}`
+  }
+
+  /**
+   * 从参数反推 `action`（只在信号明确时猜，猜不出返回 null）。
+   *
+   * 为什么不一律猜：误判比报错更糟——「想删却猜成建」会真的写进库且不可逆。
+   * 所以规则是**按「只有该动作才有的字段」判定**，任何一个字段有歧义就放弃。
+   *
+   * 实测触发场景（2026-11-05）：模型发出 `akg_knowledge({})` 空参数。空对象本身
+   * 没有字段可推，这里会返回 null → 走报错，但**报错里带上了逐动作必填清单**，
+   * 模型拿到清单重试的成功率远高于只看到「action 必须是 …」。
+   */
+  function inferAction(
+    actions: Array<[string, string]>,
+    args: Record<string, unknown>,
+    actionNames: string[],
+  ): string | null {
+    const keys = Object.keys(args).filter((k) => k !== 'action')
+    if (keys.length === 0) return null // 空参数无从推断
+
+    /** action → 该动作的字段集合 */
+    const owning = new Map<string, Set<string>>()
+    /** action → 该动作的必填字段（不含 action） */
+    const requiredOf = new Map<string, string[]>()
+    /** 字段 → 拥有它的动作 */
+    const seen = new Map<string, string[]>()
+    for (const [action, legacyName] of actions) {
+      const schema = findLegacy(legacyName).inputSchema
+      const props = Object.keys((schema.properties ?? {}) as Record<string, unknown>)
+      const req = ((schema.required as string[] | undefined) ?? []).filter((k) => k !== 'action')
+      owning.set(action, new Set(props))
+      requiredOf.set(action, req)
+      for (const p of props) {
+        const arr = seen.get(p) ?? []
+        arr.push(action)
+        seen.set(p, arr)
+      }
+    }
+
+    // 候选一：本次字段都在它范围内，且至少有一个字段**只有它有**
+    const byUnique = actionNames.filter((action) => {
+      const props = owning.get(action)!
+      if (!keys.every((k) => props.has(k))) return false
+      return keys.some((k) => (seen.get(k) ?? []).length === 1)
+    })
+    if (byUnique.length === 1) return byUnique[0]!
+
+    // 候选二：**必填字段齐了**、且缺的那一边说不通。
+    // 这一条是为 `{title, content}` 这类「create 和 update 都收 content」的歧义准备：
+    // 它同时满足「字段都在范围内」，靠 unique 判不出来；但 create 的必填是 title（已给），
+    // update 的必填是 knowledge_id（没给）——只有 create 说得通。
+    const byRequired = actionNames.filter((action) => {
+      const props = owning.get(action)!
+      if (!keys.every((k) => props.has(k))) return false
+      const req = requiredOf.get(action) ?? []
+      return req.length > 0 && req.every((k) => args[k] !== undefined)
+    })
+    return byRequired.length === 1 ? byRequired[0]! : null
+  }
+
+  /** 把资源域的多个旧工具合成一个 action 派发工具。 */
   function buildMergedTool(spec: MergedToolSpec): ToolDef {
     const actions = Object.entries(spec.actions)
     const actionNames = actions.map(([a]) => a)
+
+    /**
+     * 每个 action 自己的必填参数，写进 `action` 的 description。
+     *
+     * **为什么必须写在这里**（R60 日志分析的结论）：合并后 `required` 只能是 `['action']`，
+     * 逐动作的必填（如 `similar` 要 `content`）在 schema 里**完全不可见**，
+     * 只在运行时由 handler 抛错。于是模型只能靠试错：
+     * 日志里 `akg_question` 有 39 个平铺属性，模型看到 `query`（属于 `search`）
+     * 就拿它去调 `similar`，被拒后再猜一次——8 次报错里 5 次是这么来的。
+     *
+     * 塞进 description 而不是用 `if/then/allOf` 条件 schema：后者在 OpenAI 兼容层
+     * （本项目走 nvidia 端点）支持不稳，而 description 是**所有**端点都保证会喂给模型的。
+     * 代价是 url 长一点，但它比一次失败的往返便宜。
+     */
+    const requiredNote = actions
+      .map(([action, legacyName]) => {
+        const req = (findLegacy(legacyName).inputSchema.required as string[] | undefined) ?? []
+        const fields = req.filter((k) => k !== 'action')
+        return fields.length > 0 ? `${action}→${fields.join('+')}` : `${action}→(无)`
+      })
+      .join('；')
+
     const properties: Record<string, unknown> = {
       action: {
         type: 'string',
         enum: actionNames,
-        description: `要执行的动作：${actionNames.join(' / ')}`,
+        description:
+          `要执行的动作：${actionNames.join(' / ')}。\n` +
+          `**各动作的必填参数**（schema 的 required 只有 action，逐动作必填在这里）：${requiredNote}。\n` +
+          '调用前先对照这一行确认参数齐全，缺了会被拒。',
       },
     }
     // 平铺各动作的字段（同名以先出现者为准；同一字段在不同动作里类型一致）。
@@ -2021,16 +2187,53 @@ export function createToolCatalog(api: Api): ToolCatalog {
       inputSchema: { type: 'object', properties, required: ['action'] },
       ...(spec.write ? { write: true } : {}),
       handler: async (a) => {
-        const action = a.action
-        if (typeof action !== 'string' || !(action in spec.actions)) {
-          throw new Error(
-            `${spec.name} 的 action 必须是 ${actionNames.join(' / ')} 之一（收到「${String(action)}」）`,
-          )
+        const rawAction: unknown = a.action
+        let actionName: string | null =
+          typeof rawAction === 'string' && rawAction in spec.actions ? rawAction : null
+        /**
+         * `action` 缺失时**从其余参数推断**，不要直接报错。
+         *
+         * 实测（2026-11-05）模型会发出 `akg_knowledge({})` —— 一个空对象，
+         * 连 `action` 都没有。此时硬报「action 必须是 …（收到 undefined）」的后果是
+         * **模型直接放弃**：它接着回一句「抱歉我刚才没指定 action，您希望我做什么？」，
+         * 这一轮白跑、用户还得再催一遍。
+         *
+         * 而「空参数」这种情况的意图其实是很明确的信号：这一组参数里出现了哪些字段，
+         * 就说明它想干哪件事。只有真的推不出来时才报错。
+         */
+        if (actionName === null) {
+          const guess = inferAction(actions, a, actionNames)
+          if (guess) {
+            a = { ...a, action: guess }
+            actionName = guess
+          } else {
+            /**
+             * 空参数 / 参数无法推断时，报错要写成**可以照着做的一句**。
+             *
+             * 实测这句报错的措辞直接决定模型下一步：原来的「action 必须是 …」是纯否定，
+             * 模型读完就放弃并反问用户（`akg_question` 里也见过同样的放弃）。
+             * 换成「把 action 和必填一起传」+ 一个具体可抄的例子后，它会自己重试。
+             */
+            const example = exampleForFirstAction(actions)
+            throw new Error(
+              `${spec.name}：这次调用没有可识别的 action（收到「${String(rawAction)}」）。` +
+                `action 必须是 ${actionNames.join(' / ')} 之一。` +
+                `**每个 action 的必填参数**：${requiredNote}。` +
+                `正确写法举例：${spec.name}(${example}) —— 请带上 action 与该 action 的必填参数重新调用，不要空参数调用。`,
+            )
+          }
         }
+        const action = actionName
         const legacy = findLegacy(spec.actions[action] as string)
         const args: Record<string, unknown> = { ...a }
         delete args.action
         const required = (legacy.inputSchema.required as string[] | undefined) ?? []
+        // 别名兜底：模型常用「另一个动作里的同义字段」来填这个动作。
+        // 合并后所有字段平铺在同一个 schema 里，`similar` 要 `content`、`search` 要 `query`，
+        // 模型看到 `query` 就用了（日志实测）。与其让它重试，不如直接接住。
+        if (required.includes('content') && args.content === undefined && typeof args.query === 'string') {
+          args.content = args.query
+        }
         const missing = required.filter((k) => args[k] === undefined)
         if (missing.length > 0) {
           throw new Error(`${spec.name} 的 action=${action} 缺少必填参数：${missing.join(', ')}`)
@@ -2049,7 +2252,7 @@ export function createToolCatalog(api: Api): ToolCatalog {
       description: d(
         '知识点增删改（写操作，真实落库）。按 action 选择：',
         '· create：新建原子知识点（title 必填）。parent_id 省略=顶级；is_orphan=true=未归档孤立点（渐进建树）；references 填参考文献数组；visualizations 填自包含 HTML 交互件（正文下方沙箱展示）；content_file 传本地 .md 绝对路径当正文、visualization_file 传本地 .html（各自与对应数组字段二选一）。写完回 md_check（渲染体检）；同父同名回 duplicate_warning（软提示，不拦截）。',
-        '· update：PATCH 语义，只改传入字段（content 传空串=清空正文）。字段级操作：tag_ids+tag_mode(replace/add/remove)、content_append、content_search_replace{old,new,all}、before_id/after_id 排序。动了正文回 md_check。',
+        '· update：PATCH 语义，只改传入字段（content 传空串=清空正文）。字段级操作：tag_ids+tag_mode(replace/add/remove)、content_append、content_search_replace{old,new,all}、before_id/after_id 排序。动了正文回 md_check。**注意：update 不接受 parent_id——要换父节点请用 move 或 reparent**（实测模型会拿 update 传 parent_id，结果「没有可更新的字段」而白跑一轮）。',
         '· move：移动节点（整棵子树跟随）。parent_id 省略=只调排序、不动父节点；null=移到顶层；给 id=挂过去。成环/父节点不存在会被拒。',
         '· reparent：子树整体改挂；mode=children_only 表示把直接子节点拍平到新父节点、自身不动。',
         '· delete：软删除（直接子节点上提到祖父）。dry_run:true 只预检不删；migrate_relations_to 先迁关系再删。',

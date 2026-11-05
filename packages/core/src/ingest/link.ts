@@ -400,6 +400,10 @@ export async function linkQuestions(
 
   // 已经有挂载的题直接跳过（manual / 之前的 ai 建议都算）：重复挂载不会覆盖手工边，
   // 但会不断往同一题上叠 AI 边，越跑越脏。
+  //
+  // R61：判据必须用 `liveKnowledgeIds`——**只算活的知识点**。
+  // 曾用 `findKnowledgeIds`（不过滤软删），于是「关联指向已删节点」的题
+  // 被当成「已有挂载」永久跳过，重挂永远轮不到它（实测 6 道题如此）。
   const pending: number[] = []
   for (let i = 0; i < inputs.length; i++) {
     const q = inputs[i]
@@ -409,7 +413,7 @@ export async function linkQuestions(
       stats.unlinked++
       continue
     }
-    if (q.question_id && !opts.overwrite && repo.findKnowledgeIds(q.question_id).length > 0) {
+    if (q.question_id && !opts.overwrite && repo.liveKnowledgeIds(q.question_id).length > 0) {
       decisions[i]!.note = '已有挂载，跳过（--link-overwrite 可重挂）'
       continue
     }

@@ -291,6 +291,9 @@
 
 /* ---- 图谱视图（模块2） ---- */
 .graph-main { padding: 0; display: flex; flex-direction: column; }
+/* R61 题库视图：组件自带左右两栏（范围树 + 题列表），去掉 .detail 的内边距，
+   并让它占满高度（内部两栏各自滚动，页面本身不滚）。 */
+.questions-main { padding: 0; display: flex; min-height: 0; }
 .graph-view { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .graph-toolbar {
   display: flex;

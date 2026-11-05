@@ -45,6 +45,14 @@ export interface ExtractedQuestion {
    * 改一次格式就会静默失配。
    */
   question_no?: string
+  /**
+   * 卷内大题标题（R61），如「一、单项选择题」。
+   *
+   * 只有「确定性切分」那条路（`exercise-sheet.ts` 的 `SheetGroup.title`）才有——
+   * 它同时决定了落库时的 `paper_part` 归属。模型抽题那条路不给（模型认出来的
+   * 分组标题不稳定，两次跑可能不一样）。
+   */
+  paper_part?: string
   needs_review?: boolean
   issues?: string[]
 }

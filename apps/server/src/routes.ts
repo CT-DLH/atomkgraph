@@ -23,6 +23,15 @@ import {
   JudgeService,
   QuestionService,
   ChatService,
+  QuestionQueryService,
+  PaperRepository,
+  PaperPlanner,
+  decodeCursor,
+  findRelinkTargets,
+  relinkQuestions,
+  pruneStaleLinks,
+  backfillVariants,
+  listVariantFamilies,
   createEmbedder,
   type Embedder,
   type EmbeddingFn,
@@ -39,6 +48,7 @@ import {
   LLMError,
   loadConfig,
   llmConfigFrom,
+  chatDetailed,
   parseFile,
   loadParsed,
   defaultCacheDir,
@@ -62,8 +72,9 @@ import {
 } from '@atomkgraph/core'
 import { runBatchOps, type BatchItemResult, type BatchOp } from './batch.js'
 import { buildGraphData, buildGraphWithTags, graphStats, computeMainline, mainlineToChain, shortestPath } from '@atomkgraph/graph-engine'
-import type { KnowledgeType, DiagramLang } from '@atomkgraph/shared'
-import { DIAGRAM_LANGS, FieldOpError } from '@atomkgraph/shared'
+import type { KnowledgeType, DiagramLang, QuestionSort, QuestionTier } from '@atomkgraph/shared'
+import { DIAGRAM_LANGS, FieldOpError, isQuestionSort, QUESTION_SORTS } from '@atomkgraph/shared'
+import type { QuestionScope, DifficultyBand } from '@atomkgraph/core'
 // R50：侧边对话的工具目录与 MCP **同源**。这里只注入传输层（app.inject），
 // 工具定义、参数 schema、处理器都在 shared 里，两边不可能各自漂移。
 import { createApi, type ApiTransport } from '@atomkgraph/shared/agent'
@@ -145,6 +156,10 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
   const questions = new QuestionRepository(db)
   // R19：题目概述生成（AI 写一句话考点概述，替代折叠行的字符截断）
   const questionSvc = new QuestionService(db)
+  // R61：题目视图查询（范围/层级/Facets/游标分页）
+  const qview = new QuestionQueryService(db)
+  // R61：卷（整卷视角的容器，只在录入时设置）
+  const papers = new PaperRepository(db)
   const relations = new RelationRepository(db)
   const importer = new ImportService(db)
   const quiz = new QuizService(db, review)
@@ -212,7 +227,8 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
   const chat = new ChatService(db, {
     api: chatApi,
     // 对话模型从设置页现取：改完下一轮即生效，不必重启服务。
-    resolveCfg: () => llmConfigFrom(settings.get().chat),
+    // R62：多档配置，取「当前启用」那一档；一档都没有则退回 mock（llmConfigFrom 会兜住）。
+    resolveCfg: () => llmConfigFrom(settings.activeChatProfile() ?? {}),
     resolveImage: opts.assetsDir ? (url) => readAssetAsDataUrl(opts.assetsDir!, url) : undefined,
   })
 
@@ -1129,9 +1145,35 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
     }
   })
 
-  /** L3：把预览结果落库。默认整批一个事务；逐题按指纹查重（命中则 skipped）。 */
+  /**
+   * L3：把预览结果落库。默认整批一个事务；逐题按指纹查重（命中则 skipped）。
+   *
+   * R61：可选 `paper` —— 传了就**建卷并把题归入卷内**（`paper_order` 由落库层
+   * 顺序生成）。不传则全进散题池（老行为，零回归）。
+   *
+   * 为什么卷要在这一步建而不是更早：卷面顺序取决于**实际落库的题**——
+   * 预览阶段用户可能勾掉几道题，那时定顺序会留空洞。
+   */
   app.post('/api/ingest/apply', async (req, reply) => {
-    const body = req.body as { questions?: unknown[]; force?: boolean; allowPartial?: boolean }
+    const body = req.body as {
+      questions?: unknown[]
+      force?: boolean
+      allowPartial?: boolean
+      /** R61 建卷参数。`identity_key` 是幂等身份（同一份材料不建第二张卷）。 */
+      paper?: {
+        title?: string
+        identity_key?: string
+        kind?: string
+        year?: number | null
+        term?: string
+        subject?: string
+        org?: string
+        source_file?: string
+        confirmed?: boolean
+      }
+      /** 兼容旧调用方：只给 sourceHash 时不建卷 */
+      source_hash?: string
+    }
     if (!body || !Array.isArray(body.questions) || body.questions.length === 0) {
       return reply.code(400).send({ error: 'questions 必填且为非空数组' })
     }
@@ -1143,11 +1185,54 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
         return reply.code(400).send({ error: `questions[${i}].content 不能为空`, index: i })
       }
     }
+
+    // R61：建卷。`identity_key` 或 `title` 缺一就不建（见 PaperPlanner.plan 的说明：
+    // 一份没名字的材料不该冒充一张卷）。大题标题取题里首次出现的 `paper_part`，
+    // 那正是卷面顺序。
+    let paperCtx: ReturnType<PaperPlanner['plan']> = null
+    if (body.paper && (body.paper.identity_key || body.paper.title)) {
+      const partTitles: string[] = []
+      const seen = new Set<string>()
+      for (const q of qs) {
+        const t = (q.paper_part ?? '').trim()
+        if (!t || seen.has(t)) continue
+        seen.add(t)
+        partTitles.push(t)
+      }
+      paperCtx = new PaperPlanner(db).plan(
+        {
+          db,
+          ...(body.paper.identity_key ? { identityKey: body.paper.identity_key } : {}),
+          title: body.paper.title ?? '',
+          ...(body.paper.kind ? { kind: body.paper.kind as never } : {}),
+          ...(body.paper.year !== undefined ? { year: body.paper.year } : {}),
+          ...(body.paper.term ? { term: body.paper.term } : {}),
+          ...(body.paper.subject ? { subject: body.paper.subject } : {}),
+          ...(body.paper.org ? { org: body.paper.org } : {}),
+          ...(body.paper.source_file ? { sourceFile: body.paper.source_file } : {}),
+          ...(body.paper.confirmed !== undefined ? { confirmed: body.paper.confirmed } : {}),
+        },
+        partTitles,
+      )
+    }
+
     try {
-      return applyQuestions(db, qs, {
+      const r = applyQuestions(db, qs, {
         force: body.force === true,
         allowPartial: body.allowPartial === true,
+        ...(body.source_hash ? { sourceHash: body.source_hash } : {}),
+        ...(paperCtx ? { paper: paperCtx } : {}),
       })
+      return {
+        ...r,
+        // 卷相关信息单独一组，避免与题目的 created/skipped 混淆
+        paper: {
+          paper_id: r.paper_id,
+          title: paperCtx?.paper.title ?? '',
+          attached: r.paper_attached,
+          warnings: paperCtx?.warnings ?? [],
+        },
+      }
     } catch (e) {
       return reply.code(400).send({ error: (e as Error).message, code: 'APPLY_FAILED' })
     }
@@ -1229,6 +1314,73 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
     const s = settings.get().embedding
     const embedder = createEmbedder(s, settings.resolveApiKey(s))
     return { backend: embedder.label, ...(await embedder.probe()) }
+  })
+
+  /**
+   * 测试某个对话档位能否真的出话（R62）。
+   *
+   * 为什么要单独测：R61 实测同一账号下 12 个模型可用、40 个 404，
+   * 而**可用性是账号级且动态的**——今天能用的模型明天可能 404。
+   * 用户在界面上排了 5 档，必须能先在原地知道哪档是活的，
+   * 而不是切过去、发一句话、看到一个英文报错再猜。
+   *
+   * 请求体给 id 则测已存档位；给完整字段则测「还没保存的草稿」
+   * （否则用户得先存下一个可能 404 的配置才能测，本末倒置）。
+   */
+  app.post('/api/settings/chat/test', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      id?: string
+      provider?: string
+      model?: string
+      baseUrl?: string
+      apiKey?: string
+    }
+    const stored = body.id ? settings.get().chat.profiles.find((p) => p.id === body.id) : undefined
+    if (body.id && !stored) return reply.code(404).send({ error: `档位不存在：${body.id}` })
+
+    const cfg = llmConfigFrom({
+      provider: body.provider ?? stored?.provider,
+      model: body.model ?? stored?.model,
+      baseUrl: body.baseUrl ?? stored?.baseUrl,
+      // 草稿里没填 key 时，沿用该档已存的（前端拿不到明文）
+      apiKey: body.apiKey || stored?.apiKey,
+    })
+    if (!cfg.model || cfg.model === 'mock-model') {
+      return reply.code(400).send({ error: '模型名必填', code: 'MODEL_REQUIRED' })
+    }
+
+    const t0 = Date.now()
+    try {
+      // 用真链路（chatDetailed）而不是裸 fetch：这样探针能顺带暴露
+      // 「推理模型把预算吃光导致空正文」——那正是 R61 里最容易误判成「模型坏了」的一种。
+      const r = await chatDetailed(cfg, [{ role: 'user', content: '只回两个字：收到' }], {
+        maxTokens: 1024,
+        temperature: 0,
+        timeoutMs: 90_000,
+      })
+      const ms = Date.now() - t0
+      const chars = r.content.trim().length
+      return {
+        ok: chars > 0,
+        ms,
+        model: cfg.model,
+        content: r.content.slice(0, 40),
+        finish_reason: r.finish_reason,
+        reasoning_chars: r.reasoning?.length ?? 0,
+        // 空正文要给出可执行的原因，不能只说「失败」
+        hint: chars > 0 ? '' : `模型有响应但正文为空（reasoning ${r.reasoning?.length ?? 0} 字，finish=${r.finish_reason}）——推理模型可能吃光了 1024 tokens 预算`,
+      }
+    } catch (e) {
+      const err = e as LLMError
+      return {
+        ok: false,
+        ms: Date.now() - t0,
+        model: cfg.model,
+        error: err.message,
+        code: err.code ?? 'PROBE_FAILED',
+        status: (err.detail as { status?: number } | undefined)?.status,
+      }
+    }
   })
 
   // ---- 召回层（R7）：多路融合，只给候选不做判定 ----
@@ -1489,13 +1641,16 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
    * - `knowledge_id`：只列关联该知识点的题（直接关联，不含子孙）
    * - `subtree=true`：配合 `knowledge_id`——把子孙节点的题**一并**列出。
    *   解决「按父节点查返回空、误以为题没录入」：题关联的是子节点。
-   * - `source=ai|manual`：按来源类别过滤（`source_detail` 才是具体出处）
+   * - `source`：按来源类别过滤（`source_detail` 才是具体出处）。
+   *   **不再白名单**（R61）：旧实现写成 `q.source === 'ai' || q.source === 'manual'`，
+   *   于是 `?source=exam`（库里真有 24 道）的条件被静默丢弃 → 返回全库，
+   *   用户以为筛了真题、看到的是所有题。现在未知取值**显式 400**。
    * - `since` / `until`：`create_time` 范围（ISO 时间串，闭区间）
    * - `mode=summary`：只回定位用的摘要（题干截断到 80 字、不含解析），
    *   避免全库列表一次刷屏几十道完整题干 + 全套解析
    * - `limit`：最多几条
    */
-  app.get('/api/questions', async (req) => {
+  app.get('/api/questions', async (req, reply) => {
     const q = (req.query ?? {}) as {
       knowledge_id?: string
       subtree?: string
@@ -1504,23 +1659,590 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
       until?: string
       mode?: string
       limit?: string
+      // ---- R61 题目视图参数 ----
+      scope?: string
+      tier?: string
+      coverage_min?: string
+      coverage_max?: string
+      type?: string
+      band?: string
+      difficulty_min?: string
+      difficulty_max?: string
+      paper_id?: string
+      paper_part_id?: string
+      has_answer?: string
+      needs_review?: string
+      has_subs?: string
+      has_summary?: string
+      stale_only?: string
+      single_domain?: string
+      q?: string
+      sort?: string
+      cursor?: string
+      offset?: string
+      with_facets?: string
+      with_total?: string
     }
-    let knowledgeIds: string[] | undefined
-    if (q.knowledge_id) {
-      knowledgeIds =
-        q.subtree === 'true' || q.subtree === '1'
-          ? [q.knowledge_id, ...knowledge.descendantIds(q.knowledge_id)]
-          : [q.knowledge_id]
+    // R61：来源过滤**不做白名单静默丢弃**。旧实现写成
+    // `q.source === 'ai' || q.source === 'manual' ? q.source : undefined`，
+    // 于是 `?source=exam`（库里真有 24 道）的条件被丢掉 → 返回全库。
+    // 现在改成：按**库里实际存在的取值**校验，不在其中就 400 并列出可选值。
+    // 这样既不限制新来源（新值一落库立刻可筛），又能让拼错的值立刻暴露。
+    const sourceRaw = typeof q.source === 'string' && q.source.trim() ? q.source.trim() : undefined
+    if (sourceRaw !== undefined) {
+      const available = questions.distinctSources()
+      if (!available.includes(sourceRaw)) {
+        return reply.code(400).send({
+          error: `unknown source: ${sourceRaw}`,
+          code: 'UNKNOWN_SOURCE',
+          available,
+        })
+      }
     }
-    const n = q.limit !== undefined ? Number(q.limit) : undefined
-    return questions.list({
-      knowledgeIds,
-      source: q.source === 'ai' || q.source === 'manual' ? q.source : undefined,
+
+    // ---- 是否走 R61 视图路径 ----
+    // 判断依据：**只要用了任何一个视图专属参数**，就走新路径；否则保持旧行为。
+    // 为什么不一律走新路径：`akg_list_questions` / CLI `akg questions` 依赖旧返回
+    // 形状（裸数组）与旧默认顺序（create_time）。改形状会让 MCP/CLI 静默错位。
+    //
+    // ⚠️ `limit` / `mode` **不算视图信号**：两个路径都支持它们，MCP 经常只传 limit。
+    // 想要视图形状的客户端自然会给 `sort` / `scope` / `with_facets` / `cursor` / `offset`
+    // 中的一个——这既是「我要视图」的意图表达，也让旧调用方零改动。
+    const viewOnlyKeys = [
+      'scope',
+      'tier',
+      'coverage_min',
+      'coverage_max',
+      'type',
+      'band',
+      'difficulty_min',
+      'difficulty_max',
+      'paper_id',
+      'paper_part_id',
+      'has_answer',
+      'needs_review',
+      'has_subs',
+      'has_summary',
+      'stale_only',
+      'single_domain',
+      'q',
+      'sort',
+      'cursor',
+      'offset',
+      'with_facets',
+      'with_total',
+    ] as const
+    const usesView = viewOnlyKeys.some((k) => q[k] !== undefined && q[k] !== '')
+    if (!usesView) {
+      // === 旧路径（向后兼容，MCP / CLI 依赖）===
+      let knowledgeIds: string[] | undefined
+      if (q.knowledge_id) {
+        knowledgeIds =
+          q.subtree === 'true' || q.subtree === '1'
+            ? [q.knowledge_id, ...knowledge.descendantIds(q.knowledge_id)]
+            : [q.knowledge_id]
+      }
+      const n = q.limit !== undefined ? Number(q.limit) : undefined
+      return questions.list({
+        knowledgeIds,
+        ...(sourceRaw !== undefined ? { source: sourceRaw } : {}),
+        since: q.since || undefined,
+        until: q.until || undefined,
+        mode: q.mode === 'summary' ? 'summary' : 'full',
+        limit: n !== undefined && Number.isFinite(n) ? n : undefined,
+      })
+    }
+
+    // === R61 视图路径 ===
+    // `knowledge_id` 与 `scope=kn_xxx` 是同一件事的两种写法，都接受
+    // （前端已有链接用前者，新视图用后者）。
+    const scopeParam = q.scope ?? (q.knowledge_id ? 'knowledge' : undefined)
+    let scope: QuestionScope | undefined
+    if (scopeParam === 'unassigned') scope = { kind: 'unassigned' }
+    else if (scopeParam === 'orphan') scope = { kind: 'orphan' }
+    else if (scopeParam === 'all' || scopeParam === undefined) scope = { kind: 'all' }
+    else if (scopeParam === 'knowledge' && q.knowledge_id) scope = { kind: 'knowledge', id: q.knowledge_id }
+    else if (scopeParam.startsWith('kn_')) scope = { kind: 'knowledge', id: scopeParam }
+    else {
+      return reply.code(400).send({
+        error: `无法识别的 scope：${scopeParam}（可写 all / unassigned / orphan / 知识点 id）`,
+        code: 'BAD_SCOPE',
+      })
+    }
+
+    // 排序模式：用 shared 的白名单校验，拼错的值**不静默回落默认**
+    // （回落会让「按难度排」静默变成「按优先级排」，用户以为功能坏了）。
+    if (q.sort !== undefined && q.sort !== '' && !isQuestionSort(q.sort)) {
+      return reply.code(400).send({
+        error: `无法识别的 sort：${q.sort}`,
+        code: 'BAD_SORT',
+        available: [...QUESTION_SORTS],
+      })
+    }
+    const sort = isQuestionSort(q.sort) ? (q.sort as QuestionSort) : 'priority'
+
+    // 游标：非法游标是**客户端错误**，不是「从头开始」——
+    // 静默从头会让翻页在第 2 页突然跳回第 1 页，且无任何提示。
+    let cursor = null
+    if (q.cursor) {
+      cursor = decodeCursor(q.cursor)
+      if (cursor === null) {
+        return reply.code(400).send({ error: 'cursor 无法解码（应为后端返回的原样字符串）', code: 'BAD_CURSOR' })
+      }
+    }
+
+    const num = (v: string | undefined): number | undefined => {
+      if (v === undefined || v === '') return undefined
+      const n = Number(v)
+      return Number.isFinite(n) ? n : undefined
+    }
+    const bool = (v: string | undefined): boolean | undefined => {
+      if (v === undefined || v === '') return undefined
+      return v === '1' || v === 'true'
+    }
+    const list = (v: string | undefined): string[] | undefined => {
+      if (!v) return undefined
+      const parts = v.split(',').map((s) => s.trim()).filter(Boolean)
+      return parts.length ? parts : undefined
+    }
+
+    const tiers = list(q.tier) as QuestionTier[] | undefined
+    if (tiers && tiers.some((t) => t !== 'basic' && t !== 'comprehensive' && t !== 'unlinked')) {
+      return reply.code(400).send({ error: `tier 只能是 basic / comprehensive / unlinked`, code: 'BAD_TIER' })
+    }
+    const bands = list(q.band) as DifficultyBand[] | undefined
+    if (bands && bands.some((b) => !['hard', 'tough', 'medium', 'easy'].includes(b))) {
+      return reply.code(400).send({
+        error: 'band 只能是 hard / tough / medium / easy',
+        code: 'BAD_BAND',
+      })
+    }
+
+    const withFacets = q.with_facets === '1' || q.with_facets === 'true'
+    const queryInput = {
+      scope,
+      includeSubtree: q.subtree !== 'false' && q.subtree !== '0',
+      singleDomain: bool(q.single_domain),
+      tiers,
+      coverageMin: num(q.coverage_min),
+      coverageMax: num(q.coverage_max),
+      types: list(q.type),
+      bands,
+      difficultyMin: num(q.difficulty_min),
+      difficultyMax: num(q.difficulty_max),
+      // `paper_id=''`（空串）是**有意义的**：只看散题池。
+      // 所以判断用 `!== undefined`，不能用 truthy——空串会被误当成「没传」。
+      ...(q.paper_id !== undefined
+        ? { paperId: q.paper_id === 'none' ? '' : q.paper_id }
+        : {}),
+      ...(q.paper_part_id ? { paperPartId: q.paper_part_id } : {}),
+      ...(sourceRaw !== undefined ? { source: sourceRaw } : {}),
       since: q.since || undefined,
       until: q.until || undefined,
-      mode: q.mode === 'summary' ? 'summary' : 'full',
-      limit: n !== undefined && Number.isFinite(n) ? n : undefined,
+      hasAnswer: bool(q.has_answer),
+      needsReview: bool(q.needs_review),
+      hasSubs: bool(q.has_subs),
+      hasSummary: bool(q.has_summary),
+      staleOnly: bool(q.stale_only),
+      q: q.q || undefined,
+      sort,
+      limit: num(q.limit),
+      offset: num(q.offset),
+      cursor,
+      mode: q.mode === 'summary' ? ('summary' as const) : ('full' as const),
+    }
+    const result = qview.query(queryInput)
+    const facets = withFacets ? qview.facets(queryInput) : undefined
+    return { ...result, ...(facets ? { facets } : {}) }
+  })
+
+  /**
+   * R61：「题库 → 按知识点」Tab 的分组数据。
+   *
+   * 归属口径与答题记掌握度的落点**同源**（每道题取最深的活关联节点），
+   * 否则会出现「视图说这题属于『数列极限』、答错却把掌握度记到『微积分』」。
+   *
+   * 只返回**有题的**分组——实测 994 个节点里只有 328 个有题。
+   */
+  app.get('/api/questions/groups/by-knowledge', async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>
+    const scopeParam = q.scope ?? (q.knowledge_id ? 'knowledge' : 'all')
+    let scope: QuestionScope | undefined
+    if (scopeParam === 'unassigned') scope = { kind: 'unassigned' }
+    else if (scopeParam === 'orphan') scope = { kind: 'orphan' }
+    else if (scopeParam === 'all' || scopeParam === undefined) scope = { kind: 'all' }
+    else if (scopeParam === 'knowledge' && q.knowledge_id) scope = { kind: 'knowledge', id: q.knowledge_id }
+    else if (scopeParam.startsWith('kn_')) scope = { kind: 'knowledge', id: scopeParam }
+    else {
+      return reply.code(400).send({ error: `无法识别的 scope：${scopeParam}`, code: 'BAD_SCOPE' })
+    }
+    return qview.groupsByKnowledge({
+      scope,
+      includeSubtree: q.subtree !== 'false' && q.subtree !== '0',
+      ...(q.source ? { source: q.source } : {}),
+      ...(q.type ? { types: q.type.split(',').map((s) => s.trim()).filter(Boolean) } : {}),
     })
+  })
+
+  /**
+   * R61：「题库 → 按卷」Tab 的分组数据。
+   *
+   * **不设题数门槛**（用户明确要求：1 题也是卷），所以不合并小卷——
+   * 由 UI 决定怎么展示。散题池（`paper_id=''`）永远作为一个分组出现，
+   * 因为实测 46% 的微积分题没有任何来源分组。
+   */
+  app.get('/api/questions/groups/by-paper', async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>
+    const scopeParam = q.scope ?? (q.knowledge_id ? 'knowledge' : 'all')
+    let scope: QuestionScope | undefined
+    if (scopeParam === 'unassigned') scope = { kind: 'unassigned' }
+    else if (scopeParam === 'orphan') scope = { kind: 'orphan' }
+    else if (scopeParam === 'all' || scopeParam === undefined) scope = { kind: 'all' }
+    else if (scopeParam === 'knowledge' && q.knowledge_id) scope = { kind: 'knowledge', id: q.knowledge_id }
+    else if (scopeParam.startsWith('kn_')) scope = { kind: 'knowledge', id: scopeParam }
+    else {
+      return reply.code(400).send({ error: `无法识别的 scope：${scopeParam}`, code: 'BAD_SCOPE' })
+    }
+    return qview.groupsByPaper({
+      scope,
+      includeSubtree: q.subtree !== 'false' && q.subtree !== '0',
+      ...(q.source ? { source: q.source } : {}),
+      ...(q.type ? { types: q.type.split(',').map((s) => s.trim()).filter(Boolean) } : {}),
+    })
+  })
+
+  // ================= R61 卷（整卷视角） =================
+
+  /**
+   * 卷列表。带统计（题数 / 基础 / 综合 / 未关联），按年份倒序。
+   *
+   * `include_loose=1` 时在开头插入一个虚拟的「散题池」条目——
+   * 它不是数据库里的行（`paper_id=''`），但 UI 需要它和真实卷并列显示。
+   */
+  app.get('/api/papers', async (req) => {
+    const q = (req.query ?? {}) as { kind?: string; include_loose?: string }
+    const list = papers.findAll(q.kind ? { kind: q.kind as never } : {})
+    const withLoose = q.include_loose === '1' || q.include_loose === 'true'
+    if (!withLoose) return list
+    const loose = qview.query({ paperId: '', limit: 1 })
+    return [
+      {
+        paper_id: '',
+        identity_key: '',
+        title: '散题池（未归卷）',
+        kind: 'manual',
+        year: null,
+        term: '',
+        subject: '',
+        org: '',
+        total_score: 0,
+        duration_min: 0,
+        source_file: '',
+        source_hash: '',
+        note: '还没归入任何卷的题。可在题库视图里多选后归卷。',
+        confirmed: true,
+        create_time: '',
+        update_time: '',
+        parts: [],
+        question_count: loose.total,
+        basic_count: 0,
+        comprehensive_count: 0,
+        unlinked_count: 0,
+        is_loose: true,
+      },
+      ...list,
+    ]
+  })
+
+  /** 单卷详情：卷头 + 大题（含各题数）+ 统计。 */
+  app.get('/api/papers/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const p = papers.detail(id)
+    if (!p) return reply.code(404).send({ error: '卷不存在' })
+    return p
+  })
+
+  /** 建卷（手工组卷 / 导入预检）。`confirmed` 省略 = false（预检产物）。 */
+  app.post('/api/papers', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      title?: string
+      kind?: string
+      year?: number | null
+      term?: string
+      subject?: string
+      org?: string
+      total_score?: number
+      duration_min?: number
+      note?: string
+      identity_key?: string
+      source_file?: string
+      source_hash?: string
+      confirmed?: boolean
+    }
+    if (!body.title || !body.title.trim()) {
+      return reply.code(400).send({ error: 'title 必填', code: 'NO_TITLE' })
+    }
+    // 显式传了 identity_key 且已存在已确认的卷 → 复用而不是新建副本。
+    // 副本会立刻污染「2025 期末」的统计（同一年出现两张卷，题分散在两边）。
+    if (body.identity_key) {
+      const existing = papers.findByIdentityKey(body.identity_key)
+      if (existing) return { ...existing, reused: true }
+    }
+    return papers.create({
+      title: body.title.trim(),
+      kind: body.kind as never,
+      year: body.year ?? null,
+      term: body.term,
+      subject: body.subject,
+      org: body.org,
+      totalScore: body.total_score,
+      durationMin: body.duration_min,
+      note: body.note,
+      identityKey: body.identity_key,
+      sourceFile: body.source_file,
+      sourceHash: body.source_hash,
+      confirmed: body.confirmed === true,
+    })
+  })
+
+  /**
+   * 编辑卷。**只改卷头**（标题/年份/满分/确认等），不动卷内题。
+   *
+   * `confirmed: true` 把导入预检产物转成正式卷（此后才参与 identity_key 复用）。
+   */
+  app.patch('/api/papers/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body ?? {}) as Record<string, unknown>
+    const updated = papers.update(id, {
+      ...(body.title !== undefined ? { title: String(body.title) } : {}),
+      ...(body.kind !== undefined ? { kind: body.kind as never } : {}),
+      ...(body.year !== undefined ? { year: body.year === null ? null : Number(body.year) } : {}),
+      ...(body.term !== undefined ? { term: String(body.term) } : {}),
+      ...(body.subject !== undefined ? { subject: String(body.subject) } : {}),
+      ...(body.org !== undefined ? { org: String(body.org) } : {}),
+      ...(body.total_score !== undefined ? { totalScore: Number(body.total_score) } : {}),
+      ...(body.duration_min !== undefined ? { durationMin: Number(body.duration_min) } : {}),
+      ...(body.note !== undefined ? { note: String(body.note) } : {}),
+      ...(body.confirmed !== undefined ? { confirmed: body.confirmed === true } : {}),
+    })
+    if (!updated) return reply.code(404).send({ error: '卷不存在' })
+    return updated
+  })
+
+  /**
+   * 删卷。**不删题**——题退回散题池（`paper_id=''`），与知识点软删时
+   * 「子节点上提」同一个思路：不留孤儿，也不误删内容。
+   * 返回 `detached_questions` 让调用方看得见影响面。
+   */
+  app.delete('/api/papers/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const r = papers.remove(id)
+    if (!r.removed) return reply.code(404).send({ error: '卷不存在' })
+    return { ok: true, detached_questions: r.detached_questions }
+  })
+
+  /** 卷内大题列表（按 sort_order）。 */
+  app.get('/api/papers/:id/parts', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    if (!papers.findById(id)) return reply.code(404).send({ error: '卷不存在' })
+    return papers.findParts(id)
+  })
+
+  /** 新增（或复用）卷内大题。同名幂等——不叠重复大题。 */
+  app.post('/api/papers/:id/parts', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    if (!papers.findById(id)) return reply.code(404).send({ error: '卷不存在' })
+    const body = (req.body ?? {}) as {
+      title?: string
+      kind?: string
+      sort_order?: number
+      full_score?: number
+      instruction?: string
+    }
+    if (!body.title || !body.title.trim()) {
+      return reply.code(400).send({ error: 'title 必填', code: 'NO_TITLE' })
+    }
+    return papers.ensurePart({
+      paperId: id,
+      title: body.title.trim(),
+      kind: body.kind,
+      sortOrder: body.sort_order,
+      fullScore: body.full_score,
+      instruction: body.instruction,
+    })
+  })
+
+  /**
+   * 把题挂进卷 / 移出卷（人工归卷）。
+   *
+   * `paper_order` **由服务端顺序生成**，不由调用方给——调用方给顺序等于
+   * 每次重挂都换一个卷面顺序。传了 `paper_part_id` 就从该大题的现有最大序号接着排。
+   *
+   * 支持批量：`{ question_ids: [...], paper_id, paper_part_id }`。
+   */
+  app.post('/api/papers/:id/attach', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body ?? {}) as {
+      question_ids?: string[]
+      paper_part_id?: string
+      /** 传 `''` = 移出卷（退回散题池） */
+      detach?: boolean
+      paper_no_prefix?: string
+    }
+    if (!Array.isArray(body.question_ids) || body.question_ids.length === 0) {
+      return reply.code(400).send({ error: 'question_ids 必填且非空', code: 'NO_QUESTIONS' })
+    }
+    // 空 paper_id 也是合法目标（退回散题池），所以不能只判 truthy
+    const targetPaper = id
+    const detach = body.detach === true
+    if (!detach && !papers.findById(targetPaper)) {
+      return reply.code(404).send({ error: '卷不存在' })
+    }
+    if (body.paper_part_id && !papers.findPart(body.paper_part_id)) {
+      return reply.code(404).send({ error: `大题不存在：${body.paper_part_id}`, code: 'PART_NOT_FOUND' })
+    }
+
+    const missing: string[] = []
+    let attached = 0
+    // `paper_order` 是**全卷**连续递增的排序键（不按大题分段）——
+    // 按 part 查最大值会让两个大题都从 1 开始，卷面顺序错乱。
+    let order = detach ? 0 : papers.maxPaperOrder(targetPaper)
+    const now = new Date().toISOString()
+    const run = db.transaction(() => {
+      for (const qid of body.question_ids!) {
+        if (!questions.findById(qid)) {
+          missing.push(qid)
+          continue
+        }
+        if (detach) {
+          db.prepare(
+            "UPDATE question SET paper_id = '', paper_part_id = '', paper_no = '', paper_order = 0, update_time = ? WHERE question_id = ?",
+          ).run(now, qid)
+        } else {
+          order++
+          db.prepare(
+            'UPDATE question SET paper_id = ?, paper_part_id = ?, paper_no = ?, paper_order = ?, update_time = ? WHERE question_id = ?',
+          ).run(targetPaper, body.paper_part_id ?? '', String(order), order, now, qid)
+        }
+        attached++
+      }
+    })
+    run()
+    // 缺失的题要报出来，不能只回「成功 N 道」——否则调用方不知道有几道没挂上
+    return {
+      ok: missing.length === 0,
+      attached,
+      missing,
+      paper_id: detach ? '' : targetPaper,
+    }
+  })
+
+  /**
+   * R61：把「没有活关联」的题重新挂到知识点上。
+   *
+   * **默认 dry_run**（`apply` 省略/false）：只算不写，返回每道题挂到哪、
+   * 或为什么挂不上。挂载会污染按知识点分组的统计，值得先看一遍。
+   *
+   * 实测库里有 18 道这种题（12 道零关联 + 6 道只有失效关联）。
+   *
+   * `scope_id` 在知识树太大时必须给——`linkQuestions` 的 prompt 预算有上限
+   * （约 2400 节点 / 60000 字符），超了会**报错**而不是只喂半棵树。
+   */
+  app.post('/api/questions/relink', async (req, reply) => {
+    const body = (req.body ?? {}) as {
+      question_ids?: string[]
+      scope_id?: string
+      min_confidence?: number
+      max_picks?: number
+      apply?: boolean
+      limit?: number
+    }
+    const targets = findRelinkTargets(db, {
+      ...(body.question_ids?.length ? { questionIds: body.question_ids } : {}),
+      ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
+    })
+    if (targets.length === 0) {
+      return {
+        targets: 0,
+        linked: 0,
+        no_candidate: 0,
+        failed: 0,
+        links: 0,
+        items: [],
+        stats: { llm_calls: 0, nodes: 0, invalid: 0, low_confidence: 0 },
+        dry_run: body.apply !== true,
+      }
+    }
+    try {
+      const r = await relinkQuestions({
+        db,
+        ...(body.scope_id ? { scopeId: body.scope_id } : {}),
+        ...(typeof body.min_confidence === 'number' ? { minConfidence: body.min_confidence } : {}),
+        ...(typeof body.max_picks === 'number' ? { maxPicks: body.max_picks } : {}),
+        apply: body.apply === true,
+        ...(body.question_ids?.length ? { questionIds: body.question_ids } : {}),
+      })
+      return { ...r, dry_run: body.apply !== true }
+    } catch (e) {
+      return llmErrorReply(reply, e, 'POST /api/questions/relink')
+    }
+  })
+
+  /**
+   * R61：清理失效关联（**不可逆**，默认干跑）。
+   *
+   * 删掉边之后，即使被软删的知识点恢复，那道题也不会再自动挂回去。
+   * 建议顺序：先跑 `/api/questions/relink` 把能挂的挂上，再考虑清理剩下的死边。
+   */
+  app.post('/api/questions/prune-stale-links', async (req) => {
+    const body = (req.body ?? {}) as { dry_run?: boolean; question_ids?: string[] }
+    // 默认干跑：真删必须显式 `dry_run: false`
+    const r = pruneStaleLinks(db, {
+      dryRun: body.dry_run !== false,
+      ...(body.question_ids?.length ? { questionIds: body.question_ids } : {}),
+    })
+    return r
+  })
+
+  /**
+   * R61-P5：变式反填 —— 把 `source_detail` 里写着「变式」的题关联到原题。
+   *
+   * **默认干跑**（`apply` 省略/false）：`variant_of` 是人也能编辑的字段，
+   * 先看一遍「会关联谁到谁」再决定。
+   *
+   * 实测背景：`variant_of` 字段 v19 就建好了，但全库 **0 条**——它只在导入时
+   * 由 `dedupe` 判定写入，而历史数据都是手工/脚本录入的，从没走过那条路。
+   * 同时有 **5 道**题的 `source_detail` 明确写着「自编变式·…」——
+   * 人脑里早有变式概念，只是数据库不知道。
+   */
+  app.post('/api/questions/variants/backfill', async (req) => {
+    const body = (req.body ?? {}) as { apply?: boolean; question_ids?: string[] }
+    return backfillVariants(db, {
+      apply: body.apply === true,
+      ...(body.question_ids?.length ? { questionIds: body.question_ids } : {}),
+    })
+  })
+
+  /** R61-P5：题族列表（根 + 变式）。默认只列 ≥2 道题的族。 */
+  app.get('/api/questions/variants', async (req) => {
+    const q = (req.query ?? {}) as { root_id?: string }
+    return listVariantFamilies(db, q.root_id ? { rootIds: [q.root_id] } : {})
+  })
+
+  /** R61-P5：某道题所属的族（含它是根还是变式）。 */
+  app.get('/api/questions/:id/variants', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const q0 = questions.findById(id)
+    if (!q0) return reply.code(404).send({ error: '题目不存在' })
+    // 自己是变式 → 族根是 variant_of；自己是根 → 族根是自己
+    const rootId = q0.variant_of || id
+    const families = listVariantFamilies(db, { rootIds: [rootId] })
+    return {
+      question_id: id,
+      role: q0.variant_of ? ('variant' as const) : ('root' as const),
+      root_id: rootId,
+      family: families[0] ?? null,
+    }
   })
 
   /**
@@ -1646,7 +2368,7 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
    * 某知识点的配套题目（R26：同样支持 subtree / source / since / until / mode / limit，
    * 语义与 `GET /api/questions` 一致；默认仍是「直接关联 + 完整字段」）。
    */
-  app.get('/api/knowledge/:id/questions', async (req) => {
+  app.get('/api/knowledge/:id/questions', async (req, reply) => {
     const { id } = req.params as { id: string }
     const q = (req.query ?? {}) as {
       subtree?: string
@@ -1655,19 +2377,67 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
       until?: string
       mode?: string
       limit?: string
+      /** R61：`with_total=1` 时回 `{items,total,has_more}`（默认裸数组，兼容 MCP/CLI） */
+      with_total?: string
+    }
+    // R61：与 `GET /api/questions` 同一口径——来源值按库里实际值校验，
+    // 未知值 400，绝不静默丢弃筛选条件。
+    const sourceRaw = typeof q.source === 'string' && q.source.trim() ? q.source.trim() : undefined
+    if (sourceRaw !== undefined) {
+      const available = questions.distinctSources()
+      if (!available.includes(sourceRaw)) {
+        return reply.code(400).send({
+          error: `unknown source: ${sourceRaw}`,
+          code: 'UNKNOWN_SOURCE',
+          available,
+        })
+      }
     }
     const n = q.limit !== undefined ? Number(q.limit) : undefined
-    return questions.list({
-      knowledgeIds:
-        q.subtree === 'true' || q.subtree === '1'
-          ? [id, ...knowledge.descendantIds(id)]
-          : [id],
-      source: q.source === 'ai' || q.source === 'manual' ? q.source : undefined,
+    const limit = n !== undefined && Number.isFinite(n) ? n : undefined
+    const knowledgeIds =
+      q.subtree === 'true' || q.subtree === '1'
+        ? [id, ...knowledge.descendantIds(id)]
+        : [id]
+
+    // R61：详情页只要前 N 条 + **总数**（用于「显示前 3 / 共 8」与「查看全部」出口）。
+    //
+    // 为什么必须单独查一次总数：`questions.list({limit})` 只回一个有上限的数组，
+    // 调用方拿 `array.length` 当总数会得到 `min(N, 真实数)`——实测症状是
+    // 详情页显示「配套题目（3）」而实际有 8 条，且「查看全部」按钮因为
+    // `total > items.length` 恒假而**永远不出现**（用户根本没有入口看到剩下的 5 条）。
+    //
+    // 默认**仍返回裸数组**（MCP `akg_list_questions` / CLI 依赖此形状），
+    // 只有显式 `with_total=1` 才回 `{ items, total, has_more }`。
+    const wantsTotal = q.with_total === '1' || q.with_total === 'true'
+    if (!wantsTotal) {
+      return questions.list({
+        knowledgeIds,
+        ...(sourceRaw !== undefined ? { source: sourceRaw } : {}),
+        since: q.since || undefined,
+        until: q.until || undefined,
+        mode: q.mode === 'summary' ? 'summary' : 'full',
+        ...(limit !== undefined ? { limit } : {}),
+      })
+    }
+
+    // 总数：同一套过滤条件、**不带 limit**
+    const total = questions.list({
+      knowledgeIds,
+      ...(sourceRaw !== undefined ? { source: sourceRaw } : {}),
+      since: q.since || undefined,
+      until: q.until || undefined,
+      mode: 'summary',
+    }).length
+    const items = questions.list({
+      knowledgeIds,
+      ...(sourceRaw !== undefined ? { source: sourceRaw } : {}),
       since: q.since || undefined,
       until: q.until || undefined,
       mode: q.mode === 'summary' ? 'summary' : 'full',
-      limit: n !== undefined && Number.isFinite(n) ? n : undefined,
+      ...(limit !== undefined ? { limit } : {}),
     })
+    return { items, total, has_more: total > items.length }
   })
 
   // ---- 题库练习（模块4）：作答批改 + 错题集 + 抽题 ----

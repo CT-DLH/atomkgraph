@@ -136,14 +136,18 @@ export function loadVisionConfig(): LLMConfig {
  * 与 loadConfig/loadVisionConfig 的区别：那两个只认环境变量，这个认「设置页里的值」。
  */
 export function llmConfigFrom(input: {
-  provider: string
-  model: string
+  // R62：三个字段都允许缺省 —— 「一档都没配」「只填了 model」都要能构造出配置，
+  // 而不是逼调用方先判断再决定给不给默认值（那会把 'mock' 兜底逻辑散到各处）。
+  provider?: string
+  model?: string
   baseUrl?: string
   apiKey?: string
 }): LLMConfig {
   const provider = (input.provider || 'mock') as LLMConfig['provider']
   const baseUrl = input.baseUrl?.trim() || DEFAULT_BASE[provider]
-  const apiKey = input.apiKey?.trim() || envApiKey(input.provider)
+  // 注意用**已兜底的** provider 去查环境变量：`input.provider` 可能缺省，
+  // 传 undefined 进去会查不到 key，表现为「明明 .env 配了就这个 provider 却 auth 失败」。
+  const apiKey = input.apiKey?.trim() || envApiKey(provider)
   return { provider, model: input.model || 'mock-model', apiKey, baseUrl }
 }
 
@@ -272,22 +276,47 @@ async function fetchWithTimeout(url: string, init: RequestInit, overrideMs?: num
         ? LLM_TIMEOUT_MS
         : 180_000
   try {
+    /**
+     * **上限必须压在 undici 的 300s 之下**（2026-11-05 实测教训）。
+     *
+     * Node 内置 fetch（undici）有**自己的** `headersTimeout`，默认 **300s**，
+     * 它**独立于** AbortSignal 生效——先到者胜。所以把这里的 `ms` 设成 600s 是没用的：
+     * 请求跨过 300s 时 undici 先抛 `fetch failed（UND_ERR_HEADERS_TIMEOUT）`，
+     * 看起来像网络坏了，实际是我们的哨兵根本没机会响。
+     *
+     * 试过传 `dispatcher` 给全局 fetch 来调大它——这个 Node 版本直接回
+     * `UND_ERR_INVALID_ARG`（`undici` 也不是本项目依赖，不能 setGlobalDispatcher）。
+     * 所以改为**接受 300s 这个天花板**，把请求预算压到它下面，让我们自己的超时先响：
+     * 报出来的就是「请求超过 Nms 没有响应」这种能看懂、也能重试的话，
+     * 而不是一个只写着 `fetch failed` 的库内异常。
+     */
+    const capped = Math.min(ms, 290_000)
     const rt = await proxyRuntimeOf()
     if (rt) {
-      return await rt.fetch(url, { ...(init as unknown as Record<string, unknown>), signal: AbortSignal.timeout(ms) })
+      return await rt.fetch(url, { ...(init as unknown as Record<string, unknown>), signal: AbortSignal.timeout(capped) })
     }
-    return await fetch(url, { ...init, signal: AbortSignal.timeout(ms) })
+    return await fetch(url, { ...init, signal: AbortSignal.timeout(capped) })
   } catch (e) {
     const err = e as Error
     const name = err.name ?? ''
-    if (name === 'TimeoutError' || name === 'AbortError') {
-      throw new LLMError('LLM_TIMEOUT', `请求超过 ${ms}ms 没有响应（LLM_TIMEOUT_MS 可调）`, {
-        provider: url,
-      })
-    }
-    // 把 undici 的具体原因带出来：只有 `fetch failed` 时根本分不清是 DNS、代理还是超时
     const cause = (err as { cause?: { code?: string; message?: string } }).cause
     const why = cause?.code ?? cause?.message
+    /**
+     * `UND_ERR_HEADERS_TIMEOUT` 也要翻译成「超时」而不是「请求失败」。
+     *
+     * 它本来就是超时（只是由 undici 的 300s 默认值触发，而不是我们的 AbortSignal），
+     * 但原样透出 `fetch failed（UND_ERR_HEADERS_TIMEOUT）` 会让人以为网络/代理坏了，
+     * 去查 DNS、查代理、查防火墙——方向全错。实测就是这么被误导过一次。
+     */
+    if (name === 'TimeoutError' || name === 'AbortError' || why === 'UND_ERR_HEADERS_TIMEOUT') {
+      throw new LLMError(
+        'LLM_TIMEOUT',
+        `请求超过 ${Math.min(ms, 290_000)}ms 没有响应（LLM_TIMEOUT_MS 可调；` +
+          'Node 内置 fetch 另有 300s 的 headersTimeout，长生成请分次）',
+        { provider: url, ...(why ? { reason: why } : {}) },
+      )
+    }
+    // 把 undici 的具体原因带出来：只有 `fetch failed` 时根本分不清是 DNS、代理还是超时
     throw new LLMError('LLM_REQUEST_FAILED', `请求失败：${err.message}${why ? `（${why}）` : ''}`, { provider: url })
   }
 }

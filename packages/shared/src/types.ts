@@ -28,6 +28,25 @@ export type KnowledgeSource =
   | 'manual'
   | 'inferred'
 
+/**
+ * 题目来源类别。
+ *
+ * **刻意用宽松的 `string` 而不是联合类型**（R61）。理由是一条实测教训：
+ * 库里真实存在 `source='exam'` 的题目（历史导入写的「真题」标记），而
+ * `Question.source` 当时声明成 `'ai' | 'manual'`，于是读路径（路由 + repo）
+ * 用白名单把不认识的值**静默丢成 undefined** —— 传 `?source=exam` 的筛选
+ * 会退回「不过滤」，用户以为筛了真题、看到的却是全库。
+ *
+ * 这正是项目明令禁止的「静默丢弃」（R21/R26 都栽在同一处）。所以：
+ *   · 类型放宽为 string，**写入端不限制**（新来源不必改类型就能落库）；
+ *   · 筛选端**不再白名单**，未知值返回 400 而不是当没传（见 routes.ts）；
+ *   · 已知取值只作为文档与前端下拉的候选项（`KNOWN_QUESTION_SOURCES`）。
+ */
+export type QuestionSource = string
+
+/** 已知的题目来源取值（前端下拉 / MCP schema 的 enum 用，**不是**合法值全集）。 */
+export const KNOWN_QUESTION_SOURCES = ['ai', 'manual', 'exam'] as const
+
 /** 原子知识点实体（5.1） */
 export interface Knowledge {
   knowledge_id: string
@@ -217,7 +236,11 @@ export interface Question {
   review_status: ReviewStatus
   content_hash: string
   deleted_at: string | null
-  source: 'ai' | 'manual'
+  /**
+   * 来源类别。**宽松 string**（见 `QuestionSource` 的说明）：
+   * 库里真实存在 `exam` 等历史取值，读路径不得白名单丢弃。
+   */
+  source: QuestionSource
   /**
    * 来源说明（R20）：自由文本，如「高数期末卷 A·第 3 题」「MIT 6.824 2017 Final」「AI 生成」。
    * 与 `source` 的分工：`source` 是「怎么来的」（枚举），本字段是「具体出处」（给人看）。
@@ -239,6 +262,120 @@ export interface Question {
    * 空串 = 非变式。指向的原题被删后这里不回填——变式是独立题目，不该跟着消失。
    */
   variant_of: string
+  /**
+   * v24（R61）所属卷。空串 = **散题池**（未归卷）。
+   *
+   * 卷只在**录入时**设置（见 `Paper` 的说明），所以存量的 291 道题全部是散题，
+   * 这不是缺陷而是设计的必然结果：整卷视角的价值在「卷面顺序 + 配分」，
+   * 而顺序只有录入时才知道，事后从 `source_detail` 反解已被证伪（R37）。
+   */
+  paper_id: string
+  /** 卷内大题（`PaperPart`）id。空串 = 卷内不分大题。 */
+  paper_part_id: string
+  /**
+   * 卷面题号，**原样保留**（`3` / `(1)` / `2.1` / `一`）。
+   *
+   * 与 `paper_order` 的分工：这个是**给人看的排版事实**，那个是**排序用的整数键**。
+   * 刻意不做中文题号 → 数字的解析：`一、填空题(1)(2)(3)(4)` 是一个大题带 4 个空，
+   * 正则只能靠猜（R37 实测每换一份卷子就要补一条规则）。
+   */
+  paper_no: string
+  /**
+   * 卷内排序键（= `part.sort_order * 10000 + 卷内序号`）。0 = 未归卷。
+   *
+   * **由落库层顺序生成，不由模型给**——模型给顺序等于每次跑都换一个卷面顺序。
+   * 不同卷的 `paper_order` 之间没有可比性，所以它在 `compareQuestions` 里
+   * 只是 difficulty 之后的稳定次级键；真正的卷面序用 `sort='paper_order'`。
+   */
+  paper_order: number
+}
+
+/**
+ * 卷的类别（R61）。
+ *
+ * - `exam`       一场具体考试（2025 春季微积分期末）——卷面顺序与配分最有意义
+ * - `collection` 题集汇编（考研数学真题）——题来自多个来源，整卷顺序意义较弱
+ * - `worksheet`  作业 / 练习册
+ * - `manual`     手工散卷（用户挑选若干散题临时组卷）
+ *
+ * 刻意不设「题数门槛」：1 题的卷也是卷。门槛会把小卷逼进散题池，
+ * 而散题池是要人工归卷的——反而增加维护成本。
+ */
+export type PaperKind = 'exam' | 'collection' | 'worksheet' | 'manual'
+
+export const PAPER_KINDS: readonly PaperKind[] = ['exam', 'collection', 'worksheet', 'manual']
+
+/** 卷（R61）。整卷视角的容器，**不在知识点树里**（避免污染掌握度聚合）。 */
+export interface Paper {
+  paper_id: string
+  /**
+   * 幂等身份：同一份材料重复导入不产生第二张卷。
+   * 空串 = 手工建卷（不参与 identity_key 复用判断）。
+   */
+  identity_key: string
+  title: string
+  kind: PaperKind
+  /** 年份，如 2025。null = 未声明。 */
+  year: number | null
+  /** 学期：春季/秋季/上/下。空串 = 未声明。 */
+  term: string
+  /**
+   * 科目，**自由文本**（「微积分」「计算机网络」）。
+   * 刻意不存知识点 id：卷的科目归属与知识树结构不必一致
+   * （树里可能叫「高等数学」），绑定后改名即失效。
+   */
+  subject: string
+  org: string
+  /** 满分。0 = 未声明。 */
+  total_score: number
+  /** 建议用时（分钟）。0 = 未声明。 */
+  duration_min: number
+  source_file: string
+  source_hash: string
+  note: string
+  /**
+   * 是否人工确认过。
+   * 只有 `confirmed === true` 的卷参与 `identity_key` 复用——否则一次 dry-run
+   * 就会让后续导入「复用」一张没确认过的空卷。
+   */
+  confirmed: boolean
+  create_time: string
+  update_time: string
+}
+
+/**
+ * 卷内大题（R61），如「一、单项选择题」。
+ *
+ * 单独一张表而不是卷里存 JSON：按大题统计（题型分布/得分率）要 JOIN，
+ * 且「往已有卷补录一道大题」是常见操作，JSON 里插一段要读改写整行。
+ */
+export interface PaperPart {
+  part_id: string
+  paper_id: string
+  title: string
+  kind: string
+  /** 卷面顺序（0 起）。`question.paper_order = sort_order * 10000 + 卷内序号`。 */
+  sort_order: number
+  /** 本大题满分。0 = 未声明。 */
+  full_score: number
+  /** 大题说明（「每题 2 分，共 20 分」）。 */
+  instruction: string
+  create_time: string
+}
+
+/**
+ * 卷 + 其大题 + 题数统计（列表/详情视图用）。
+ * 计数**按活关联口径**，与题目视图的层级分类同源。
+ */
+export interface PaperWithStats extends Paper {
+  parts: Array<PaperPart & { question_count: number }>
+  question_count: number
+  /** 基础题数（活关联 = 1） */
+  basic_count: number
+  /** 综合题数（活关联 ≥ 2） */
+  comprehensive_count: number
+  /** 未关联题数（活关联 = 0） */
+  unlinked_count: number
 }
 
 /**

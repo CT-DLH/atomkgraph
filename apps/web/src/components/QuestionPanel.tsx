@@ -523,7 +523,15 @@ function editToSub(s: SubEdit): SubQuestion {
   }
 }
 
-function QuestionCard({
+/**
+ * 单张题目卡片。
+ *
+ * R61：**导出**给 `QuestionLibrary` 复用——题库视图不新写一套题目渲染，
+ * 那会立刻和已有的公式 / 挖空 / 小问判分逻辑漂移（本项目已经在判分口径上
+ * 踩过一次：R41 的注释原话是「两边各写一份必然漂成『页面显示能判分、
+ * 提交后却永远判错』」）。
+ */
+export function QuestionCard({
   q,
   onChanged,
   onJump,
@@ -1374,6 +1382,11 @@ function QuestionCard({
               放在答案/解析之后：它是题目的「元信息」，不该抢在作答之前剧透。 */}
           <QuestionKnowledgeGraph knowledgeIds={q.relate_knowledge_ids ?? []} onJump={onJump} />
 
+          {/* R61-P5：变式题族 —— 「这道题还有几道变式」。
+              整合变式的目的不只是展示，而是让用户知道「同族只该练一道」
+              （练迁移不练记忆）。折叠默认收起，不抢版面。 */}
+          <VariantFamilyBlock questionId={q.question_id} />
+
           {/* R20：作答历史（做过几次 / 每次填了什么、对不对、花了多久） */}
           {attemptTotal > 0 && (
             <FoldBlock block="attempts" label={`作答历史（${attemptTotal} 次）`}>
@@ -1413,15 +1426,125 @@ function QuestionCard({
   )
 }
 
+/**
+ * R61：详情页默认只显示前 N 条配套题。
+ *
+ * 为什么是 3：实测单节点挂题数分布为 1→143、2→74、3→32、4→63、5→5、
+ * 6→4、7→4、9→1、10→2——**94% 的节点 ≤5 题**，3 条能让绝大多数节点
+ * 不必点「查看全部」。剩下那 76 个节点（4 题以上）才是这个上限真正服务的人。
+ *
+ * 排序由**后端**给定（`compareQuestions`：基础 → 综合按关联数升序 → 未关联），
+ * 前端**不再二次排序**——二次排序是漂移的源头（详情页前 3 条与题库视图前 3 条
+ * 不一致，用户不知道信哪个）。
+ */
+const KNOWLEDGE_PREVIEW_LIMIT = 3
+
+/**
+ * R61-P5：变式题族块。
+ *
+ * 显示「这道题属于哪个族、族里还有哪几道」。三种情形都要能说清：
+ *   · 自己是**根** → 「本族有 N 道变式」
+ *   · 自己是**变式** → 「原题是…」+ 同族其它变式
+ *   · **没有族** → 整块不渲染（绝大多题如此，不占版面）
+ *
+ * 为什么值得显示：用户看到「这几道其实是同一族的变式」才能理解
+ * 「为什么抽题时只出一道」——不显示的话，去重行为看起来像丢了题。
+ */
+function VariantFamilyBlock({ questionId }: { questionId: string }) {
+  const [fam, setFam] = useState<{
+    role: 'root' | 'variant'
+    root_id: string
+    rootTitle: string
+    others: Array<{ question_id: string; title: string; via: string }>
+  } | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    void api
+      .questionVariants(questionId)
+      .then((r) => {
+        if (!alive) return
+        if (!r.family) {
+          setFam(null)
+          return
+        }
+        const others =
+          r.role === 'root'
+            ? // 自己是根 → 列出全部变式
+              r.family.variants.map((v) => ({
+                question_id: v.question_id,
+                title: v.title,
+                via: v.via,
+              }))
+            : // 自己是变式 → 列出「原题 + 同族其它变式」（排除自己）
+              [
+                { question_id: r.family.root_id, title: r.family.root_title, via: 'root' },
+                ...r.family.variants
+                  .filter((v) => v.question_id !== questionId)
+                  .map((v) => ({ question_id: v.question_id, title: v.title, via: v.via })),
+              ]
+        setFam({
+          role: r.role,
+          root_id: r.root_id,
+          rootTitle: r.family.root_title,
+          others,
+        })
+      })
+      .catch(() => setFam(null))
+    return () => {
+      alive = false
+    }
+  }, [questionId])
+
+  if (!fam || fam.others.length === 0) return null
+
+  const VIA_LABEL: Record<string, string> = {
+    root: '原题',
+    source_text: '来源标注',
+    ai: 'AI 判定',
+    manual: '手工',
+    skeleton: '骨架匹配',
+    unknown: '未知',
+  }
+
+  return (
+    <FoldBlock
+      block="variants"
+      label={`变式题族（${fam.others.length + 1} 道${fam.role === 'variant' ? ' · 本题是变式' : ''}）`}
+    >
+      <div className="flex flex-col gap-1" data-variant-family>
+        <div className="text-[11px] text-muted-foreground">
+          同族题只会在抽题时出**一道**（练迁移不练记忆）。下面是同族的其它题：
+        </div>
+        {fam.others.map((o) => (
+          <div key={o.question_id} className="flex items-start gap-2 text-xs">
+            <span className="shrink-0 rounded border border-input px-1 text-[10px] text-muted-foreground">
+              {VIA_LABEL[o.via] ?? o.via}
+            </span>
+            <span className="min-w-0 flex-1" title={o.title}>
+              {o.title}
+            </span>
+          </div>
+        ))}
+      </div>
+    </FoldBlock>
+  )
+}
+
 export function QuestionPanel({
   knowledgeId,
   onJump,
+  onOpenLibrary,
 }: {
   knowledgeId: string
   /** R23：题目卡片里「关联知识点」图的节点点击 → 跳转到该知识点详情。 */
   onJump?: (id: string) => void
+  /** R61：点「查看全部」→ 跳到题库视图并预设范围为本节点。 */
+  onOpenLibrary?: (knowledgeId: string) => void
 }) {
   const [qs, setQs] = useState<Q[]>([])
+  /** R61：符合过滤条件的**总数**（不只是本页条数）。 */
+  const [total, setTotal] = useState(0)
   const [loaded, setLoaded] = useState(false)
   const [reloadKey, setReloadKey] = useState(0)
   const [sumBusy, setSumBusy] = useState(false)
@@ -1455,9 +1578,21 @@ export function QuestionPanel({
   useEffect(() => {
     setLoaded(false)
     void api
-      .questionsByKnowledge(knowledgeId, { subtree: includeSubtree })
+      .questionsByKnowledge(knowledgeId, {
+        subtree: includeSubtree,
+        limit: KNOWLEDGE_PREVIEW_LIMIT,
+        withTotal: true,
+      })
       .then((d) => {
-        setQs(d)
+        // 后端在 `with_total=1` 时回 `{items,total,has_more}`；否则回裸数组。
+        // 两种形状都接住，避免「少传一个参数」变成页面白屏。
+        if (Array.isArray(d)) {
+          setQs(d)
+          setTotal(d.length)
+        } else {
+          setQs(d.items)
+          setTotal(d.total)
+        }
         setLoaded(true)
       })
       .catch(() => setLoaded(true))
@@ -1482,7 +1617,11 @@ export function QuestionPanel({
   return (
     <div className="mt-4">
       <div className="mb-2 flex flex-wrap items-center gap-2">
-        <h3 className="text-sm font-semibold">配套题目（{qs.length}）</h3>
+        <h3 className="text-sm font-semibold">
+          配套题目（{total}
+          {/* 只显示前 N 条时点明「本页几条 / 共几条」，否则用户会把 3 当成总数 */}
+          {total > qs.length ? ` · 显示前 ${qs.length}` : ''}）
+        </h3>
         <label
           className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground"
           title="打开后连同子孙知识点的题目一起列出（题目通常挂在叶子节点上，父节点直接查会为空）"
@@ -1495,6 +1634,19 @@ export function QuestionPanel({
           />
           含子节点
         </label>
+        {/* R61：超过预览上限时给出口，跳到题库视图并**预设范围为本节点**——
+            不让用户过去再手选一次范围。 */}
+        {total > qs.length && onOpenLibrary && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-6 px-2 text-xs"
+            onClick={() => onOpenLibrary(knowledgeId)}
+            title="在题库视图里查看全部配套题（按基础题优先排序，可按卷/按知识点切换）"
+          >
+            查看全部 {total} 条 →
+          </Button>
+        )}
         {qs.length > 0 && (
           <Button
             variant="ghost"
@@ -1512,14 +1664,20 @@ export function QuestionPanel({
       {qs.length === 0 ? (
         <div className="text-sm text-muted-foreground">该知识点暂无配套题目</div>
       ) : (
-        qs.map((q) => (
-          <QuestionCard
-            key={q.question_id}
-            q={q}
-            onChanged={() => setReloadKey((k) => k + 1)}
-            onJump={onJump}
-          />
-        ))
+        <>
+          {/* 提示排序口径：与题库视图同一套（`compareQuestions`），不是另一套 */}
+          <div className="mb-1 text-[11px] text-muted-foreground">
+            按「基础题优先 → 综合题（关联知识点少的在前）」排序
+          </div>
+          {qs.map((q) => (
+            <QuestionCard
+              key={q.question_id}
+              q={q}
+              onChanged={() => setReloadKey((k) => k + 1)}
+              onJump={onJump}
+            />
+          ))}
+        </>
       )}
     </div>
   )

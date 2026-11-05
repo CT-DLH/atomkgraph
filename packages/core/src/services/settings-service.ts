@@ -56,13 +56,17 @@ export interface JudgeSettings {
 }
 
 /**
- * 侧边对话 Agent 的模型配置（R50）。
+ * 侧边对话 Agent 的**一套**模型配置（R50 引入，R62 改为多档）。
  *
  * 与 embedding 分开、也不复用 CHAT/SPLIT：对话走的是**视觉模型**
  * （用户可能直接发图），混用会出现「抽题正常、对话读不了图」的排查地狱。
  * baseUrl / apiKey 留空分别回退 provider 默认地址与该 provider 的环境变量。
  */
-export interface ChatSettings {
+export interface ChatProfile {
+  /** 档位 id，前端生成；同一份配置内唯一 */
+  id: string
+  /** 用户可读的档位名（如「快问快答」「能看图」）；留空则界面按 provider/model 显示 */
+  name: string
   /** OpenAI 兼容 provider：nvidia / dashscope / openai / deepseek / anthropic / mock */
   provider: string
   model: string
@@ -72,6 +76,22 @@ export interface ChatSettings {
   apiKey: string
 }
 
+/**
+ * 侧边对话模型配置：**多档 + 一个启用的**（R62）。
+ *
+ * 为什么不是单档：R61 实测同一账号下有 12 个模型能用，但特长互斥——
+ * `bolt-e4b` 抽题快、`glm-5.3-flash` 转写字数多、`laguna` 抽题最快却会在
+ * 长文本上吐坏 JSON。只留一个位置，用户每次换场景都得手打一遍 model 名，
+ * 而且**改完就没有退路**（旧值被覆盖，想换回去只能凭记忆重填）。
+ *
+ * 多档把「试验」变成可逆操作，也让「哪个能用」这件事留在界面上而不是记忆里。
+ */
+export interface ChatSettings {
+  profiles: ChatProfile[]
+  /** 当前启用档的 id；不指向任何档时按第一个生效（见 activeChatProfile） */
+  activeId: string
+}
+
 export interface AppSettings {
   embedding: EmbeddingSettings
   recall: RecallSettings
@@ -79,19 +99,33 @@ export interface AppSettings {
   chat: ChatSettings
 }
 
+/** 对外返回的单个档位（密钥脱敏）。 */
+export interface PublicChatProfile extends Omit<ChatProfile, 'apiKey'> {
+  hasApiKey: boolean
+  apiKeyFromEnv: boolean
+}
+
 /** 对外返回的设置（密钥脱敏）。 */
 export interface PublicSettings {
   embedding: Omit<EmbeddingSettings, 'apiKey'> & { hasApiKey: boolean; apiKeyFromEnv: boolean }
   recall: RecallSettings
   judge: JudgeSettings
-  chat: Omit<ChatSettings, 'apiKey'> & { hasApiKey: boolean; apiKeyFromEnv: boolean }
+  chat: { profiles: PublicChatProfile[]; activeId: string }
 }
 
 export interface SettingsPatch {
   embedding?: Partial<EmbeddingSettings>
   recall?: Partial<Omit<RecallSettings, 'channels'>> & { channels?: Partial<RecallChannels> }
   judge?: Partial<JudgeSettings>
-  chat?: Partial<ChatSettings>
+  /**
+   * 对话档位。**传 `profiles` 即是全量替换**（前端持完整列表，删除档位才可能实现）。
+   * 每档的 `apiKey` 留空 = 保留该 id 已存的密钥——前端拿不到明文，
+   * 不能要求它把密钥回传一遍，否则「改个模型名」就会把 key 清掉。
+   */
+  chat?: {
+    profiles?: Array<Partial<ChatProfile> & { id: string }>
+    activeId?: string
+  }
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -109,12 +143,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     limit: 10,
   },
   judge: { enabled: true },
-  chat: {
-    provider: '',
-    model: '',
-    baseUrl: '',
-    apiKey: '',
-  },
+  chat: { profiles: [], activeId: '' },
 }
 
 /** 各 provider 对应的环境变量名（与 llm/embedding.ts 保持一致）。 */
@@ -142,15 +171,81 @@ function seedEmbeddingFromEnv(): Partial<EmbeddingSettings> {
 }
 
 /**
- * 首次启动时从环境变量推断对话模型 —— 与视觉解析同一口径
+ * 首次启动时从环境变量推断对话档位 —— 与视觉解析同一口径
  * （LLM_VISION_* 优先，回退 LLM_SPLIT_*），把既有 .env 平滑接管。
  */
-function seedChatFromEnv(): Partial<ChatSettings> {
-  const out: Partial<ChatSettings> = {}
+function seedChatFromEnv(): ChatProfile | null {
   const provider = process.env.LLM_VISION_PROVIDER ?? process.env.LLM_SPLIT_PROVIDER
-  if (provider) out.provider = provider
-  if (process.env.LLM_VISION_MODEL) out.model = process.env.LLM_VISION_MODEL
-  return out
+  const model = process.env.LLM_VISION_MODEL
+  if (!provider && !model) return null
+  return {
+    id: 'env',
+    name: '默认（来自 .env）',
+    provider: provider ?? '',
+    model: model ?? '',
+    baseUrl: '',
+    apiKey: '',
+  }
+}
+
+/** 生成一个不与现有档位冲突的 id。 */
+function nextProfileId(used: Set<string>): string {
+  for (let i = 1; ; i++) {
+    const id = `p${i}`
+    if (!used.has(id)) return id
+  }
+}
+
+/**
+ * 把存的对话配置归一成 `{ profiles, activeId }`。
+ *
+ * 要处理的三种历史形态：
+ *   1. R62 之后的新形态 —— 直接用；
+ *   2. **R50 的单档形态** `{provider, model, baseUrl, apiKey}` —— 转成一个档位。
+ *      不转的话，老库里配好的模型会在升级后**静默消失**（用户看到空列表，
+ *      以为配置丢了），而对话会回落到 mock 或某个意外的默认值；
+ *   3. `.env` 种子 —— 只在完全没有档位时用，避免覆盖用户已存的配置。
+ */
+function normalizeChat(raw: unknown, fromEnv: ChatProfile | null): ChatSettings {
+  const obj = (raw ?? {}) as Record<string, unknown>
+
+  // 形态 2：单档旧结构
+  if (!Array.isArray(obj.profiles) && (obj.provider || obj.model)) {
+    const legacy: ChatProfile = {
+      id: 'p1',
+      name: '默认',
+      provider: String(obj.provider ?? ''),
+      model: String(obj.model ?? ''),
+      baseUrl: String(obj.baseUrl ?? ''),
+      apiKey: String(obj.apiKey ?? ''),
+    }
+    return { profiles: [legacy], activeId: 'p1' }
+  }
+
+  const list = Array.isArray(obj.profiles) ? obj.profiles : []
+  const used = new Set<string>()
+  const profiles: ChatProfile[] = list.map((p) => {
+    const one = (p ?? {}) as Record<string, unknown>
+    let id = String(one.id ?? '').trim()
+    // id 缺失或重复都要修：id 是「哪档启用」的唯一依据，重复会让启用指向歧义
+    if (!id || used.has(id)) id = nextProfileId(used)
+    used.add(id)
+    return {
+      id,
+      name: String(one.name ?? ''),
+      provider: String(one.provider ?? ''),
+      model: String(one.model ?? ''),
+      baseUrl: String(one.baseUrl ?? ''),
+      apiKey: String(one.apiKey ?? ''),
+    }
+  })
+
+  if (profiles.length === 0 && fromEnv) return { profiles: [fromEnv], activeId: fromEnv.id }
+
+  const activeId = String(obj.activeId ?? '')
+  // 启用 id 失效（被删 / 从没设过）时回落到第一个，而不是让对话拿到空配置
+  const ok = profiles.some((p) => p.id === activeId)
+  return { profiles, activeId: ok ? activeId : (profiles[0]?.id ?? '') }
 }
 
 export class SettingsService {
@@ -198,11 +293,7 @@ export class SettingsService {
       ...DEFAULT_SETTINGS.judge,
       ...(this.readRaw<JudgeSettings>(K_JUDGE) ?? {}),
     }
-    const chat: ChatSettings = {
-      ...DEFAULT_SETTINGS.chat,
-      ...seedChatFromEnv(),
-      ...(this.readRaw<ChatSettings>(K_CHAT) ?? {}),
-    }
+    const chat = normalizeChat(this.readRaw<unknown>(K_CHAT), seedChatFromEnv())
     return { embedding, recall, judge, chat }
   }
 
@@ -224,9 +315,37 @@ export class SettingsService {
       this.writeRaw(K_JUDGE, { ...cur.judge, ...patch.judge })
     }
     if (patch.chat) {
-      this.writeRaw(K_CHAT, { ...cur.chat, ...patch.chat })
+      const next: ChatSettings = { ...cur.chat }
+      if (patch.chat.profiles) {
+        const byId = new Map(cur.chat.profiles.map((p) => [p.id, p]))
+        next.profiles = patch.chat.profiles.map((p) => {
+          const prev = byId.get(p.id)
+          return {
+            id: p.id,
+            name: p.name ?? prev?.name ?? '',
+            provider: p.provider ?? prev?.provider ?? '',
+            model: p.model ?? prev?.model ?? '',
+            baseUrl: p.baseUrl ?? prev?.baseUrl ?? '',
+            // 密钥留空 = 沿用旧值。前端拿不到明文，清空语义只能靠显式 null 之外的方式表达，
+            // 这里选择「留空即保留」，与新档位（prev 不存在）自然为空一致。
+            apiKey: p.apiKey ? p.apiKey : (prev?.apiKey ?? ''),
+          }
+        })
+      }
+      if (patch.chat.activeId !== undefined) next.activeId = patch.chat.activeId
+      // 归一一次：保证 activeId 始终指向存在的档位（删掉当前启用档时自动落到第一个）
+      this.writeRaw(K_CHAT, normalizeChat(next, null))
     }
     return this.get()
+  }
+
+  /**
+   * 当前启用的对话档位。启用 id 失效时回落到第一个；
+   * 一个都没有则返回 null（调用方据此决定回退到 mock 还是报错）。
+   */
+  activeChatProfile(s: AppSettings = this.get()): ChatProfile | null {
+    const { profiles, activeId } = s.chat
+    return profiles.find((p) => p.id === activeId) ?? profiles[0] ?? null
   }
 
   /**
@@ -247,8 +366,6 @@ export class SettingsService {
   publicView(): PublicSettings {
     const s = this.get()
     const { apiKey: _drop, ...embedding } = s.embedding
-    const { apiKey: _dropChat, ...chat } = s.chat
-    const chatEnvKey = envApiKey(s.chat.provider)
     return {
       embedding: {
         ...embedding,
@@ -258,9 +375,16 @@ export class SettingsService {
       recall: s.recall,
       judge: s.judge,
       chat: {
-        ...chat,
-        hasApiKey: Boolean(s.chat.apiKey || chatEnvKey),
-        apiKeyFromEnv: !s.chat.apiKey && Boolean(chatEnvKey),
+        activeId: s.chat.activeId,
+        profiles: s.chat.profiles.map((p) => {
+          const { apiKey: _dropKey, ...rest } = p
+          const envKey = envApiKey(p.provider)
+          return {
+            ...rest,
+            hasApiKey: Boolean(p.apiKey || envKey),
+            apiKeyFromEnv: !p.apiKey && Boolean(envKey),
+          }
+        }),
       },
     }
   }

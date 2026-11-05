@@ -37,6 +37,8 @@ import { applyQuestions } from './apply.js'
 import { QuestionRepository } from '../repositories/question-repo.js'
 import { KnowledgeRepository } from '../repositories/knowledge-repo.js'
 import { parseSheet, bindAnswers, buildQuestions, type BuiltQuestion } from './exercise-sheet.js'
+import { PaperPlanner, type PaperContext } from './paper-plan.js'
+import type { PaperKind } from '@atomkgraph/shared'
 import { linkQuestions, applyLinks, type LinkInput } from './link.js'
 import { alignTitles, applyAlign, type ExistingNode } from './align-titles.js'
 import { mergeKey } from './knowledge-merge.js'
@@ -122,6 +124,42 @@ export interface AttachedQuestion {
   /** 兜底节点（相对挂载点）：模型一个都没选中时，题退回到它所属的节 */
   attach_path: string
   question: BuiltQuestion
+}
+
+/**
+ * 把 `BuiltQuestion` 的卷面字段名（`group` / `no`）翻成 `ExtractedQuestion` 的字段名
+ * （`paper_part` / `question_no`）。
+ *
+ * **为什么必须抽成函数**：这两个字段有两条进入 `applyQuestions` 的路径——
+ *
+ *   ① 正常路径：`planUnifiedIngest` 建计划时逐个题映射（原来写在这段循环里）；
+ *   ② `applyUnifiedPlan` 落库：`plan.questions.map((q) => q.question)` 直接喂给
+ *      `applyQuestions`（**计划是从 JSON 读回来的，题里仍然只有 `group`/`no`**）。
+ *
+ * 原先只有 ① 做了映射，② 没做。表现是 `know-ingest --from-plan … --apply` 落库时
+ * `paper_part_id` 与 `paper_no` **全为空**——卷建起来了、大题也建好了，但**每道题都
+ * 不属于任何大题**（实测 5 题落库后 `paper_part_id` 全是 `''`），
+ * 而 `paper_no` 空掉意味着卷面题号这个「排版事实」直接丢失。
+ * 更隐蔽的是它不报错：`placeInPaper` 对匹配不上的题是**故意**降级成「挂在卷上、
+ * 但无大题归属」的（见 apply.ts），所以静默通过。
+ *
+ * 两条路径共用这一个函数，就不会再出现「一边映射、一边不映射」的分叉——
+ * 这正是 `paper-plan.ts` 头注释里反对的那种「两份实现迟早分叉」。
+ */
+function attachPaperFields(q: BuiltQuestion): BuiltQuestion & {
+  paper_part?: string
+  question_no?: string
+} {
+  return {
+    ...q,
+    // 「一、单项选择题」这一层带给落库层，供它建 paper_part。
+    // 确定性切分的 `group` 是原文里的题头，两次导入必然一致——
+    // 这正是卷可以「只在录入时设置」的前提。
+    ...(q.group ? { paper_part: q.group } : {}),
+    // 卷面题号原样保留（`01` / `1`）——排序用 paper_order（整数），
+    // 这个只是给人看的排版事实。
+    ...(q.no ? { question_no: q.no } : {}),
+  }
 }
 
 export interface UnifiedPlan {
@@ -330,7 +368,7 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
         questions.push({
           exercise_path: exercise.path,
           attach_path: exercise.parentPath ?? exercise.path,
-          question: q,
+          question: attachPaperFields(q),
         })
       }
       sheets.push({
@@ -445,6 +483,14 @@ export interface UnifiedApplyResult {
      */
     pending_link: PendingLink[]
   }
+  /** R61：卷落库结果。`paper_id` 为空 = 本次没建卷（题全进散题池）。 */
+  paper: {
+    paper_id: string
+    /** 挂进卷的题数 */
+    attached: number
+    /** 卷相关的告知（如「复用了上次预检留下的卷」），调用方应转成 warnings 展示 */
+    warnings: string[]
+  }
 }
 
 export interface PendingLink {
@@ -471,7 +517,26 @@ export interface PendingLink {
 export function applyUnifiedPlan(
   db: DB,
   plan: UnifiedPlan,
-  opts: { sourceHash?: string } = {},
+  opts: {
+    sourceHash?: string
+    /**
+     * R61：卷信息。传了才建卷 + 给题写卷归属；省略 = 全进散题池（老行为，零回归）。
+     *
+     * `kind` 由调用方按材料性质给（试卷 → `exam`、讲义习题集 → `collection`）。
+     * 不在这里自动判断：同一份 PDF 既可能是期末卷也可能是练习册，猜错会让
+     * 「按卷」视图里出现一张性质相反的卷。
+     */
+    paper?: {
+      title: string
+      kind?: PaperKind
+      year?: number | null
+      term?: string
+      subject?: string
+      org?: string
+      sourceFile?: string
+      confirmed?: boolean
+    }
+  } = {},
 ): UnifiedApplyResult {
   const kr = new KnowledgeMerger(db).apply(plan.knowledge, { dryRun: false })
 
@@ -482,10 +547,52 @@ export function applyUnifiedPlan(
   }
   for (const [p, id] of kr.by_path) idByPath.set(p, id)
 
+  // R61：建卷 + 大题。大题顺序取**计划里题目首次出现的顺序**——
+  // 那正是卷面顺序（`exercise-sheet` 切出来的 groups 天然有序）。
+  // 不用 `Object.keys` 之类的无序结构，也不重排，否则卷面顺序会漂。
+  let paperCtx: PaperContext | null = null
+  const paperWarnings: string[] = []
+  if (opts.paper && plan.questions.length > 0) {
+    const partTitles: string[] = []
+    const seenPart = new Set<string>()
+    for (const qa of plan.questions) {
+      // `BuiltQuestion` 上这个字段叫 `group`（原文里的题头，如「一、单项选择题」）；
+      // `ExtractedQuestion` 上叫 `paper_part`。这里在 `plan.questions` 上取，用 group。
+      const t = (qa.question.group ?? '').trim()
+      if (!t || seenPart.has(t)) continue
+      seenPart.add(t)
+      partTitles.push(t)
+    }
+    paperCtx = new PaperPlanner(db).plan(
+      {
+        db,
+        // 卷的 identity_key 与题目的 sourceHash 同一个口径：即「同一份材料」。
+        // 这样「这份卷子导过没有」与「这批题导过没有」是同一个判断。
+        ...(opts.sourceHash ? { identityKey: opts.sourceHash } : {}),
+        title: opts.paper.title,
+        ...(opts.paper.kind ? { kind: opts.paper.kind } : {}),
+        ...(opts.paper.year !== undefined ? { year: opts.paper.year } : {}),
+        ...(opts.paper.term ? { term: opts.paper.term } : {}),
+        ...(opts.paper.subject ? { subject: opts.paper.subject } : {}),
+        ...(opts.paper.org ? { org: opts.paper.org } : {}),
+        ...(opts.paper.sourceFile ? { sourceFile: opts.paper.sourceFile } : {}),
+        ...(opts.paper.confirmed !== undefined ? { confirmed: opts.paper.confirmed } : {}),
+      },
+      partTitles,
+    )
+    if (paperCtx) paperWarnings.push(...paperCtx.warnings)
+  }
+
   const qr = applyQuestions(
     db,
-    plan.questions.map((q) => q.question),
-    { allowPartial: true, ...(opts.sourceHash ? { sourceHash: opts.sourceHash } : {}) },
+    // 必须过 `attachPaperFields`：计划可能是从 JSON 读回来的（`know-ingest --from-plan`），
+    // 那里题只有 `group`/`no`，没有 `paper_part`/`question_no`。
+    plan.questions.map((q) => attachPaperFields(q.question)),
+    {
+      allowPartial: true,
+      ...(opts.sourceHash ? { sourceHash: opts.sourceHash } : {}),
+      ...(paperCtx ? { paper: paperCtx } : {}),
+    },
   )
 
   const pending: PendingLink[] = []
@@ -511,6 +618,12 @@ export function applyUnifiedPlan(
       ids: qr.ids,
       batch_id: qr.batch_id,
       pending_link: pending,
+    },
+    // R61：卷结果（没传 paper 时 paper_id 为空、attached 为 0）
+    paper: {
+      paper_id: qr.paper_id,
+      attached: qr.paper_attached,
+      warnings: paperWarnings,
     },
   }
 }
@@ -598,7 +711,9 @@ export async function linkIngestedQuestions(
     if (!p) continue
     // 「已有挂载，跳过」也会得到 `picks: []`——不能把它当成「模型没选中」，
     // 否则同一份计划重跑一次就给每题再叠一条兜底边（16-10 就是钉这个的）。
-    if (repo.findKnowledgeIds(p.question_id).length > 0) continue
+    // R61：用 `liveKnowledgeIds`——失效边（指向已删节点）不算「已有挂载」，
+    // 否则这些题既挂不上新边、又留着死边，永远没归属。
+    if (repo.liveKnowledgeIds(p.question_id).length > 0) continue
     if (repo.addKnowledgeLink(p.question_id, p.fallback_id, 'import', 1)) fallback++
   }
 

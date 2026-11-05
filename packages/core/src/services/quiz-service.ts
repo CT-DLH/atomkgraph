@@ -7,6 +7,7 @@ import type { DB } from '../db/connection.js'
 import { QuestionAttemptRepository, QuestionRepository } from '../repositories/question-repo.js'
 import { LearningRecordRepository } from '../repositories/learning-repo.js'
 import { ReviewService, type AnswerFeedback } from './review-service.js'
+import { dedupeFamilies } from './variant-service.js'
 import { gradeAnswer, gradeSubQuestions, toSm2Grade, type GradeResult, type SubGradeDetail } from '../quiz.js'
 
 /** 一次作答的批改 + 掌握度反馈。 */
@@ -59,8 +60,19 @@ export class QuizService {
    * 语义变了，名字必须跟着变——旧名 `maxDifficulty: 0.4` 会被误读成
    * 「最难的题不超过 0.4（= 很简单的题）」，而新语义下它其实是「只抽难题」。
    * 这种歧义靠注释救不回来，只能换名。
+   *
+   * R61-P5：`dedupeVariantFamilies` —— 同一**变式族**只抽一道。
+   * 默认开。这是「整合变式题」的最终落点：同一道题抽三遍，测出来的是记忆力。
+   * `keepRoot: false` 时优先抽变式（想练迁移而不是回忆原题）。
+   *
+   * 去重放在**打乱之前**（先按族收敛池子，再随机取）——
+   * 反过来的话，随机会先把同族题散开，「取前 N 条」仍可能拿到同族的多道。
    */
-  drawQuestions(knowledgeIds: string[], count = 10, opts: { minScoreRate?: number } = {}): Question[] {
+  drawQuestions(
+    knowledgeIds: string[],
+    count = 10,
+    opts: { minScoreRate?: number; dedupeVariantFamilies?: boolean; keepVariantRoot?: boolean } = {},
+  ): Question[] {
     const pool: Question[] = []
     const seen = new Set<string>()
     for (const kid of knowledgeIds) {
@@ -72,13 +84,18 @@ export class QuizService {
         pool.push(q)
       }
     }
-    for (let i = pool.length - 1; i > 0; i--) {
+    // 族去重先于随机：见方法注释
+    const deduped =
+      opts.dedupeVariantFamilies === false
+        ? pool
+        : dedupeFamilies(pool, { keepRoot: opts.keepVariantRoot !== true })
+    for (let i = deduped.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1))
-      const tmp = pool[i]!
-      pool[i] = pool[j]!
-      pool[j] = tmp
+      const tmp = deduped[i]!
+      deduped[i] = deduped[j]!
+      deduped[j] = tmp
     }
-    return pool.slice(0, count)
+    return deduped.slice(0, count)
   }
 
   /**

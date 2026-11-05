@@ -15,6 +15,12 @@ import type {
   ReviewStatus,
   ReferenceSearchResult,
   KnowledgeVisual,
+  Question,
+  QuestionTier,
+  QuestionSort,
+  Paper,
+  PaperWithStats,
+  PaperPart,
 } from '@atomkgraph/shared'
 
 export interface TreeNode {
@@ -25,6 +31,140 @@ export interface TreeNode {
 export interface TagTreeNode extends Tag {
   children: TagTreeNode[]
 }
+
+/**
+ * R61：题库视图里的一行题。
+ *
+ * 派生字段（`live_links` / `tier` / `domains` / `paper` / `paper_part`）
+ * 都由后端 SQL 一次算好——前端**不再自己遍历关联**算层级。
+ * 理由与「排序」同源：两处各算一份必然漂移（详情页显示「基础」、
+ * 题库视图显示「综合」，用户不知道信哪个）。
+ */
+export interface QuestionRow extends Question {
+  /** 活关联知识点数 */
+  live_links: number
+  /** 失效关联数（指向已软删知识点）。>0 时提示「可重挂」 */
+  stale_links: number
+  tier: QuestionTier
+  /**
+   * **归属知识点**：该题最深的活关联节点，与答题记掌握度的落点同源。
+   *
+   * 「按知识点」Tab 必须用它分桶——用 `relate_knowledge_ids[0]`（插入顺序）
+   * 会与后端分组口径不一致，症状是分组标题显示 `(加载中…)`。
+   */
+  owner_knowledge_id: string
+  /** 涉及的顶级根（数学 / 计算机…）。跨学科题有多个。 */
+  domains: Array<{ id: string; title: string }>
+  paper: { paper_id: string; title: string; kind: string; year: number | null } | null
+  paper_part: { part_id: string; title: string; sort_order: number } | null
+}
+
+export interface FacetItem {
+  key: string
+  label: string
+  count: number
+}
+
+export interface QuestionFacets {
+  scopes: FacetItem[]
+  tiers: FacetItem[]
+  types: FacetItem[]
+  bands: FacetItem[]
+  papers: FacetItem[]
+  completeness: FacetItem[]
+}
+
+export interface QuestionViewResult {
+  scope: {
+    kind: string
+    id: string | null
+    title: string
+    path: string
+    include_subtree: boolean
+    total: number
+  }
+  /** 符合**全部过滤条件**的题数（分页用） */
+  total: number
+  items: QuestionRow[]
+  next_cursor: string | null
+  has_more: boolean
+  facets?: QuestionFacets
+}
+
+/** R61：卷列表行（含统计）。散题池条目多一个 `is_loose`。 */
+export interface PaperRow extends PaperWithStats {
+  is_loose?: boolean
+}
+
+export type { PaperPart }
+
+/** R61 题库视图的查询参数（前端 → query string）。 */
+export interface QuestionViewParams {
+  scope?: string
+  includeSubtree?: boolean
+  singleDomain?: boolean
+  tiers?: string[]
+  types?: string[]
+  bands?: string[]
+  coverageMin?: number
+  coverageMax?: number
+  difficultyMin?: number
+  difficultyMax?: number
+  /** 空串 = 只看散题池；`'all'` 或不传 = 不限 */
+  paperId?: string
+  paperPartId?: string
+  source?: string
+  hasAnswer?: boolean
+  needsReview?: boolean
+  hasSubs?: boolean
+  hasSummary?: boolean
+  staleOnly?: boolean
+  q?: string
+  sort?: QuestionSort
+  limit?: number
+  offset?: number
+  cursor?: string
+  withFacets?: boolean
+}
+
+/**
+ * 拼查询串。
+ *
+ * 两条规矩：
+ * ① 布尔只写 `1`（后端认 `1`/`true`，写一种就够，省得两边不一致）；
+ * ② **空串是有意义的**（`paperId=''` = 只看散题池），所以判断用
+ *    `!== undefined` 而不是 truthy——否则「散题池」筛选会被静默丢掉。
+ */
+export function buildViewQuery(p: QuestionViewParams): string {
+  const qs = new URLSearchParams()
+  if (p.scope !== undefined) qs.set('scope', p.scope)
+  if (p.includeSubtree === false) qs.set('subtree', 'false')
+  if (p.singleDomain) qs.set('single_domain', '1')
+  if (p.tiers?.length) qs.set('tier', p.tiers.join(','))
+  if (p.types?.length) qs.set('type', p.types.join(','))
+  if (p.bands?.length) qs.set('band', p.bands.join(','))
+  if (p.coverageMin !== undefined) qs.set('coverage_min', String(p.coverageMin))
+  if (p.coverageMax !== undefined) qs.set('coverage_max', String(p.coverageMax))
+  if (p.difficultyMin !== undefined) qs.set('difficulty_min', String(p.difficultyMin))
+  if (p.difficultyMax !== undefined) qs.set('difficulty_max', String(p.difficultyMax))
+  if (p.paperId !== undefined) qs.set('paper_id', p.paperId === '' ? 'none' : p.paperId)
+  if (p.paperPartId) qs.set('paper_part_id', p.paperPartId)
+  if (p.source) qs.set('source', p.source)
+  if (p.hasAnswer !== undefined) qs.set('has_answer', p.hasAnswer ? '1' : '0')
+  if (p.needsReview) qs.set('needs_review', '1')
+  if (p.hasSubs !== undefined) qs.set('has_subs', p.hasSubs ? '1' : '0')
+  if (p.hasSummary !== undefined) qs.set('has_summary', p.hasSummary ? '1' : '0')
+  if (p.staleOnly) qs.set('stale_only', '1')
+  if (p.q) qs.set('q', p.q)
+  // sort 是「视图信号」：无论筛选怎样都带上，保证后端走视图路径
+  qs.set('sort', p.sort ?? 'priority')
+  if (p.limit !== undefined) qs.set('limit', String(p.limit))
+  if (p.offset !== undefined) qs.set('offset', String(p.offset))
+  if (p.cursor) qs.set('cursor', p.cursor)
+  if (p.withFacets) qs.set('with_facets', '1')
+  return qs.toString()
+}
+
 
 /** 上传图片（本地图床），返回可引用的 URL。 */
 export async function uploadImage(file: File): Promise<{ ok: boolean; url: string }> {
@@ -129,10 +269,162 @@ export const api = {
    * `subtree: true` 时把**子孙节点**的题也一并列出（复用后端 R26 的能力）——
    * 因为题目通常挂在叶子节点上，按父节点直接查会返回空。
    */
-  questionsByKnowledge: (id: string, opts: { subtree?: boolean } = {}) =>
-    req<Array<{ question_id: string; type: string; content: string; options: string[]; answer: string; analysis: string; summary: string; analyses: QuestionAnalysis[]; sub_questions: SubQuestion[]; full_score: number; difficulty: number; diagnosis_hint: string; pitfall: string; relate_knowledge_ids: string[]; source: string; source_detail: string }>>(
-      `/api/knowledge/${encodeURIComponent(id)}/questions${opts.subtree ? '?subtree=true' : ''}`,
+  questionsByKnowledge: (id: string, opts: { subtree?: boolean; limit?: number; withTotal?: boolean } = {}) => {
+    const qs: string[] = []
+    if (opts.subtree) qs.push('subtree=true')
+    if (typeof opts.limit === 'number') qs.push(`limit=${Math.floor(opts.limit)}`)
+    // R61：详情页只要前 N 条 + 总数。后端默认返回**裸数组**（兼容 MCP/CLI），
+    // 只有显式 `with_total=1` 才回 `{ items, total, has_more }`。
+    if (opts.withTotal) qs.push('with_total=1')
+    return req<
+      | Array<QuestionRow>
+      | { items: QuestionRow[]; total: number; has_more: boolean }
+    >(`/api/knowledge/${encodeURIComponent(id)}/questions${qs.length ? `?${qs.join('&')}` : ''}`)
+  },
+  /**
+   * R61 题库视图查询。
+   *
+   * 返回 `{ scope, total, items, next_cursor, has_more, facets? }`。
+   * 注意：必须带至少一个「视图信号」参数（scope/tier/sort/…），
+   * 只带 limit 会被后端当旧路径、返回裸数组。
+   */
+  questionView: (params: QuestionViewParams = {}) => {
+    const qs = buildViewQuery(params)
+    return req<QuestionViewResult>(`/api/questions?${qs}`)
+  },
+  /** R61 卷列表。`includeLoose` 时首位插入虚拟的「散题池」条目。 */
+  papers: (opts: { kind?: string; includeLoose?: boolean } = {}) => {
+    const qs: string[] = []
+    if (opts.kind) qs.push(`kind=${encodeURIComponent(opts.kind)}`)
+    if (opts.includeLoose) qs.push('include_loose=1')
+    return req<PaperRow[]>(`/api/papers${qs.length ? `?${qs.join('&')}` : ''}`)
+  },
+  paperDetail: (id: string) => req<PaperRow>(`/api/papers/${encodeURIComponent(id)}`),
+  /** R61：「按知识点」Tab 的分组（归属口径与答题记掌握度同源）。 */
+  questionKnowledgeGroups: (opts: { scope?: string; includeSubtree?: boolean; source?: string } = {}) => {
+    const qs = new URLSearchParams()
+    if (opts.scope !== undefined) qs.set('scope', opts.scope)
+    if (opts.includeSubtree === false) qs.set('subtree', 'false')
+    if (opts.source) qs.set('source', opts.source)
+    return req<{
+      total: number
+      groups: Array<{
+        knowledge_id: string
+        title: string
+        path: string
+        direct: number
+        subtree: number
+        tiers: Record<string, number>
+      }>
+    }>(`/api/questions/groups/by-knowledge?${qs.toString()}`)
+  },
+  /** R61：「按卷」Tab 的分组（不设题数门槛，散题池永远出现）。 */
+  questionGroupsByPaper: (opts: { scope?: string; includeSubtree?: boolean; source?: string } = {}) => {
+    const qs = new URLSearchParams()
+    if (opts.scope !== undefined) qs.set('scope', opts.scope)
+    if (opts.includeSubtree === false) qs.set('subtree', 'false')
+    if (opts.source) qs.set('source', opts.source)
+    return req<{
+      total: number
+      groups: Array<{
+        paper_id: string
+        title: string
+        kind: string
+        year: number | null
+        term: string
+        subject: string
+        total_score: number
+        duration_min: number
+        question_count: number
+        tiers: Record<string, number>
+        parts: Array<{ part_id: string; title: string; sort_order: number; count: number }>
+      }>
+    }>(`/api/questions/groups/by-paper?${qs.toString()}`)
+  },
+  createPaper: (payload: {
+    title: string
+    kind?: string
+    year?: number | null
+    term?: string
+    subject?: string
+    org?: string
+    total_score?: number
+    duration_min?: number
+    note?: string
+    identity_key?: string
+    confirmed?: boolean
+  }) => req<PaperRow>('/api/papers', json('POST', payload)),
+  updatePaper: (id: string, patch: Record<string, unknown>) =>
+    req<PaperRow>(`/api/papers/${encodeURIComponent(id)}`, json('PATCH', patch)),
+  deletePaper: (id: string) =>
+    req<{ ok: boolean; detached_questions: number }>(`/api/papers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  createPaperPart: (
+    paperId: string,
+    payload: { title: string; kind?: string; sort_order?: number; full_score?: number; instruction?: string },
+  ) => req<PaperPart>(`/api/papers/${encodeURIComponent(paperId)}/parts`, json('POST', payload)),
+  /** 把题挂进卷 / 移出卷。`detach: true` 时退回散题池。 */
+  attachQuestionsToPaper: (
+    paperId: string,
+    payload: { question_ids: string[]; paper_part_id?: string; detach?: boolean },
+  ) =>
+    req<{ ok: boolean; attached: number; missing: string[]; paper_id: string }>(
+      `/api/papers/${encodeURIComponent(paperId)}/attach`,
+      json('POST', payload),
     ),
+  /** R61-P5：某题所属的变式族（自己是根还是变式）。无族时 `family` 为 null。 */
+  questionVariants: (id: string) =>
+    req<{
+      question_id: string
+      role: 'root' | 'variant'
+      root_id: string
+      family: {
+        root_id: string
+        root_title: string
+        size: number
+        variants: Array<{ question_id: string; title: string; via: string; variant_of: string }>
+      } | null
+    }>(`/api/questions/${encodeURIComponent(id)}/variants`),
+  /** R61-P5：所有题族（≥2 道题）。 */
+  variantFamilies: () =>
+    req<
+      Array<{
+        root_id: string
+        root_title: string
+        size: number
+        variants: Array<{ question_id: string; title: string; via: string; variant_of: string }>
+      }>
+    >('/api/questions/variants'),
+  /** R61-P5：变式反填。默认干跑（`apply` 省略 = 不写库）。 */
+  backfillVariants: (payload: { apply?: boolean; question_ids?: string[] } = {}) =>
+    req<{
+      scanned: number
+      detected: number
+      linked: number
+      already: number
+      apply: boolean
+      unresolved: Array<{ question_id: string; source_detail: string; reason: string }>
+      details: Array<{ question_id: string; root_id: string; via: string; note: string }>
+    }>('/api/questions/variants/backfill', json('POST', payload)),
+  /** R61：重挂「未关联」的题。默认干跑（`apply` 省略 = 不写库）。 */
+  relinkQuestions: (payload: { question_ids?: string[]; scope_id?: string; apply?: boolean; limit?: number } = {}) =>
+    req<{
+      targets: number
+      linked: number
+      no_candidate: number
+      failed: number
+      links: number
+      dry_run: boolean
+      items: Array<{
+        question_id: string
+        status: 'linked' | 'no_candidate' | 'failed' | 'skipped'
+        links: number
+        picks: Array<{ knowledge_id: string; title: string; path: string; confidence: number }>
+        reason: string
+        stale_links: number
+      }>
+    }>('/api/questions/relink', json('POST', payload)),
   /** R20：某题的作答历史（时间倒序）。 */
   questionAttempts: (id: string, limit = 20) =>
     req<{
@@ -334,6 +626,14 @@ export const api = {
       '/api/settings/embedding/test',
       { method: 'POST' },
     ),
+  /** 测试某个对话档位能不能真的出话；给完整字段则测还没保存的草稿（R62）。 */
+  testChat: (body: {
+    id?: string
+    provider?: string
+    model?: string
+    baseUrl?: string
+    apiKey?: string
+  }) => req<ChatProbeResult>('/api/settings/chat/test', json('POST', body)),
   reindex: () => req<{ indexed: number }>('/api/search/reindex', { method: 'POST' }),
   /** 召回层：多路融合候选（不调 LLM）。 */
   recall: (q: string, limit?: number) =>
@@ -571,8 +871,11 @@ export interface PublicEmbeddingSettings {
 
 export type RecallChannelName = 'hash' | 'title' | 'lexical' | 'vector' | 'tag'
 
-/** 侧边对话 Agent 的模型配置（密钥脱敏）。 */
-export interface PublicChatSettings {
+/** 侧边对话 Agent 的**单个**模型档位（密钥脱敏）。 */
+export interface PublicChatProfile {
+  id: string
+  /** 用户可读的档位名；留空则界面按 provider/model 显示 */
+  name: string
   provider: string
   model: string
   /** 自定义 baseUrl；留空 = provider 默认地址 */
@@ -581,6 +884,12 @@ export interface PublicChatSettings {
   hasApiKey: boolean
   /** key 来自 .env 而非设置页。 */
   apiKeyFromEnv: boolean
+}
+
+/** 侧边对话模型配置：多档 + 一个启用的（R62）。 */
+export interface PublicChatSettings {
+  profiles: PublicChatProfile[]
+  activeId: string
 }
 
 export interface PublicSettings {
@@ -594,7 +903,37 @@ export interface SettingsPatch {
   embedding?: Partial<Omit<PublicEmbeddingSettings, 'hasApiKey' | 'apiKeyFromEnv'> & { apiKey: string }>
   recall?: { channels?: Partial<Record<RecallChannelName, boolean>>; limit?: number }
   judge?: { enabled?: boolean }
-  chat?: Partial<{ provider: string; model: string; baseUrl: string; apiKey: string }>
+  /**
+   * 传 `profiles` 即**全量替换**（前端持完整列表，删除档位才可能实现）。
+   * 某档 `apiKey` 留空 = 保留该 id 已存的密钥。
+   */
+  chat?: {
+    profiles?: Array<{
+      id: string
+      name?: string
+      provider?: string
+      model?: string
+      baseUrl?: string
+      apiKey?: string
+    }>
+    activeId?: string
+  }
+}
+
+/** 对话档位连通性探测结果（R62）。 */
+export interface ChatProbeResult {
+  ok: boolean
+  ms: number
+  model: string
+  /** 成功时模型回的内容（截断） */
+  content?: string
+  finish_reason?: string | null
+  reasoning_chars?: number
+  /** 空正文时的可执行提示 */
+  hint?: string
+  error?: string
+  code?: string
+  status?: number
 }
 
 export interface RecallHit {

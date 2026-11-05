@@ -5,12 +5,18 @@ import Fastify, { type FastifyInstance } from 'fastify'
 import { openDatabase, closeDatabase, type DB } from '@atomkgraph/core'
 import { registerRoutes } from './routes.js'
 import { registerAssets } from './assets.js'
+import { registerWeb } from './web.js'
 
 export interface CreateAppOptions {
   dbPath: string
   logger?: boolean
   /** 图片存储目录（默认 dbPath 同级的 assets/）。 */
   assetsDir?: string
+  /**
+   * Web 构建产物目录（apps/web/dist）。给了就用同一端口托管前端页面，
+   * 不给则只开 API（开发期用 Vite 5173，生产用单端口 3939）。
+   */
+  webDist?: string
 }
 
 export interface AppHandle {
@@ -26,6 +32,8 @@ export function createApp(opts: CreateAppOptions): AppHandle {
   const assetsDir = opts.assetsDir ?? join(dirname(opts.dbPath), 'assets')
   registerRoutes(app, db, { assetsDir })
   registerAssets(app, { assetsDir })
+  // 单端口部署：接口与页面同源，前端 /api/* 相对路径无需任何代理配置。
+  if (opts.webDist) registerWeb(app, { distDir: opts.webDist })
   return {
     app,
     db,

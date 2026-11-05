@@ -12,6 +12,8 @@ import { QuestionRepository } from '../repositories/question-repo.js'
 import { normalizeQuestionFields, questionFingerprint } from '../question-normalize.js'
 import type { ExtractedQuestion } from './extract.js'
 import type { DupDecision } from './dedupe.js'
+import type { PaperContext } from './paper-plan.js'
+import { PaperPlanner } from './paper-plan.js'
 import type { QuestionType } from '@atomkgraph/shared'
 
 export interface ApplyOptions {
@@ -32,6 +34,14 @@ export interface ApplyOptions {
    * 传了才执行四态：duplicate 跳过 / sub_question 合并进目标题 / variant 新建并记 variant_of / distinct 新建。
    */
   dedup?: DupDecision[]
+  /**
+   * R61：卷上下文。传了才给题写卷归属（`paper_id` / `paper_part_id` /
+   * `paper_no` / `paper_order`）；省略 = 全部进散题池（老行为，零回归）。
+   *
+   * `paper_order` **由这里生成**（按 part 分段递增），不信调用方也不信模型——
+   * 见 `PaperPlanner.makeOrderAllocator` 的说明。
+   */
+  paper?: PaperContext | null
 }
 
 export interface ApplyItemResult {
@@ -56,6 +66,10 @@ export interface ApplyResult {
   items: ApplyItemResult[]
   /** R28：正文渲染错误总数 */
   md_errors: number
+  /** R61：本次挂进卷的题数（0 = 全进散题池） */
+  paper_attached: number
+  /** R61：本次用到的卷 id（空串 = 无卷） */
+  paper_id: string
 }
 
 /**
@@ -88,6 +102,38 @@ export function applyQuestions(
   let skipped = 0
   let merged = 0
   let mdErrors = 0
+  let paperAttached = 0
+
+  /**
+   * R61：卷内序号分发器——**一个卷一个**，全卷连续递增。
+   *
+   * ⚠️ 不要按 part 各建一个：`paper_order` 是全卷排序键，按 part 重置会让
+   * 「一、单项选择题」的第 1 题与「二、解答题」的第 1 题撞号（实测 `[1,1,2,2]`），
+   * 卷面顺序整体错乱。同 part 内的相对顺序由落库顺序天然保证，不必在号码上分段。
+   */
+  let allocator: (() => number) | null = null
+  const nextOrder = (): number => {
+    if (!allocator) allocator = new PaperPlanner(db).makeOrderAllocator(opts.paper!.paper.paper_id)
+    return allocator()
+  }
+
+  /**
+   * 算出一题该落到哪个 (part, order)。
+   *
+   * 匹配策略：按 `q.paper_part`（大题标题）找；找不到（模型没给 / 标题不在预建列表里）
+   * 就落到**没有 part** 的段位（`paper_part_id=''`），仍算挂在卷上——
+   * 宁可「这题在卷里但没有大题归属」，也不要因为大题对不上就把它踢出卷。
+   */
+  const placeInPaper = (q: ExtractedQuestion): {
+    paperId: string
+    partId: string
+    order: number
+  } => {
+    const paper = opts.paper!.paper
+    const title = (q.paper_part ?? '').trim()
+    const part = title ? opts.paper!.partByTitle.get(title) : undefined
+    return { paperId: paper.paper_id, partId: part?.part_id ?? '', order: nextOrder() }
+  }
 
   const run = (): void => {
     for (let i = 0; i < questions.length; i++) {
@@ -154,6 +200,10 @@ export function applyQuestions(
           // 目标题在判定之后被删了：不能凭空造关联，按新题落库
         }
 
+        // R61：卷归属。只在调用方给了 `paper` 上下文时才写（否则全进散题池 = 老行为）。
+        // `paper_order` 由 `placeInPaper` 顺序分配，**不信 q 里带的值**。
+        const placement = opts.paper ? placeInPaper(q) : null
+
         const row = repo.create({
           content: norm.content,
           type: norm.type as QuestionType,
@@ -171,7 +221,16 @@ export function applyQuestions(
           import_batch: batchId,
           // 变式：新题独立存在，但记下它从哪道题变出来，便于成组浏览
           ...(decision?.verdict === 'variant' ? { variant_of: decision.target_id } : {}),
+          ...(placement
+            ? {
+                paper_id: placement.paperId,
+                paper_part_id: placement.partId,
+                paper_no: q.question_no ?? '',
+                paper_order: placement.order,
+              }
+            : {}),
         })
+        if (placement) paperAttached++
         ids.push(row.question_id)
         created++
         if (row.md_check && !row.md_check.ok) mdErrors += row.md_check.errors.length
@@ -195,5 +254,15 @@ export function applyQuestions(
     db.transaction(run)()
   }
 
-  return { created, skipped, merged, ids, batch_id: batchId, items, md_errors: mdErrors }
+  return {
+    created,
+    skipped,
+    merged,
+    ids,
+    batch_id: batchId,
+    items,
+    md_errors: mdErrors,
+    paper_attached: paperAttached,
+    paper_id: opts.paper?.paper.paper_id ?? '',
+  }
 }

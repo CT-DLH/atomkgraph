@@ -16,6 +16,7 @@ import {
 } from './components/Sidebar.js'
 import { GraphView } from './components/GraphView.js'
 import { QuestionPanel } from './components/QuestionPanel.js'
+import { QuestionLibrary } from './components/QuestionLibrary.js'
 import { KnowledgeMiniGraph } from './components/KnowledgeMiniGraph.js'
 import { RichEditor } from './components/editor/RichEditor.js'
 import { MetaPanel, type MetaPatch } from './components/editor/MetaPanel.js'
@@ -54,7 +55,17 @@ function focusEditor(): void {
 /** UI 状态持久化：刷新后保留视图/选中/模式。 */
 const UI_KEY = 'akg-ui-state'
 interface UiState {
-  mode?: 'tree' | 'graph' | 'dashboard' | 'review' | 'tags' | 'path' | 'drafts' | 'discover' | 'settings'
+  mode?:
+    | 'tree'
+    | 'graph'
+    | 'dashboard'
+    | 'review'
+    | 'tags'
+    | 'path'
+    | 'drafts'
+    | 'discover'
+    | 'questions'
+    | 'settings'
   selectedId?: string | null
   readMode?: 'read' | 'cloze' | 'flip'
   showTagLayer?: boolean
@@ -62,6 +73,8 @@ interface UiState {
   showImport?: boolean
   /** R50 右侧对话栏是否展开（默认收起，避免首屏挤压阅读区）。 */
   chatCollapsed?: boolean
+  /** R61 题库视图的预设范围（从知识点详情「查看全部」跳进来时带上）。 */
+  questionScope?: string | null
 }
 function loadUi(): UiState {
   try {
@@ -82,18 +95,33 @@ function saveUi(s: UiState): void {
  * 恢复上次会话：优先 URL 查询参数（可分享、刷新最可靠），否则回退到 localStorage。
  * 读取后立即把 query 清掉（replaceState），避免 URL 一直挂着陈旧 id。
  */
-function readSession(): { mode?: ViewMode; selectedId?: string | null } {
-  const out: { mode?: ViewMode; selectedId?: string | null } = {}
+function readSession(): { mode?: ViewMode; selectedId?: string | null; questionScope?: string | null } {
+  const out: { mode?: ViewMode; selectedId?: string | null; questionScope?: string | null } = {}
   try {
     const q = new URLSearchParams(window.location.search)
     const m = q.get('view')
     const nid = q.get('node')
-    const MODES = ['tree', 'graph', 'dashboard', 'review', 'tags', 'path', 'drafts', 'discover', 'settings']
+    // R61：题库视图的范围也走 URL（可分享「数学下的题库」这种链接）
+    const qscope = q.get('scope')
+    const MODES = [
+      'tree',
+      'graph',
+      'dashboard',
+      'review',
+      'tags',
+      'path',
+      'drafts',
+      'discover',
+      'questions',
+      'settings',
+    ]
     if (m && MODES.includes(m)) out.mode = m as ViewMode
     if (nid) out.selectedId = nid
-    if (m || nid) {
+    if (qscope) out.questionScope = qscope
+    if (m || nid || qscope) {
       q.delete('view')
       q.delete('node')
+      q.delete('scope')
       const rest = q.toString()
       window.history.replaceState(null, '', window.location.pathname + (rest ? `?${rest}` : ''))
     }
@@ -138,6 +166,7 @@ export function App() {
     return {
       mode: url.mode ?? ui.mode,
       selectedId: url.selectedId !== undefined ? url.selectedId : (ui.selectedId ?? null),
+      questionScope: url.questionScope ?? ui.questionScope ?? null,
     }
   })
   const [tree, setTree] = useState<TreeNode[]>([])
@@ -160,6 +189,16 @@ export function App() {
   const [showHistory, setShowHistory] = useState(() => loadUi().showHistory ?? false)
   const [showTagLayer, setShowTagLayer] = useState(() => loadUi().showTagLayer ?? false)
   const [readMode, setReadMode] = useState<'read' | 'cloze' | 'flip'>(() => loadUi().readMode ?? 'read')
+  /**
+   * R61：题库视图的预设范围。从知识点详情「查看全部」跳进来时带上，
+   * 让用户过去就能看到该知识点的题（而不是再手选一次范围）。
+   *
+   * ⚠️ **刻意不持久化到 localStorage**（只进 URL）：它是「这次要去看哪个范围」
+   * 的导航意图，不是长期偏好。持久化的后果是——用户上次从「泰勒展开」跳过去，
+   * 之后每次点侧栏「题库」都落在「泰勒展开」的范围里，看起来像筛选坏了。
+   * 只走 URL 则「刷新/分享保持范围」和「重新进入回到全部」两者兼得。
+   */
+  const [questionScope, setQuestionScope] = useState<string | null>(() => session.questionScope ?? null)
   // 会话恢复时需要自动展开的祖先路径（否则节点在折叠的分支里，用户看不到选中态）
   const [expandPath, setExpandPath] = useState<string[]>([])
   // 待恢复的节点 id 与「恢复流程是否已结束」——等树加载完再真正选中（见下方 effect）
@@ -227,6 +266,7 @@ export function App() {
       showHistory,
       showImport,
       chatCollapsed,
+      // 刻意**不**存 questionScope（见它的声明处：那是导航意图，不是偏好）
     })
   }, [mode, selected, readMode, showTagLayer, showHistory, showImport, chatCollapsed])
 
@@ -237,12 +277,14 @@ export function App() {
       const q = new URLSearchParams()
       if (mode !== 'tree') q.set('view', mode)
       if (selected) q.set('node', selected.knowledge_id)
+      // R61：题库视图的范围也进 URL（「数学下的题库」这种链接可直接分享/收藏）
+      if (mode === 'questions' && questionScope) q.set('scope', questionScope)
       const s = q.toString()
       window.history.replaceState(null, '', window.location.pathname + (s ? `?${s}` : ''))
     } catch {
       /* ignore */
     }
-  }, [mode, selected?.knowledge_id])
+  }, [mode, selected?.knowledge_id, questionScope])
 
   useEffect(() => {
     void reload()
@@ -401,7 +443,13 @@ export function App() {
     <div className="app">
       <Sidebar
         mode={mode}
-        setMode={setMode}
+        setMode={(m) => {
+          // R61：从**侧栏**点「题库」= 我想看整个题库，所以清掉上次从详情页带过来的范围。
+          // 不清的话，用户上次从「泰勒展开」跳过去，之后每次点侧栏都落在那个节点的范围里，
+          // 看起来像筛选坏了。带范围的跳转走「查看全部」按钮（它显式 setQuestionScope）。
+          if (m === 'questions') setQuestionScope(null)
+          setMode(m)
+        }}
         tree={tree}
         selected={selected}
         expandPath={expandPath}
@@ -486,6 +534,26 @@ export function App() {
       ) : mode === 'dashboard' ? (
         <main className="detail">
           <Dashboard />
+        </main>
+      ) : mode === 'questions' ? (
+        /* R61 题库：完整题目的独立视图（知识点详情页只显示前 3 条）。
+           组件自带左右两栏（范围树 + 题目列表），所以这里给足宽度、不加 .detail 的内边距。
+
+           `key` 绑 questionScope：从详情页「查看全部」进来时（scope 有值）要重新挂载，
+           这样 `useState(initialScope)` 才会取到新范围；而**直接**点侧栏「题库」
+           （scope 为 null）时 key 变成 `lib:`，也会重新挂载 → 范围回到「全部」。
+           不做这一步的话，上次带过来的范围会一直粘着，看起来像筛选坏了。 */
+        <main className="detail questions-main">
+          <QuestionLibrary
+            key={`lib:${questionScope ?? ''}`}
+            initialScope={questionScope}
+            onJump={(id) => {
+              void api.detail(id).then((d) => {
+                setSelected(d.knowledge)
+                setMode('tree')
+              })
+            }}
+          />
         </main>
       ) : mode === 'settings' ? (
         <main className="detail">
@@ -677,6 +745,12 @@ export function App() {
                   setExpandPath([])
                 })
               }
+              /* R61：超过预览上限（3 条）时点「查看全部」→ 跳题库并**预设范围为本节点**，
+                 不让用户过去再手选一次。 */
+              onOpenLibrary={(id) => {
+                setQuestionScope(id)
+                setMode('questions')
+              }}
             />
             <CommentPanel
               targetType="knowledge"

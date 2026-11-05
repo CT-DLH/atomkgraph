@@ -6,6 +6,7 @@ import type {
   QuestionAnalysis,
   QuestionAttempt,
   QuestionRevision,
+  QuestionSource,
   QuestionType,
   ReviewStatus,
   SubQuestion,
@@ -31,6 +32,7 @@ import {
   applyItemUpsert,
   applyItemRemove,
   FieldOpError,
+  QUESTION_DEPTH_CTE_SQL,
   type ItemAdapter,
   type ItemSearchReplace,
   type ItemRemove,
@@ -112,6 +114,11 @@ interface QuestionRow {
   /** v19 才有的列：老库的行取出来是 undefined，读取处统一 `?? ''` */
   content_skeleton?: string
   variant_of?: string
+  /** v24（R61）才有的列：老库的行取出来是 undefined，读取处统一 `?? ''` / `?? 0` */
+  paper_id?: string
+  paper_part_id?: string
+  paper_no?: string
+  paper_order?: number
   create_time: string
   update_time: string
 }
@@ -142,12 +149,17 @@ function rowToQuestion(r: QuestionRow, knowledgeIds?: string[]): Question {
     review_status: r.review_status as ReviewStatus,
     content_hash: r.content_hash,
     deleted_at: r.deleted_at,
-    source: r.source as 'ai' | 'manual',
+    source: r.source ?? 'manual',
     source_detail: r.source_detail ?? '',
     // 老库的行在迁移前没有这一列 → undefined，归一成空串（= 非批量导入）
     import_batch: r.import_batch ?? '',
     content_skeleton: r.content_skeleton ?? '',
     variant_of: r.variant_of ?? '',
+    // v24（R61）卷归属：老库的行没有这几列 → 空串/0 = 散题池
+    paper_id: r.paper_id ?? '',
+    paper_part_id: r.paper_part_id ?? '',
+    paper_no: r.paper_no ?? '',
+    paper_order: r.paper_order ?? 0,
   }
 }
 
@@ -170,7 +182,11 @@ export interface CreateQuestionInput {
   relate_knowledge_ids?: string[]
   diagnosis_hint?: string
   pitfall?: string
-  source?: 'ai' | 'manual'
+  /**
+   * 来源类别。**宽松 string**（R61）：库里存在 `exam` 等历史取值，
+   * 类型若收窄成联合类型，筛选路径就会白名单丢弃、静默失效。
+   */
+  source?: QuestionSource
   source_detail?: string
   /** 复核状态。AI 抽题带「待确认」信号时传 'pending'（见 shared ReviewStatus）；省略 = default。 */
   review_status?: ReviewStatus
@@ -181,6 +197,16 @@ export interface CreateQuestionInput {
    * 只在查重判定为 `variant` 时由 L3 传入，手工创建路径不用管。
    */
   variant_of?: string
+  /**
+   * v24（R61）卷归属。省略 = 散题池。
+   *
+   * `paper_order` **由落库层顺序生成，不由调用方（更不由模型）给**——
+   * 见 `applyQuestions` 里按 part 递增序号的实现。
+   */
+  paper_id?: string
+  paper_part_id?: string
+  paper_no?: string
+  paper_order?: number
 }
 
 export type UpdateQuestionInput = Partial<
@@ -202,6 +228,17 @@ export type UpdateQuestionInput = Partial<
     | 'review_status'
     | 'source'
     | 'source_detail'
+    // v24（R61）卷归属：允许人工把散题挂进某卷（`paper_no` / `paper_order` 由服务层算）
+    | 'paper_id'
+    | 'paper_part_id'
+    | 'paper_no'
+    | 'paper_order'
+    /**
+     * R61-P5 变式来源。**允许 PATCH**（含清空 `''`）：
+     * `backfillVariants` 是机器推断，可能有错——人必须能改掉/撤销它。
+     * 若这一列只能由系统写，一次误判就永久留在库里（与 `source` 可改同一个理由）。
+     */
+    | 'variant_of'
   >
 >
 
@@ -621,13 +658,20 @@ export class QuestionRepository {
       // 否则「同一题走不同入口」会得到不同骨架（与 content_hash 的坑同源）。
       content_skeleton: questionSkeleton(norm.content),
       variant_of: input.variant_of ?? '',
+      // v24（R61）卷归属：省略 = 散题池
+      paper_id: input.paper_id ?? '',
+      paper_part_id: input.paper_part_id ?? '',
+      paper_no: input.paper_no ?? '',
+      paper_order: input.paper_order ?? 0,
     }
     this.db
       .prepare(
         `INSERT INTO question (question_id, type, content, options, answer, analysis, summary, analyses, sub_questions, full_score, difficulty,
-          relate_knowledge_ids, diagnosis_hint, pitfall, review_status, content_hash, content_skeleton, variant_of, deleted_at, source, source_detail, import_batch, create_time, update_time)
+          relate_knowledge_ids, diagnosis_hint, pitfall, review_status, content_hash, content_skeleton, variant_of, deleted_at, source, source_detail, import_batch,
+          paper_id, paper_part_id, paper_no, paper_order, create_time, update_time)
          VALUES (@question_id, @type, @content, @options, @answer, @analysis, @summary, @analyses, @sub_questions, @full_score, @difficulty,
-          @relate_knowledge_ids, @diagnosis_hint, @pitfall, @review_status, @content_hash, @content_skeleton, @variant_of, @deleted_at, @source, @source_detail, @import_batch, @create_time, @update_time)`,
+          @relate_knowledge_ids, @diagnosis_hint, @pitfall, @review_status, @content_hash, @content_skeleton, @variant_of, @deleted_at, @source, @source_detail, @import_batch,
+          @paper_id, @paper_part_id, @paper_no, @paper_order, @create_time, @update_time)`,
       )
       .run({
         ...entity,
@@ -716,7 +760,13 @@ export class QuestionRepository {
     return r.changes
   }
 
-  /** 读取题目关联的知识点 ID（走关联表，非 JSON 字段）。 */
+  /**
+   * 读取题目关联的知识点 ID（走关联表，非 JSON 字段）。
+   *
+   * ⚠️ **不过滤 `knowledge.deleted_at`**（R61 保留原语义，供维护命令使用）。
+   * 业务读路径请用 `liveKnowledgeIds()`——用这个会让「关联指向已删节点」的题
+   * 看起来「已经有挂载」，于是模型重挂被永久跳过（实测 6 道题因此挂不上）。
+   */
   findKnowledgeIds(questionId: string): string[] {
     const rows = this.db
       .prepare('SELECT knowledge_id FROM question_knowledge WHERE question_id = ? ORDER BY create_time')
@@ -725,24 +775,67 @@ export class QuestionRepository {
   }
 
   /**
+   * R61：只返回**活知识点**的关联 id（过滤已软删的目标）。
+   *
+   * 为什么必须与 `findKnowledgeIds` 分开：`knowledge` 是软删（可恢复），
+   * 所以关联边**刻意不级联删除**——删掉边，恢复知识点就再也拿不回它的题。
+   * 代价是所有读路径必须显式过滤。曾经这里不分家，造成三处静默故障：
+   *   ① `hydrate` 把死 id 返回给前端，图上去查不存在的节点；
+   *   ② `linkQuestions` 的「已有挂载，跳过」判据被死边占住 → **永久跳过重挂**；
+   *   ③ `deepestKnowledgeId` 落在已删节点上 → 答题 `recordAnswer` 静默不生效。
+   *
+   * 计数口径也因此统一：`coverage` = **活关联数**，「未关联题」包含
+   * 「零关联」与「只有失效关联」两种——实测分别是 12 与 6，合计 18。
+   */
+  liveKnowledgeIds(questionId: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT qk.knowledge_id AS id
+           FROM question_knowledge qk
+           JOIN knowledge k ON k.knowledge_id = qk.knowledge_id AND k.deleted_at IS NULL
+          WHERE qk.question_id = ?
+          ORDER BY qk.create_time`,
+      )
+      .all(questionId) as Array<{ id: string }>
+    return rows.map((r) => r.id)
+  }
+
+  /**
+   * R61：失效关联数（指向已软删知识点的边）。
+   *
+   * 单独暴露而不并进 `liveKnowledgeIds`：「有 0 条活关联」和「有 2 条失效关联」
+   * 在 UI 上是两种提示（前者要挂、后者要重挂），合并成一个数字就说不清了。
+   */
+  staleLinkCount(questionId: string): number {
+    const r = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n
+           FROM question_knowledge qk
+           LEFT JOIN knowledge k ON k.knowledge_id = qk.knowledge_id
+          WHERE qk.question_id = ? AND (k.knowledge_id IS NULL OR k.deleted_at IS NOT NULL)`,
+      )
+      .get(questionId) as { n: number }
+    return r.n
+  }
+
+  /**
    * 关联节点里**最深**的那个——答题记掌握度的落点。
    *
    * 一道题会同时挂「节」和「原子点」（结构兜底边 + 模型判的语义边），
    * 取第一条等于按插入顺序掷骰子：兜底边先建就永远记在容器上，
    * 掌握度看着有数、实际不区分「会电路交换」和「会整章」。
+   *
+   * R61：`JOIN knowledge` 显式过滤软删——此前只靠 CTE 的 `LEFT JOIN` 给了
+   * `coalesce(depth.d, 0)`，死节点会以「深度 0」参与排序，仍可能被选中，
+   * 于是 `recordAnswer` 写进一个查不到的节点、掌握度静默不动。
    */
   deepestKnowledgeId(questionId: string): string | undefined {
     const row = this.db
       .prepare(
-        `WITH RECURSIVE depth(id, d) AS (
-           SELECT knowledge_id, 0 FROM knowledge WHERE parent_id IS NULL AND deleted_at IS NULL
-           UNION ALL
-           SELECT k.knowledge_id, depth.d + 1
-             FROM knowledge k JOIN depth ON k.parent_id = depth.id
-            WHERE k.deleted_at IS NULL
-         )
+        `WITH RECURSIVE ${QUESTION_DEPTH_CTE_SQL}
          SELECT qk.knowledge_id AS id
            FROM question_knowledge qk
+           JOIN knowledge k ON k.knowledge_id = qk.knowledge_id AND k.deleted_at IS NULL
            LEFT JOIN depth ON depth.id = qk.knowledge_id
           WHERE qk.question_id = ?
           ORDER BY coalesce(depth.d, 0) DESC, qk.create_time
@@ -752,9 +845,14 @@ export class QuestionRepository {
     return row?.id
   }
 
-  /** 用关联表数据填充题目的 relate_knowledge_ids（关联表为事实源）。 */
+  /**
+   * 用关联表数据填充题目的 `relate_knowledge_ids`（关联表为事实源）。
+   *
+   * R61：改走 `liveKnowledgeIds`——前端拿到的 ID 必须都能查到节点，
+   * 否则「关联知识点」图会渲染一个空节点，且没有任何错误提示。
+   */
   private hydrate(q: Question): Question {
-    return { ...q, relate_knowledge_ids: this.findKnowledgeIds(q.question_id) }
+    return { ...q, relate_knowledge_ids: this.liveKnowledgeIds(q.question_id) }
   }
 
   findById(id: string): Question | null {
@@ -785,6 +883,22 @@ export class QuestionRepository {
   }
 
   /**
+   * R61：库里**实际存在**的来源取值。
+   *
+   * 给路由层做筛选校验用。为什么按「实际值」而不是写死枚举：
+   * 写死枚举正是本 bug 的根源（`'ai' | 'manual'` 把 `exam` 挡在门外）；
+   * 按实际值校验则「新来源一落库立刻可筛」，而拼错的值仍能立刻 400。
+   */
+  distinctSources(): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT DISTINCT source FROM question WHERE deleted_at IS NULL AND source <> '' ORDER BY source",
+      )
+      .all() as Array<{ source: string }>
+    return rows.map((r) => r.source)
+  }
+
+  /**
    * R26：带过滤的题目列表。`GET /api/questions` 与 `akg_list_questions` 共用。
    *
    * 解决优化待做里的两个实测痛点：
@@ -796,7 +910,12 @@ export class QuestionRepository {
    */
   list(opts: {
     knowledgeIds?: string[]
-    source?: 'ai' | 'manual'
+    /**
+     * R61：**宽松 string，不做白名单**。旧实现写成 `'ai' | 'manual'` 并在
+     * WHERE 里只认这两个值，于是 `source='exam'` 的筛选条件被静默丢弃 →
+     * 返回全库。合法值校验交给路由层（未知值 400），repo 只如实过滤。
+     */
+    source?: string
     since?: string
     until?: string
     mode?: 'full' | 'summary'
@@ -813,7 +932,7 @@ export class QuestionRepository {
       )
       params.push(...ids)
     }
-    if (opts.source === 'ai' || opts.source === 'manual') {
+    if (opts.source !== undefined && opts.source !== '') {
       where.push('q.source = ?')
       params.push(opts.source)
     }
@@ -914,6 +1033,8 @@ export class QuestionRepository {
           review_status = @review_status, content_hash = @content_hash,
           content_skeleton = @content_skeleton, variant_of = @variant_of,
           source = @source, source_detail = @source_detail,
+          paper_id = @paper_id, paper_part_id = @paper_part_id,
+          paper_no = @paper_no, paper_order = @paper_order,
           update_time = @update_time
          WHERE question_id = @question_id`,
       )
@@ -945,6 +1066,12 @@ export class QuestionRepository {
         // 与 content_hash 同理：题干没变时重算结果与旧值相同（幂等），无需判断本次是否改过
         content_skeleton: questionSkeleton(merged.content),
         variant_of: merged.variant_of ?? '',
+        // v24（R61）卷归属：`safe` 里没写就沿用当前值（merged 已合并），
+        // 所以「只改题干」不会把卷归属清掉。
+        paper_id: merged.paper_id ?? '',
+        paper_part_id: merged.paper_part_id ?? '',
+        paper_no: merged.paper_no ?? '',
+        paper_order: merged.paper_order ?? 0,
         update_time: nowIso(),
       })
     if (safe.relate_knowledge_ids !== undefined) {

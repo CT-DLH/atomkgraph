@@ -14,6 +14,7 @@ import {
   PanelLeftOpen,
   Inbox,
   Settings,
+  Library,
 } from 'lucide-react'
 import { Button } from './ui/button.js'
 import { Tooltip } from './ui/tooltip.js'
@@ -37,6 +38,7 @@ export type ViewMode =
   | 'path'
   | 'drafts'
   | 'discover'
+  | 'questions'
   | 'settings'
 const COLLAPSE_KEY = 'akg-sidebar-collapsed'
 
@@ -81,6 +83,9 @@ function defaultExpandedIds(tree: TreeNode[]): Set<string> {
 const VIEWS: { mode: ViewMode; icon: typeof Network; key: string }[] = [
   { mode: 'tree', icon: Network, key: 'view.tree' },
   { mode: 'graph', icon: Share2, key: 'view.graph' },
+  // R61：题库（完整题目的独立视图）。放在图谱之后——它是「读题」的主入口，
+  // 与图谱（看结构）并列，而不是塞在设置附近。
+  { mode: 'questions', icon: Library, key: 'view.questions' },
   { mode: 'dashboard', icon: LayoutDashboard, key: 'view.dashboard' },
   { mode: 'review', icon: RotateCcw, key: 'view.review' },
   { mode: 'tags', icon: Tags, key: 'view.tags' },

@@ -122,6 +122,22 @@ function migrate(db: DB): void {
   // sub_questions 是同一个套路；前端遇到空数组整块不渲染。
   // 列名用短名 `viz`（同 refs 的约定），既有列名里 `visualizations` 又长又没必要。
   addColumn('knowledge', 'viz', "TEXT NOT NULL DEFAULT '[]'")
+  // v24：R61 卷归属。paper / paper_part 两张表由 SCHEMA_SQL 的 CREATE TABLE IF NOT EXISTS
+  // 建立（新表对老库安全），但 question 的四列必须在这里补——CREATE TABLE IF NOT EXISTS
+  // 不会改已存在的表。
+  //
+  // 四列都**纯新增、无数据搬运**：存量题的 paper_id 全空 = 散题池，正是想要的行为
+  // （卷只在录入时设置，不从 source_detail 反解）。
+  //
+  // 索引必须在 addColumn **之后**建，理由同 idx_question_batch：
+  // 写进 SCHEMA_SQL 会让老库 openDatabase 直接抛 "no such column: paper_id"（R31 事故）。
+  addColumn('question', 'paper_id', "TEXT NOT NULL DEFAULT ''")
+  addColumn('question', 'paper_part_id', "TEXT NOT NULL DEFAULT ''")
+  addColumn('question', 'paper_no', "TEXT NOT NULL DEFAULT ''")
+  addColumn('question', 'paper_order', 'INTEGER NOT NULL DEFAULT 0')
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_question_paper ON question(paper_id, paper_part_id, paper_order)',
+  )
 }
 
 /**

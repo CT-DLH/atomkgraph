@@ -12,6 +12,8 @@ import {
   type PublicSettings,
   type EmbedBackend,
   type RecallChannelName,
+  type ChatProbeResult,
+  type PublicChatProfile,
 } from '../api.js'
 import { Button } from './ui/button.js'
 import { cn } from '../lib/utils.js'
@@ -63,7 +65,11 @@ export function SettingsPanel({ theme, setTheme, lang, setLang }: SettingsPanelP
   const [msg, setMsg] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [apiKey, setApiKey] = useState('')
-  const [chatApiKey, setChatApiKey] = useState('')
+  // R62：逐档的密钥草稿（id → 值）。每个档位一个输入框，不能共用一个 state。
+  const [chatKeys, setChatKeys] = useState<Record<string, string>>({})
+  /** 逐档的探测结果 + 正在探测的档位 id */
+  const [chatProbe, setChatProbe] = useState<Record<string, ChatProbeResult>>({})
+  const [probing, setProbing] = useState<string | null>(null)
   const [probe, setProbe] = useState<{
     backend: string
     ok: boolean
@@ -116,16 +122,137 @@ export function SettingsPanel({ theme, setTheme, lang, setLang }: SettingsPanelP
     void patch({ embedding: body as never }).then(() => setApiKey(''))
   }
 
-  // 侧边对话模型：provider / model / baseUrl / apiKey，改完下一轮对话即生效。
+  // 侧边对话模型（R62）：多档列表，全量提交。
+  // 逐档的密钥输入框状态：id → 草稿值。存成 map 而不是单值，
+  // 否则同时编辑两档时后改的会覆盖前一个的输入。
   const saveChat = (): void => {
     if (!s) return
-    const chat: { provider: string; model: string; baseUrl: string; apiKey?: string } = {
-      provider: s.chat.provider,
-      model: s.chat.model,
-      baseUrl: s.chat.baseUrl,
+    const profiles = s.chat.profiles
+    void submitChat(profiles, s.chat.activeId, '对话模型已保存').then(() => setChatKeys({}))
+  }
+
+  /**
+   * 启用某档：只提交 activeId，**不**走 `patch`。
+   *
+   * 关键：`patch` 会用服务端返回覆盖整个 `s`。切换启用是个高频动作，
+   * 用户很可能正在别的卡片里改着 model 名还没保存——如果走 patch，
+   * 那次 setS 会把所有未保存的编辑抹掉（切一下启用，刚打的字全没了）。
+   * 所以这里只改本地 activeId 并单独发请求，其余字段一概不碰。
+   */
+  const activateChat = (id: string): void => {
+    if (!s) return
+    // 本地先改，避免请求回来前单选框闪回旧值
+    setS({ ...s, chat: { ...s.chat, activeId: id } })
+    setBusy(true)
+    setMsg(null)
+    void (async () => {
+      try {
+        await api.updateSettings({ chat: { activeId: id } })
+        setMsg('已切换对话模型')
+      } catch (e) {
+        setErr((e as Error).message)
+      } finally {
+        setBusy(false)
+      }
+    })()
+  }
+
+  const addChatProfile = (): void => {
+    if (!s) return
+    const used = new Set(s.chat.profiles.map((p) => p.id))
+    let n = s.chat.profiles.length + 1
+    while (used.has(`p${n}`)) n++
+    const id = `p${n}`
+    const next = {
+      id,
+      name: '',
+      provider: s.chat.profiles[0]?.provider ?? 'nvidia',
+      model: '',
+      baseUrl: '',
+      hasApiKey: false,
+      apiKeyFromEnv: false,
     }
-    if (chatApiKey) chat.apiKey = chatApiKey
-    void patch({ chat }, '对话模型已保存').then(() => setChatApiKey(''))
+    setS({ ...s, chat: { profiles: [...s.chat.profiles, next], activeId: s.chat.activeId } })
+  }
+
+  /**
+   * 删除某档。与 `activateChat` 同理不走 `patch`：
+   * 删一张卡不该把别的卡里还没保存的改动一起丢掉。
+   * 提交的是**当前本地列表**（含未保存编辑），所以顺带把它们也存了，符合直觉。
+   */
+  const removeChatProfile = (id: string): void => {
+    if (!s) return
+    const profiles = s.chat.profiles.filter((p) => p.id !== id)
+    // 删掉的正是启用档时，启用权交给剩下的第一个，避免「启用了一个不存在的档」
+    const activeId = s.chat.activeId === id ? (profiles[0]?.id ?? '') : s.chat.activeId
+    const nextKeys = { ...chatKeys }
+    delete nextKeys[id]
+    setS({ ...s, chat: { profiles, activeId } })
+    setChatKeys(nextKeys)
+    void submitChat(profiles, activeId, '已删除该档位')
+  }
+
+  /**
+   * 提交档位列表但**不用响应覆盖本地 state**（保留未保存编辑与刚输入的 key）。
+   * 与 `patch` 的区别就在这里：patch 的 `setS(r.settings)` 适合「服务端是唯一真源」
+   * 的字段（如 embedding 后端），而对话档位有大量本地草稿，被覆盖就是丢用户输入。
+   */
+  const submitChat = async (
+    profiles: PublicChatProfile[],
+    activeId: string,
+    note: string,
+  ): Promise<void> => {
+    setBusy(true)
+    setMsg(null)
+    try {
+      await api.updateSettings({
+        chat: {
+          profiles: profiles.map((p) => {
+            const draft = chatKeys[p.id]
+            return {
+              id: p.id,
+              name: p.name,
+              provider: p.provider,
+              model: p.model,
+              baseUrl: p.baseUrl,
+              ...(draft ? { apiKey: draft } : {}),
+            }
+          }),
+          activeId,
+        },
+      })
+      setMsg(note)
+    } catch (e) {
+      setErr((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** 探测某档连通性。未保存的草稿也能测（传完整字段），否则得先存一个可能 404 的配置。 */
+  const probeChat = async (id: string): Promise<void> => {
+    if (!s) return
+    const p = s.chat.profiles.find((x) => x.id === id)
+    if (!p) return
+    setProbing(id)
+    try {
+      const draft = chatKeys[id]
+      const r = await api.testChat({
+        id,
+        provider: p.provider,
+        model: p.model,
+        baseUrl: p.baseUrl,
+        ...(draft ? { apiKey: draft } : {}),
+      })
+      setChatProbe((cur) => ({ ...cur, [id]: r }))
+    } catch (e) {
+      setChatProbe((cur) => ({
+        ...cur,
+        [id]: { ok: false, ms: 0, model: p.model, error: (e as Error).message },
+      }))
+    } finally {
+      setProbing(null)
+    }
   }
 
   const runProbe = async (): Promise<void> => {
@@ -238,70 +365,184 @@ export function SettingsPanel({ theme, setTheme, lang, setLang }: SettingsPanelP
 
       {appearance}
 
-      <section className="space-y-3">
+      <section className="space-y-3" data-settings-chat>
         <div>
           <h3 className="text-sm font-medium">侧边对话模型</h3>
           <p className="text-xs text-muted-foreground">
-            右侧「知识助手」用的模型，需要支持视觉（可直接发图）。baseUrl 留空用服务商默认地址，
-            API Key 留空回退到该服务商的 .env。改完下一轮对话即生效。
+            右侧「知识助手」用的模型，需要支持视觉（可直接发图）。可以配多档，勾选其中一个启用；
+            baseUrl 留空用服务商默认地址，API Key 留空回退到该服务商的 .env。改完下一轮对话即生效。
           </p>
         </div>
-        <div className="space-y-2 rounded-lg border border-border p-3">
-          <div className="flex flex-wrap items-end gap-2">
-            <label className="text-xs">
-              <div className="mb-1 text-muted-foreground">服务商</div>
-              <select
-                className="rounded-md border border-border bg-background px-2 py-1 text-sm"
-                value={s.chat.provider}
-                onChange={(ev) => setS({ ...s, chat: { ...s.chat, provider: ev.target.value } })}
-              >
-                {CHAT_PROVIDERS.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="flex-1 text-xs">
-              <div className="mb-1 text-muted-foreground">模型</div>
-              <input
-                className="w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
-                placeholder="如 z-ai/glm-5.3-flash"
-                value={s.chat.model}
-                onChange={(ev) => setS({ ...s, chat: { ...s.chat, model: ev.target.value } })}
-              />
-            </label>
+
+        {s.chat.profiles.length === 0 && (
+          <div className="rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground">
+            还没有配置档位。点下面「+ 新增档位」开始，或先在 .env 里设好 LLM_VISION_* 。
           </div>
-          <label className="block text-xs">
-            <div className="mb-1 text-muted-foreground">
-              Base URL
-              <span className="ml-2 text-muted-foreground/70">留空 = 服务商默认地址</span>
-            </div>
-            <input
-              className="w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
-              placeholder="如 https://integrate.api.nvidia.com/v1"
-              value={s.chat.baseUrl}
-              onChange={(ev) => setS({ ...s, chat: { ...s.chat, baseUrl: ev.target.value } })}
-            />
-          </label>
-          <label className="block text-xs">
-            <div className="mb-1 text-muted-foreground">
-              API Key
-              {s.chat.hasApiKey && (
-                <span className="ml-2 text-foreground">
-                  已配置{s.chat.apiKeyFromEnv ? '（来自 .env）' : ''}
-                </span>
+        )}
+
+        {s.chat.profiles.map((p, i) => {
+          const active = p.id === s.chat.activeId
+          const r = chatProbe[p.id]
+          return (
+            <div
+              key={p.id}
+              data-chat-profile={p.id}
+              data-chat-active={active ? '1' : '0'}
+              className={cn(
+                'space-y-2 rounded-lg border p-3',
+                active ? 'border-ring bg-accent/40' : 'border-border',
+              )}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1.5 text-sm">
+                  <input
+                    type="radio"
+                    name="chat-active"
+                    data-chat-radio={p.id}
+                    checked={active}
+                    disabled={busy}
+                    onChange={() => activateChat(p.id)}
+                  />
+                  <span className={active ? 'font-medium' : ''}>
+                    {active ? '启用中' : '启用'}
+                  </span>
+                </label>
+                <input
+                  className="min-w-40 flex-1 rounded-md border border-border bg-background px-2 py-1 text-sm"
+                  placeholder={`档位名（如 快问快答 / 能看图）`}
+                  data-chat-name={p.id}
+                  value={p.name}
+                  onChange={(ev) => {
+                    const profiles = [...s.chat.profiles]
+                    profiles[i] = { ...p, name: ev.target.value }
+                    setS({ ...s, chat: { ...s.chat, profiles } })
+                  }}
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  data-chat-probe={p.id}
+                  disabled={busy || probing === p.id}
+                  onClick={() => void probeChat(p.id)}
+                >
+                  {probing === p.id ? '测试中…' : '测试'}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  data-chat-remove={p.id}
+                  disabled={busy}
+                  onClick={() => removeChatProfile(p.id)}
+                >
+                  删除
+                </Button>
+              </div>
+
+              <div className="flex flex-wrap items-end gap-2">
+                <label className="text-xs">
+                  <div className="mb-1 text-muted-foreground">服务商</div>
+                  <select
+                    className="rounded-md border border-border bg-background px-2 py-1 text-sm"
+                    data-chat-provider={p.id}
+                    value={p.provider}
+                    onChange={(ev) => {
+                      const profiles = [...s.chat.profiles]
+                      profiles[i] = { ...p, provider: ev.target.value }
+                      setS({ ...s, chat: { ...s.chat, profiles } })
+                    }}
+                  >
+                    <option value="">（未指定）</option>
+                    {CHAT_PROVIDERS.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex-1 text-xs">
+                  <div className="mb-1 text-muted-foreground">模型</div>
+                  <input
+                    className="w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+                    placeholder="如 nvidia/nemotron-3.5-bolt-e4b"
+                    data-chat-model={p.id}
+                    value={p.model}
+                    onChange={(ev) => {
+                      const profiles = [...s.chat.profiles]
+                      profiles[i] = { ...p, model: ev.target.value }
+                      setS({ ...s, chat: { ...s.chat, profiles } })
+                    }}
+                  />
+                </label>
+              </div>
+
+              <label className="block text-xs">
+                <div className="mb-1 text-muted-foreground">
+                  Base URL
+                  <span className="ml-2 text-muted-foreground/70">留空 = 服务商默认地址</span>
+                </div>
+                <input
+                  className="w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+                  placeholder="如 https://integrate.api.nvidia.com/v1"
+                  data-chat-baseurl={p.id}
+                  value={p.baseUrl}
+                  onChange={(ev) => {
+                    const profiles = [...s.chat.profiles]
+                    profiles[i] = { ...p, baseUrl: ev.target.value }
+                    setS({ ...s, chat: { ...s.chat, profiles } })
+                  }}
+                />
+              </label>
+
+              <label className="block text-xs">
+                <div className="mb-1 text-muted-foreground">
+                  API Key
+                  {p.hasApiKey && (
+                    <span className="ml-2 text-foreground">
+                      已配置{p.apiKeyFromEnv ? '（来自 .env）' : ''}
+                    </span>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  className="w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
+                  placeholder={p.hasApiKey ? '留空则不修改' : '粘贴 API key'}
+                  data-chat-key={p.id}
+                  value={chatKeys[p.id] ?? ''}
+                  onChange={(ev) => setChatKeys({ ...chatKeys, [p.id]: ev.target.value })}
+                />
+              </label>
+
+              {/* 探测结果就地展示：换模型是「试出来」的，报错必须贴着那一档看 */}
+              {r && (
+                <div
+                  data-chat-probe-result={p.id}
+                  className={cn(
+                    'rounded-md px-2 py-1.5 text-xs',
+                    r.ok ? 'bg-secondary' : 'bg-destructive/10 text-destructive',
+                  )}
+                >
+                  {r.ok ? (
+                    <>
+                      ✅ {r.model} · {(r.ms / 1000).toFixed(1)}s · 返回「{r.content}」
+                      {r.reasoning_chars ? ` · reasoning ${r.reasoning_chars} 字` : ''}
+                    </>
+                  ) : (
+                    <>
+                      ❌ {r.model || '（未填模型）'}
+                      {r.status ? ` · HTTP ${r.status}` : ''} · {r.hint || r.error || r.code}
+                    </>
+                  )}
+                </div>
               )}
             </div>
-            <input
-              type="password"
-              className="w-full rounded-md border border-border bg-background px-2 py-1 text-sm"
-              placeholder={s.chat.hasApiKey ? '留空则不修改' : '粘贴 API key'}
-              value={chatApiKey}
-              onChange={(ev) => setChatApiKey(ev.target.value)}
-            />
-          </label>
-          <Button size="sm" variant="outline" onClick={saveChat} disabled={busy}>
+          )
+        })}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="outline" data-chat-add onClick={addChatProfile} disabled={busy}>
+            + 新增档位
+          </Button>
+          <Button size="sm" data-chat-save onClick={saveChat} disabled={busy || s.chat.profiles.length === 0}>
             保存
           </Button>
         </div>
