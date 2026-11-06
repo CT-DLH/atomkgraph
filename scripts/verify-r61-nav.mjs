@@ -10,7 +10,8 @@
 //   §6 「未关联」提示条点得动，且计数与后端一致
 //   §7 折叠的题目卡片不发 /api/comments/count；展开卡片才发（P4）
 //   §8 范围**只有一个来源**（URL 的 `node`）：不再有第二套 `scope`，
-//      但旧的 `?view=questions&scope=kn_x` 分享链接仍要能打开并被就地归一
+//      但旧的 `?view=questions&scope=kn_x` 分享链接仍要能打开并被就地归一到 node
+//   §9 范围里一道题都没有（新模型下的必然状态）时空列表仍留得起退出入口
 //
 // 跑法：pnpm build:web 之后 `node scripts/verify-r61-nav.mjs`。
 // 它自己用真库的**副本**在 3947 端口起一个 server，跑完关掉并删除副本。
@@ -388,7 +389,54 @@ try {
   const busiest = await api('/api/questions?limit=1&sort=priority')
   assert(busiest.scope?.total > 0, '8-7 全库有题（本项前置条件）', busiest.scope?.total)
 
-  assert(errors.length === 0, '8-8 页面无运行时错误', errors.slice(0, 3))
+  // =========================================================================
+  console.log('\n§9 范围里一道题都没有时，仍要出得去')
+  // =========================================================================
+  // 空范围是「范围 = 当前节点」这套模型必然会出现的新状态（以前题库有自己的
+  // scope 状态，点进空节点的人少）。最怕的写法是「× 全部」挂在列表非空上：
+  // 列表一空，退出入口跟着消失，用户被锁死在一片空里。
+  let emptyNode = null
+  for (const cand of flat.filter((x) => x.depth === 1)) {
+    const r = await api(`/api/questions?limit=1&sort=priority&scope=${cand.id}`)
+    if (r.scope?.total === 0) {
+      emptyNode = cand
+      break
+    }
+  }
+  assert(!!emptyNode, '9-0 找到一个「子树里一道题都没有」的节点', emptyNode?.title)
+  await page.goto(`${BASE}/?view=questions&node=${math.id}`, { waitUntil: 'networkidle2' })
+  await waitForValue(page, READ_SCOPE_TOTAL, mathTotal)
+  const emptyVisible = await page.evaluate(
+    (id) => {
+      const el = document.querySelector(`[data-tree-node="${id}"]`)
+      if (!el) return false
+      el.click()
+      return true
+    },
+    emptyNode.id,
+  )
+  assert(emptyVisible, '9-1 侧栏里点得到该节点', emptyNode.id)
+  const emptyTotal = await waitForValue(page, READ_SCOPE_TOTAL, 0)
+  assert(emptyTotal === 0, '9-2 范围内 0 题（真的空了，不是没加载）', emptyTotal)
+  assert(
+    (await page.evaluate(READ_CRUMB)) === emptyNode.title,
+    '9-3 面包屑仍显示范围标题',
+    await page.evaluate(READ_CRUMB),
+  )
+  const cardsWhenEmpty = await page.evaluate(() => document.querySelectorAll('[data-question-card]').length)
+  assert(cardsWhenEmpty === 0, '9-4 列表确实为空', cardsWhenEmpty)
+  const exitStillThere = await page.evaluate(
+    () => [...document.querySelectorAll('button')].some((b) => (b.textContent ?? '').trim() === '× 全部'),
+  )
+  assert(exitStillThere, '9-5 空范围里「× 全部」仍在（不会被列表一起收掉）', exitStillThere)
+  await page.evaluate(() => {
+    const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === '× 全部')
+    btn?.click()
+  })
+  const outOfEmpty = await waitForValue(page, READ_SCOPE_TOTAL, allTotal)
+  assert(outOfEmpty === allTotal, '9-6 点「× 全部」回到全库', outOfEmpty)
+
+  assert(errors.length === 0, '9-7 页面无运行时错误', errors.slice(0, 3))
   await browser.close()
 
   console.log('')
