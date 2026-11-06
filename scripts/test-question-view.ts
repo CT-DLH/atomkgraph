@@ -9,7 +9,12 @@
 //   §6 其它过滤：关键词 / 完整性 / 难度 / 题型 / 来源
 //
 // 用**真库副本**跑：这些都是 SQL 语义与真实数据分布强相关的断言，
-// 在 :memory: 上造 10 行 fixture 测不出「数学 68 / 计算机 205」这类不变量。
+// 在 :memory: 上造 10 行 fixture 测不出「子树并起来不重不漏」这类不变量。
+//
+// ⚠️ 断言里的绝对数字**必须**从下面的 BASE 现算，不许写死。
+// 写死过一次代价：库里多进一道题，20 条断言集体变红，而真回归混在一片红里看不出来。
+// 基线口径只能取**被测代码之外**的路（raw SQL / 逐行翻页收齐），
+// 拿 scope.total 或 facet 自己的数当基线等于自证。
 //
 // 跑法：node node_modules/tsx/dist/cli.mjs scripts/test-question-view.ts
 
@@ -55,6 +60,125 @@ const roots = db
 const titleOf = new Map(roots.map((r) => [r.title, r.id]))
 const mathId = titleOf.get('数学')
 const csId = titleOf.get('计算机')
+if (!mathId || !csId) {
+  console.error('树里缺「数学」或「计算机」根，基线算不出来（下面的断言全按这两个根定位）')
+  process.exit(1)
+}
+
+// ===========================================================================
+// 基线：绝对数字**一律现算**，不写死。
+//
+// 写死的账已经付过一次：库里新进了一道题（291 → 293），20 条断言集体变红，
+// 而「一片红」里混进真回归就再也分不出来了——那 20 条当时确实没有任何代码坏掉。
+//
+// 口径只从被测代码**之外**的两条路取：
+//   · raw SQL —— 子树 / 未关联 / 归卷 / 来源 / 待复核（下面的 helper）
+//   · 逐行翻页收齐的 fullSet —— 层级 / 失效边（§4 用它对 facet）
+// 拿 facet 或 scope.total 自己的数当基线会退化成自证，那条路只用来交叉验证。
+// ===========================================================================
+const sqlCount = (sql: string, ...args: unknown[]): number =>
+  (db.prepare(sql).get(...args) as { n: number }).n
+
+/**
+ * 某节点**子树**里挂着的活题 id。
+ * 独立写的递归 SQL（不带 `+deleted_at` 那类索引抑制）：这里要的是语义对，慢一点无所谓。
+ */
+function subtreeQuestionIds(anchorId: string): Set<string> {
+  const rows = db
+    .prepare(
+      `WITH RECURSIVE sub(id) AS (
+         SELECT ?
+         UNION ALL
+         SELECT c.knowledge_id FROM knowledge c JOIN sub ON c.parent_id = sub.id
+          WHERE c.deleted_at IS NULL
+       )
+       SELECT DISTINCT qk.question_id AS qid
+         FROM sub
+         JOIN knowledge k ON k.knowledge_id = sub.id AND k.deleted_at IS NULL
+         JOIN question_knowledge qk ON qk.knowledge_id = sub.id
+         JOIN question q ON q.question_id = qk.question_id AND q.deleted_at IS NULL`,
+    )
+    .all(anchorId) as Array<{ qid: string }>
+  return new Set(rows.map((r) => r.qid))
+}
+
+/** 直接挂在该节点上（不含子孙）的活题数。 */
+const directCount = (anchorId: string): number =>
+  sqlCount(
+    `SELECT COUNT(DISTINCT qk.question_id) n
+       FROM question_knowledge qk
+       JOIN question q ON q.question_id = qk.question_id AND q.deleted_at IS NULL
+      WHERE qk.knowledge_id = ?`,
+    anchorId,
+  )
+
+/** 「未关联」= 没有任何**活**关联的活题（指向软删节点的死边不算关联）。 */
+function unassignedIds(): Set<string> {
+  const rows = db
+    .prepare(
+      `SELECT q.question_id AS qid FROM question q
+        WHERE q.deleted_at IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM question_knowledge qk
+              JOIN knowledge k ON k.knowledge_id = qk.knowledge_id AND k.deleted_at IS NULL
+             WHERE qk.question_id = q.question_id)`,
+    )
+    .all() as Array<{ qid: string }>
+  return new Set(rows.map((r) => r.qid))
+}
+
+/** 已归卷的活题数（散题池 = 活题 - 已归卷，§5/§7 的基线）。 */
+const paperedCount = (): number =>
+  sqlCount(
+    "SELECT COUNT(*) n FROM question WHERE deleted_at IS NULL AND paper_id IS NOT NULL AND paper_id <> ''",
+  )
+
+/** 某子树里「还没归卷」的题数（§7 的散题池分组按范围切，口径要跟着范围走）。 */
+function looseInSubtree(anchorId: string): number {
+  const ids = [...subtreeQuestionIds(anchorId)]
+  if (ids.length === 0) return 0
+  return sqlCount(
+    `SELECT COUNT(*) n FROM question
+      WHERE deleted_at IS NULL AND (paper_id IS NULL OR paper_id = '')
+        AND question_id IN (${ids.map(() => '?').join(',')})`,
+    ...ids,
+  )
+}
+
+const calc = db
+  .prepare("SELECT knowledge_id id FROM knowledge WHERE title = '微积分' AND deleted_at IS NULL")
+  .get() as { id: string } | undefined
+
+const hasDeadEdge = `EXISTS (SELECT 1 FROM question_knowledge qk
+                      LEFT JOIN knowledge k ON k.knowledge_id = qk.knowledge_id
+                     WHERE qk.question_id = q.question_id
+                       AND (k.knowledge_id IS NULL OR k.deleted_at IS NOT NULL))`
+
+const BASE = {
+  all: sqlCount('SELECT COUNT(*) n FROM question WHERE deleted_at IS NULL'),
+  math: subtreeQuestionIds(mathId).size,
+  cs: subtreeQuestionIds(csId).size,
+  un: unassignedIds().size,
+  // 失效边口径与写入口一致：边指向「已删或不存在」的知识点。
+  stale: sqlCount(
+    `SELECT COUNT(*) n FROM question q WHERE q.deleted_at IS NULL AND ${hasDeadEdge}`,
+  ),
+  // §2-9 断言的是「未关联里有多少带死边」，口径要再叠一层「没有活关联」，
+  // 否则库里一旦出现「既有活边又有死边」的题，两个数会静默错开。
+  staleUn: sqlCount(
+    `SELECT COUNT(*) n FROM question q
+      WHERE q.deleted_at IS NULL AND ${hasDeadEdge}
+        AND NOT EXISTS (SELECT 1 FROM question_knowledge qk
+                          JOIN knowledge k ON k.knowledge_id = qk.knowledge_id AND k.deleted_at IS NULL
+                         WHERE qk.question_id = q.question_id)`,
+  ),
+  review: sqlCount(
+    "SELECT COUNT(*) n FROM question WHERE deleted_at IS NULL AND review_status = 'pending'",
+  ),
+  exam: sqlCount("SELECT COUNT(*) n FROM question WHERE deleted_at IS NULL AND source = 'exam'"),
+  calcSubtree: calc ? subtreeQuestionIds(calc.id).size : 0,
+  calcDirect: calc ? directCount(calc.id) : 0,
+}
 
 /** 按给定查询翻遍所有页，收齐全部行（分页上限 200，所以必须翻页）。 */
 function fetchAll(q: Parameters<QuestionQueryService['query']>[0] = {}) {
@@ -73,45 +197,54 @@ function fetchAll(q: Parameters<QuestionQueryService['query']>[0] = {}) {
 console.log('\n[R61] §1 范围语义')
 // ===========================================================================
 const allRes = svc.query({ limit: 1 })
-assert(allRes.scope.total === 291, '1-1 全库范围总数 = 291', allRes.scope.total)
+assert(allRes.scope.total === BASE.all, `1-1 全库范围总数 = ${BASE.all}`, allRes.scope.total)
 
-const math = svc.query({ scope: { kind: 'knowledge', id: mathId! }, limit: 200 })
-const cs = svc.query({ scope: { kind: 'knowledge', id: csId! }, limit: 200 })
+const math = svc.query({ scope: { kind: 'knowledge', id: mathId }, limit: 200 })
+const cs = svc.query({ scope: { kind: 'knowledge', id: csId }, limit: 200 })
 const un = svc.query({ scope: { kind: 'unassigned' }, limit: 200 })
 
-assert(math.scope.total === 68, '1-2 数学子树 = 68 题', math.scope.total)
-assert(cs.scope.total === 205, '1-3 计算机子树 = 205 题', cs.scope.total)
-assert(un.scope.total === 18, '1-4 未关联 = 18 题（12 零关联 + 6 只有失效关联）', un.scope.total)
+assert(math.scope.total === BASE.math, `1-2 数学子树 = ${BASE.math} 题`, math.scope.total)
+assert(cs.scope.total === BASE.cs, `1-3 计算机子树 = ${BASE.cs} 题`, cs.scope.total)
+assert(un.scope.total === BASE.un, `1-4 未关联 = ${BASE.un} 题（含只有失效关联的那些）`, un.scope.total)
+
+// 不重不漏：每个**活根**的子树并起来 = 有活关联的题，再加上未关联，正好是全库。
+// 写成「所有根」而不是「数学 + 计算机」：以后加第三个根时这条会跟着长，
+// 而不是变成一个必须手工同步的常数。
+const unionLinked = new Set<string>()
+for (const r of roots) for (const id of subtreeQuestionIds(r.id)) unionLinked.add(id)
+const unSet = unassignedIds()
 assert(
-  math.scope.total + cs.scope.total + un.scope.total === 291,
-  '1-5 三数相加 = 291（不重不漏）',
-  math.scope.total + cs.scope.total + un.scope.total,
+  unionLinked.size + unSet.size === BASE.all,
+  `1-5 所有根子树 ∪ 未关联 = 全库 ${BASE.all}（不重不漏）`,
+  { union: unionLinked.size, un: unSet.size, all: BASE.all },
+)
+assert(
+  [...unSet].every((id) => !unionLinked.has(id)),
+  '1-5b 未关联与任一子树互不重叠',
+  [...unSet].filter((id) => unionLinked.has(id)).slice(0, 3),
 )
 
-const mathIds = new Set(math.items.map((i) => i.question_id))
-const overlap = cs.items.filter((i) => mathIds.has(i.question_id))
+const mathIdSet = new Set(math.items.map((i) => i.question_id))
+const overlap = cs.items.filter((i) => mathIdSet.has(i.question_id))
 assert(overlap.length === 0, '1-6 当前数据下数学与计算机无重叠题', overlap.length)
 
-// 含子孙开关：微积分直接挂 0 题，不含子孙必须是 0
-const calc = db
-  .prepare("SELECT knowledge_id id FROM knowledge WHERE title = '微积分' AND deleted_at IS NULL")
-  .get() as { id: string } | undefined
+// 含子孙开关：题都挂在子节点上时，不含子孙应只剩「直接挂在该节点」的那些
 assert(!!calc, '1-7 找到「微积分」节点')
 const calcSub = svc.query({
   scope: { kind: 'knowledge', id: calc!.id },
   includeSubtree: true,
   limit: 200,
 })
-const calcDirect = svc.query({
+const calcDirectQ = svc.query({
   scope: { kind: 'knowledge', id: calc!.id },
   includeSubtree: false,
   limit: 200,
 })
-assert(calcSub.scope.total === 67, '1-8 微积分（含子孙）= 67 题', calcSub.scope.total)
+assert(calcSub.scope.total === BASE.calcSubtree, `1-8 微积分（含子孙）= ${BASE.calcSubtree} 题`, calcSub.scope.total)
 assert(
-  calcDirect.scope.total === 0,
-  '1-9 微积分（不含子孙）= 0 题（题都挂在子节点上）',
-  calcDirect.scope.total,
+  calcDirectQ.scope.total === BASE.calcDirect,
+  `1-9 微积分（不含子孙）= ${BASE.calcDirect} 题（现在的数据是 0：题都在子节点上）`,
+  calcDirectQ.scope.total,
 )
 assert(calcSub.scope.path === '数学 / 微积分', '1-10 范围路径回显正确', calcSub.scope.path)
 
@@ -166,11 +299,11 @@ assert(
   withStale.filter((i) => i.live_links > 0).length,
 )
 assert(
-  un.items.filter((i) => i.stale_links > 0).length === 6,
-  '2-9 未关联的 18 道中 6 道有失效关联（旧的零关联口径看不见它们）',
+  un.items.filter((i) => i.stale_links > 0).length === BASE.staleUn,
+  `2-9 未关联的 ${BASE.un} 道中有 ${BASE.staleUn} 道带失效关联（旧的「零关联」口径看不见它们）`,
   un.items.filter((i) => i.stale_links > 0).length,
 )
-assert(fullSet.length === 291, '2-10 翻页收齐 291 条（无漏）', fullSet.length)
+assert(fullSet.length === BASE.all, `2-10 翻页收齐 ${BASE.all} 条（无漏）`, fullSet.length)
 
 // ===========================================================================
 console.log('\n[R61] §3 游标分页')
@@ -190,12 +323,12 @@ for (;;) {
   cursor = r.next_cursor
   if (pages > 50) break
 }
-assert(pages === 12, '3-1 291 题按每页 25 分出 12 页', { pages, fetched: paged.length })
+assert(pages === Math.ceil(BASE.all / pageSize), `3-1 ${BASE.all} 题按每页 ${pageSize} 分出 ${Math.ceil(BASE.all / pageSize)} 页`, { pages, fetched: paged.length })
 assert(new Set(paged).size === paged.length, '3-2 无重复题', {
   total: paged.length,
   uniq: new Set(paged).size,
 })
-assert(paged.length === 291, '3-3 翻页收齐 291 条（没漏）', paged.length)
+assert(paged.length === BASE.all, `3-3 翻页收齐 ${BASE.all} 条（没漏）`, paged.length)
 assert(
   JSON.stringify(paged) === JSON.stringify(fullSet.map((i) => i.question_id)),
   '3-4 每页 25 与每页 200 得到的序列**完全一致**（分页大小不影响顺序）',
@@ -223,9 +356,16 @@ assert(
 )
 
 const tailPage = svc.query({ limit: 200 })
-assert(tailPage.items.length === 200, '3-6 limit=200 返回 200 条', tailPage.items.length)
-assert(tailPage.has_more === true, '3-7 291 > 200 → has_more = true')
-assert(tailPage.total === 291, '3-8 total = 符合条件的总数（不是本页条数）', tailPage.total)
+assert(
+  tailPage.items.length === Math.min(200, BASE.all),
+  `3-6 limit=200 返回 min(200, 全库 ${BASE.all}) 条`,
+  tailPage.items.length,
+)
+assert(tailPage.has_more === BASE.all > 200, `3-7 全库 ${BASE.all} ${BASE.all > 200 ? '>' : '≤'} 200 → has_more = ${BASE.all > 200}`, {
+  has_more: tailPage.has_more,
+  all: BASE.all,
+})
+assert(tailPage.total === BASE.all, '3-8 total = 符合条件的总数（不是本页条数）', tailPage.total)
 
 const clamped = svc.query({ limit: 99999 })
 assert(clamped.items.length <= 200, '3-9 limit 被钳到 200（防内存打满）', clamped.items.length)
@@ -240,70 +380,75 @@ console.log('\n[R61] §4 Facets')
 const facets = svc.facets({})
 assert(!!facets, '4-1 facets 可求')
 assert(facets.tiers.length === 3, '4-2 层级 facet 三档', facets.tiers.map((t) => `${t.key}=${t.count}`))
+// 层级基线取**逐行收齐**的 fullSet（与 facet 的聚合 SQL 两条路），
+// 对得上才说明 facet 没把范围/过滤算漏；写死 154/119/18 只会随数据漂移。
+const tierBase = {
+  basic: fullSet.filter((i) => i.tier === 'basic').length,
+  comprehensive: fullSet.filter((i) => i.tier === 'comprehensive').length,
+  unlinked: fullSet.filter((i) => i.tier === 'unlinked').length,
+}
+const tierOf = (k: keyof typeof tierBase) => facets.tiers.find((t) => t.key === k)?.count
 const tierSum = facets.tiers.reduce((n, t) => n + t.count, 0)
-assert(tierSum === 291, '4-3 层级计数合计 = 291', tierSum)
+assert(tierSum === BASE.all, `4-3 层级计数合计 = 全库 ${BASE.all}`, tierSum)
+assert(tierOf('basic') === tierBase.basic, `4-4 基础 ${tierBase.basic}`, tierOf('basic'))
 assert(
-  facets.tiers.find((t) => t.key === 'basic')?.count === 154,
-  '4-4 基础 154',
-  facets.tiers.find((t) => t.key === 'basic')?.count,
+  tierOf('comprehensive') === tierBase.comprehensive,
+  `4-5 综合 ${tierBase.comprehensive}`,
+  tierOf('comprehensive'),
 )
-assert(
-  facets.tiers.find((t) => t.key === 'comprehensive')?.count === 119,
-  '4-5 综合 119',
-  facets.tiers.find((t) => t.key === 'comprehensive')?.count,
-)
-assert(
-  facets.tiers.find((t) => t.key === 'unlinked')?.count === 18,
-  '4-6 未关联 18',
-  facets.tiers.find((t) => t.key === 'unlinked')?.count,
-)
+assert(tierOf('unlinked') === tierBase.unlinked, `4-6 未关联 ${tierBase.unlinked}`, tierOf('unlinked'))
+// 「unlinked 档」与「unassigned 范围」必须是同一批题（0 条活关联），两条实现应当同数。
+assert(tierBase.unlinked === BASE.un, `4-6b 未关联档 = 未关联范围 = ${BASE.un}`, {
+  tier: tierBase.unlinked,
+  scope: BASE.un,
+})
 
 // 关键语义：勾了「基础题」之后，综合题的计数**仍是全量**（除自己之外的过滤）
 const facetsBasic = svc.facets({ tiers: ['basic'] })
 assert(
-  facetsBasic.tiers.find((t) => t.key === 'comprehensive')?.count === 119,
-  '4-7 勾「基础」后「综合」计数仍是 119（不是 0）',
+  facetsBasic.tiers.find((t) => t.key === 'comprehensive')?.count === tierBase.comprehensive,
+  `4-7 勾「基础」后「综合」计数仍是 ${tierBase.comprehensive}（不是 0）`,
   facetsBasic.tiers.find((t) => t.key === 'comprehensive')?.count,
 )
 assert(
-  facetsBasic.tiers.find((t) => t.key === 'basic')?.count === 154,
-  '4-8 勾「基础」后「基础」计数仍是 154',
+  facetsBasic.tiers.find((t) => t.key === 'basic')?.count === tierBase.basic,
+  `4-8 勾「基础」后「基础」计数仍是 ${tierBase.basic}`,
 )
 
 const scopeFacet = facets.scopes
 assert(
-  scopeFacet.some((s) => s.key === mathId && s.count === 68),
-  '4-9 范围 facet 含数学 68',
+  scopeFacet.some((s) => s.key === mathId && s.count === BASE.math),
+  `4-9 范围 facet 含数学 ${BASE.math}`,
   scopeFacet.find((s) => s.key === mathId),
 )
 assert(
-  scopeFacet.some((s) => s.key === csId && s.count === 205),
-  '4-10 范围 facet 含计算机 205',
+  scopeFacet.some((s) => s.key === csId && s.count === BASE.cs),
+  `4-10 范围 facet 含计算机 ${BASE.cs}`,
   scopeFacet.find((s) => s.key === csId),
 )
 assert(
-  scopeFacet.some((s) => s.key === 'unassigned' && s.count === 18),
-  '4-11 范围 facet 永远含「未关联」18',
+  scopeFacet.some((s) => s.key === 'unassigned' && s.count === BASE.un),
+  `4-11 范围 facet 永远含「未关联」${BASE.un}`,
   scopeFacet.find((s) => s.key === 'unassigned'),
 )
 
 assert(facets.types.length >= 2, '4-12 题型 facet 至少两类', facets.types.map((t) => `${t.key}=${t.count}`))
 assert(facets.bands.length === 4, '4-13 难度带四档', facets.bands.map((t) => `${t.key}=${t.count}`))
 assert(
-  facets.bands.reduce((n, b) => n + b.count, 0) === 291,
-  '4-14 难度带计数合计 = 291',
+  facets.bands.reduce((n, b) => n + b.count, 0) === BASE.all,
+  `4-14 难度带计数合计 = 全库 ${BASE.all}`,
   facets.bands.reduce((n, b) => n + b.count, 0),
 )
 
-const facetsMath = svc.facets({ scope: { kind: 'knowledge', id: mathId! } })
+const facetsMath = svc.facets({ scope: { kind: 'knowledge', id: mathId } })
 assert(
-  facetsMath.tiers.reduce((n, t) => n + t.count, 0) === 68,
-  '4-15 选中数学后层级计数合计 = 68（facet 跟着范围走）',
+  facetsMath.tiers.reduce((n, t) => n + t.count, 0) === BASE.math,
+  `4-15 选中数学后层级计数合计 = ${BASE.math}（facet 跟着范围走）`,
   facetsMath.tiers.reduce((n, t) => n + t.count, 0),
 )
 assert(
-  facetsMath.scopes.find((s) => s.key === csId)?.count === 205,
-  '4-16 选中数学后「计算机」仍显示 205（切换过去还有多少题）',
+  facetsMath.scopes.find((s) => s.key === csId)?.count === BASE.cs,
+  `4-16 选中数学后「计算机」仍显示 ${BASE.cs}（切换过去还有多少题）`,
   facetsMath.scopes.find((s) => s.key === csId)?.count,
 )
 
@@ -311,10 +456,15 @@ assert(
 console.log('\n[R61] §5 卷与散题池')
 // ===========================================================================
 const loose = svc.query({ paperId: '', limit: 5 })
-assert(loose.total === 291, '5-1 未归卷时散题池 = 全库 291', {
+// 散题池 = 活题 − 已归卷。库里确实有题归了卷（现算，不假设「全部散着」），
+// 所以不能写成 `=== 全库`——那样它只在「一道卷都没建」的数据上成立。
+const poolBase = BASE.all - paperedCount()
+assert(loose.total === poolBase, `5-1 未归卷时散题池 = 全库 ${BASE.all} − 已归卷 ${paperedCount()} = ${poolBase}`, {
   total: loose.total,
+  want: poolBase,
   scope: loose.scope.total,
 })
+assert(loose.scope.total === BASE.all, `5-1b 范围总数仍是全库 ${BASE.all}`, loose.scope.total)
 assert(
   loose.items.every((i) => i.paper === null),
   '5-2 散题池里的题 paper 字段为 null',
@@ -382,7 +532,7 @@ assert(
 )
 
 const looseAfter = svc.query({ paperId: '', limit: 1 })
-assert(looseAfter.total === 286, '5-10 挂走 5 道后散题池 = 286', looseAfter.total)
+assert(looseAfter.total === poolBase - 5, `5-10 挂走 5 道后散题池 = ${poolBase} − 5`, looseAfter.total)
 
 const part1Only = svc.query({ paperId: paper.paper_id, paperPartId: part1.part_id, limit: 50 })
 assert(part1Only.items.length === 3, '5-11 按大题过滤 = 3 题', part1Only.items.length)
@@ -422,8 +572,8 @@ const removed = paperRepo.remove(paper.paper_id)
 assert(removed.removed === true, '5-20 删卷成功')
 assert(removed.detached_questions === 5, '5-21 退回散题池 5 道', removed.detached_questions)
 assert(
-  svc.query({ paperId: '', limit: 1 }).total === 291,
-  '5-22 删卷后散题池恢复 291（题未被删）',
+  svc.query({ paperId: '', limit: 1 }).total === poolBase,
+  `5-22 删卷后散题池恢复 ${poolBase}（题未被删）`,
   svc.query({ paperId: '', limit: 1 }).total,
 )
 assert(paperRepo.detail(paper.paper_id) === null, '5-23 卷已不存在')
@@ -448,14 +598,25 @@ assert(noAnswer.total === noAnsCount.n, '6-3 缺答案计数与库一致', {
 })
 
 const pending = svc.query({ needsReview: true, limit: 50 })
-assert(pending.total === 3, '6-4 待复核 3 道', pending.total)
+assert(pending.total === BASE.review, `6-4 待复核 ${BASE.review} 道`, pending.total)
 
 // 失效关联过滤。
 // ⚠️ 口径必须带 `question.deleted_at IS NULL`。不加这个条件会得到 265——
 // 那个数字里混进了 259 道**已软删**的题（其中 258 道是历史测试夹具），
 // 业务上它们不该出现在任何列表里。这里钉死正确值，防止再写错。
 const stale = svc.query({ staleOnly: true, limit: 200 })
-assert(stale.total === 6, '6-5 失效关联过滤 = 6 道（活题口径）', stale.total)
+assert(stale.total === BASE.stale, `6-5 失效关联过滤 = ${BASE.stale} 道（活题口径）`, stale.total)
+// 用**行数**而不是 `total` 再核一遍口径：`total` 在「把软删题算进来」这类错下
+// 与正确值可能只差在聚合里，行数是实际吐出来的东西，且顺带钉住 limit 钳位行为。
+assert(
+  stale.items.length === Math.min(200, BASE.stale),
+  '6-5b 本页行数 = min(200, 失效关联基线)（口径没混进软删题）',
+  {
+    items: stale.items.length,
+    want: Math.min(200, BASE.stale),
+    has_more: stale.has_more,
+  },
+)
 assert(
   stale.items.every((i) => i.stale_links > 0),
   '6-6 筛出的题都有失效关联',
@@ -486,20 +647,24 @@ assert(
   shorts.items.length,
 )
 
-// R61 修复点：exam 可筛（旧实现条件被丢弃 → 返回全库 291）
+// R61 修复点：exam 可筛（旧实现把不在白名单里的值静默丢成 undefined → 返回**全库**）
 const examQ = svc.query({ source: 'exam', limit: 200 })
-assert(examQ.total === 24, '6-11 source=exam 筛出 24 道（旧实现返回全库）', examQ.total)
+assert(examQ.total === BASE.exam, `6-11 source=exam 筛出 ${BASE.exam} 道（旧实现返回全库 ${BASE.all}）`, {
+  got: examQ.total,
+  want: BASE.exam,
+  all: BASE.all,
+})
 
 // ===========================================================================
 console.log('\n[R61] §7 分组端点（按知识点 / 按卷）')
 // ===========================================================================
 // 按知识点分组：归属口径必须与答题记掌握度的落点同源（每道题取最深的活关联）
 const knG = svc.groupsByKnowledge({ scope: { kind: 'knowledge', id: mathId! } })
-assert(knG.total === 68, '7-1 数学范围内分组总数 = 68', knG.total)
+assert(knG.total === BASE.math, `7-1 数学范围内分组总数 = ${BASE.math}`, knG.total)
 assert(knG.groups.length > 0, '7-2 有分组', knG.groups.length)
 assert(
-  knG.groups.reduce((n, g) => n + g.direct, 0) === 68,
-  '7-3 各分组 direct 之和 = 68（不重不漏）',
+  knG.groups.reduce((n, g) => n + g.direct, 0) === BASE.math,
+  `7-3 各分组 direct 之和 = ${BASE.math}（不重不漏）`,
   knG.groups.reduce((n, g) => n + g.direct, 0),
 )
 // ⚠️ 关键断言：分组 id 必须是**知识点 id**（kn_ 开头），不能是题目 id（q_ 开头）。
@@ -534,10 +699,14 @@ assert(
 
 // 按卷分组：不设门槛 + 散题池永远出现
 const pG = svc.groupsByPaper({ scope: { kind: 'knowledge', id: mathId! } })
-assert(pG.total === 68, '7-9 数学范围内卷分组总数 = 68', pG.total)
+assert(pG.total === BASE.math, `7-9 数学范围内卷分组总数 = ${BASE.math}`, pG.total)
 const looseGroup = pG.groups.find((g) => g.paper_id === '')
 assert(!!looseGroup, '7-10 散题池分组存在（实测 46% 的微积分题没来源分组）')
-assert(looseGroup!.question_count === 68, '7-11 当前所有题都未归卷 → 散题池 68', looseGroup!.question_count)
+assert(
+  looseGroup!.question_count === looseInSubtree(mathId),
+  `7-11 数学范围内未归卷的题 = 散题池分组 ${looseInSubtree(mathId)}`,
+  looseGroup!.question_count,
+)
 assert(
   pG.groups[pG.groups.length - 1]!.paper_id === '',
   '7-12 散题池排在最后（卷在前）',
