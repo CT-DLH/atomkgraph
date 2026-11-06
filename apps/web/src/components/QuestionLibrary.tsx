@@ -49,21 +49,28 @@ type Tab = 'paper' | 'knowledge'
 const PAGE_SIZE = 50
 
 export function QuestionLibrary({
-  scope,
-  onScopeChange,
+  scope: nodeScope,
+  onScopeClear,
   onJump,
 }: {
   /**
-   * 当前范围：知识点 id / `'all'` / `'unassigned'`。
+   * 当前范围 = **侧栏选中的那个知识点** id，`'all'` = 没选中任何节点。
    *
-   * **由侧栏导航持有**（R61-P3）。题库自己不养 scope 状态，也不自带左栏——
-   * 侧栏已经有一棵完整的知识点树，两处各一棵等于让用户学两遍导航，
-   * 而且题库的左栏还会把题目正文挤窄。
+   * 由 App 的 `selected` 直接派生（R61-P3）。刻意不再有自己的 scope 状态、
+   * 也不再往 URL 写第二个参数：「在读哪个知识点」和「题库看哪个范围」本来就是
+   * 同一件事，两套状态早晚会漂成「详情页在读微积分、题库却停在数学」这种对不上。
    */
   scope: string
-  onScopeChange: (next: string) => void
+  /** 回到「全部」= 取消节点选中（同一个概念的另一种说法，不是第二个状态）。 */
+  onScopeClear: () => void
   onJump?: (knowledgeId: string) => void
 }) {
+  /**
+   * 「未关联」是虚拟范围，不是知识点节点 → 不占 node、不进 URL，
+   * 只是本视图里的一个临时开关；点侧栏节点或「× 全部」都会退出它。
+   */
+  const [unlinkedOnly, setUnlinkedOnly] = useState(false)
+  const scope = unlinkedOnly ? 'unassigned' : nodeScope
   const [tab, setTab] = useState<Tab>('paper')
   const [includeSubtree, setIncludeSubtree] = useState(true)
   const [singleDomain, setSingleDomain] = useState(false)
@@ -125,12 +132,18 @@ export function QuestionLibrary({
    */
   const [foldRefreshKey, setFoldRefreshKey] = useState(0)
 
-  // 范围由侧栏驱动，所以清范围/换范围时面包屑要跟着换；
+  // 范围由侧栏驱动，所以换节点/清范围时面包屑要跟着换；
   // 先置成占位（'全部'），列表回来后由 load() 覆盖成真标题。
   useEffect(() => {
     if (scope === 'all') setScopeInfo({ title: '全部', path: '' })
     else if (scope === 'unassigned') setScopeInfo({ title: '未关联', path: '' })
   }, [scope])
+
+  // 侧栏换了节点 → 退出「未关联」开关：那是上一次在本视图里点出来的临时状态，
+  // 用户已经明确指向另一个节点了，不该继续把题限定在未关联上。
+  useEffect(() => {
+    setUnlinkedOnly(false)
+  }, [nodeScope])
 
   /**
    * 组装查询参数。
@@ -327,7 +340,10 @@ export function QuestionLibrary({
             <button
               type="button"
               className="text-xs text-muted-foreground hover:text-foreground hover:underline"
-              onClick={() => onScopeChange('all')}
+              onClick={() => {
+                setUnlinkedOnly(false)
+                onScopeClear()
+              }}
               title="清除范围，看整个题库"
             >
               × 全部
@@ -407,7 +423,7 @@ export function QuestionLibrary({
         {scope !== 'unassigned' && (
           <button
             type="button"
-            onClick={() => onScopeChange('unassigned')}
+            onClick={() => setUnlinkedOnly(true)}
             className="flex items-center gap-1.5 self-start rounded-md border border-destructive/40 px-2 py-1 text-xs text-destructive hover:bg-destructive/10"
             title="没有任何活关联的题：无法按知识点训练，也无法记掌握度"
           >
@@ -507,7 +523,10 @@ export function QuestionLibrary({
               variant="ghost"
               size="sm"
               className="h-7 text-xs"
-              disabled={selected.size === 0}
+              // 刻意**不**跟着 selected.size 禁用：这个按钮的用途就是「一题没选时
+              // 一键选中本页全部」。原先写成 `disabled={selected.size === 0}`，
+              // 于是刚进多选模式时它点不动，必须先手工勾一格才能全选（真机验证抓到的）。
+              disabled={items.length === 0}
               onClick={() => setSelected(new Set(items.map((i) => i.question_id)))}
             >
               全选本页

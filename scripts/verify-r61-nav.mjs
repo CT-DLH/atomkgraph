@@ -9,6 +9,8 @@
 //   §5 面包屑标题与「范围内 N 题」和后端逐位一致；「× 全部」能退出范围
 //   §6 「未关联」提示条点得动，且计数与后端一致
 //   §7 折叠的题目卡片不发 /api/comments/count；展开卡片才发（P4）
+//   §8 范围**只有一个来源**（URL 的 `node`）：不再有第二套 `scope`，
+//      但旧的 `?view=questions&scope=kn_x` 分享链接仍要能打开并被就地归一
 //
 // 跑法：pnpm build:web 之后 `node scripts/verify-r61-nav.mjs`。
 // 它自己用真库的**副本**在 3947 端口起一个 server，跑完关掉并删除副本。
@@ -260,13 +262,32 @@ try {
   assert(asideInfo.withScopeHeading === 0, '3-2 没有任何 aside 带「范围」标题栏', asideInfo.withScopeHeading)
   assert(/view=questions/.test(asideInfo.url), '3-3 URL 标出当前是题库视图', asideInfo.url)
 
+  // 「读到哪 → 题库就看到哪一片」：范围只有 URL 里那一个 `node`，
+  // 所以从知识点视图切进题库时**带着当前节点**，不需要用户再手选一次。
+  const nodeTotal = (await api(`/api/questions?limit=1&sort=priority&scope=${target.id}`)).scope.total
+  const carried = await waitForValue(page, READ_SCOPE_TOTAL, nodeTotal)
+  assert(carried === nodeTotal, `3-4 带着 §2 的知识点进题库：「范围内 ${nodeTotal} 题」与后端一致`, carried)
+  assert((await page.evaluate(READ_CRUMB)) === target.title, '3-5 面包屑显示该知识点（不用再手选范围）', await page.evaluate(READ_CRUMB))
+  const carriedUrl = await page.evaluate(() => {
+    const q = new URLSearchParams(location.search)
+    return { node: q.get('node'), scope: q.get('scope') }
+  })
+  assert(carriedUrl.node === target.id, '3-6 当前范围就在 URL 的 `node` 上', carriedUrl)
+  assert(carriedUrl.scope === null, '3-7 URL 里没有第二个范围参数（旧 `scope` 已并入 `node`）', carriedUrl)
+
   const allTotal = (await api('/api/questions?limit=1&sort=priority')).scope.total
-  await waitForValue(page, READ_SCOPE_TOTAL, allTotal)
-  assert((await page.evaluate(READ_SCOPE_TOTAL)) === allTotal, `3-4 无范围时「范围内 ${allTotal} 题」与后端一致`, await page.evaluate(READ_SCOPE_TOTAL))
+  await page.evaluate(() => {
+    const btn = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === '× 全部')
+    btn?.click()
+  })
+  const allBack = await waitForValue(page, READ_SCOPE_TOTAL, allTotal)
+  assert(allBack === allTotal, `3-8 「× 全部」回到全库 ${allTotal} 题`, allBack)
 
   // =========================================================================
-  console.log('\n§4/P3 题库视图里点树 = 改范围且留在题库')
+  console.log('\n§4 题库视图里点树 = 改范围且留在题库')
   // =========================================================================
+  // 「node 只有一个」之后这里不再有“三态”分支：视图和范围是两个正交的东西，
+  // 点树只改 node，mode 由顶栏决定——所以留在题库是结构性的，不是判据猜出来的。
   const math = flat.find((x) => x.title === '数学') ?? flat[0]
   const mathTotal = (await api(`/api/questions?limit=1&sort=priority&scope=${math.id}`)).scope.total
   await page.evaluate(
@@ -330,7 +351,44 @@ try {
   await sleep(1200)
   assert(countReqs('/api/comments/count') > beforeComment, '7-3 展开卡片后才发计数请求', countReqs('/api/comments/count'))
 
-  assert(errors.length === 0, '8-1 页面无运行时错误', errors.slice(0, 3))
+  // =========================================================================
+  console.log('\n§8 范围只有**一个 node**（不再 node/scope 两套）')
+  // =========================================================================
+  // 侧栏点节点 → 题库范围跟着变，而 URL 只该有 node 一个来源。
+  await page.evaluate((id) => document.querySelector(`[data-tree-node="${id}"]`)?.click(), math.id)
+  await waitForValue(page, READ_SCOPE_TOTAL, mathTotal)
+  const urlShape = await page.evaluate(() => {
+    const q = new URLSearchParams(location.search)
+    return { node: q.get('node'), scope: q.get('scope'), view: q.get('view') }
+  })
+  assert(urlShape.view === 'questions', '8-1 仍在题库视图', urlShape)
+  assert(urlShape.node === math.id, '8-2 范围由 URL 的 node 表达', urlShape)
+  assert(urlShape.scope === null, '8-3 URL 里不再有第二个 scope 参数', urlShape)
+
+  // 老链接（?view=questions&scope=kn_x）必须照样能用：用户收藏/分享过的是它。
+  const legacyRes = await page.evaluate(
+    async ({ id }) => {
+      const r = await fetch(`/?view=questions&scope=${id}`)
+      return r.status
+    },
+    { id: math.id },
+  )
+  assert(legacyRes === 200, '8-4 旧 scope 链接的页面仍能打开', legacyRes)
+  await page.goto(`${BASE}/?view=questions&scope=${math.id}`, { waitUntil: 'networkidle2' })
+  await sleep(1500)
+  const legacyTotal = await waitForValue(page, READ_SCOPE_TOTAL, mathTotal)
+  const legacyUrl = await page.evaluate(() => {
+    const q = new URLSearchParams(location.search)
+    return { node: q.get('node'), scope: q.get('scope') }
+  })
+  assert(legacyTotal === mathTotal, '8-5 旧 `?scope=` 链接恢复到同一范围', legacyTotal)
+  assert(legacyUrl.node === math.id && legacyUrl.scope === null, '8-6 旧链接被就地归一到 node', legacyUrl)
+
+  // 「读到哪 → 题库就看到哪一片」的前置条件：库里确实有题。
+  const busiest = await api('/api/questions?limit=1&sort=priority')
+  assert(busiest.scope?.total > 0, '8-7 全库有题（本项前置条件）', busiest.scope?.total)
+
+  assert(errors.length === 0, '8-8 页面无运行时错误', errors.slice(0, 3))
   await browser.close()
 
   console.log('')

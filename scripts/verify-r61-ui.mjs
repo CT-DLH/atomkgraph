@@ -224,7 +224,13 @@ try {
   // URL 带上 scope（可分享）
   const url = page.url()
   assert(url.includes('view=questions'), '2-2 URL 含 view=questions', url)
-  assert(url.includes(`scope=${kid}`), '2-3 URL 预设了 scope=被试知识点', url)
+  // R61 收敛后范围**只有一个来源**：URL 的 `node`（= 侧栏选中节点）。
+  // 早期版本另写一个 `scope`，两个值同源时链接会重复成 node=kn_x&scope=kn_x。
+  assert(
+    url.includes(`node=${kid}`) && !url.includes('scope='),
+    '2-3 范围由 URL 的 node 表达（不再有第二个 scope 参数）',
+    url,
+  )
 
   // R61-P3：范围显示在题库顶部的面包屑里（左栏已删，不再有「选中项」）
   const crumb = await page.evaluate(() => {
@@ -240,17 +246,22 @@ try {
   // =========================================================================
   console.log('\n[R61-UI] §3 范围切换（改由侧栏驱动：数学 / 计算机 / 未关联）')
   // =========================================================================
-  // 直接点侧栏「题库」进入（不带 scope）——顺带验证「上次带过来的范围不会粘住」。
+  // 直接点侧栏「题库」进入。R61 收敛后**范围就是正在读的那个节点**，
+  // 所以这里验的是「换视图不改范围」（读到哪 → 题库就看到哪一片），
+  // 而不是旧版的「进题库清成全部」——那需要第二套 scope 状态才做得到，
+  // 而第二套状态正是这次要删掉的东西（它会和 node 漂成两个值）。
+  // 退出范围另有入口：面包屑旁的「× 全部」（3-8 验）。
   const allTotal = await scopeTotal('all')
+  const kidTotal = await scopeTotal(kid)
   await page.evaluate(() => {
     const btn = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim().includes('题库'))
     btn?.click()
   })
-  const defaultTotal = await waitForValue(page, READ_SCOPE_TOTAL, allTotal)
+  const carriedTotal = await waitForValue(page, READ_SCOPE_TOTAL, kidTotal)
   assert(
-    defaultTotal === allTotal,
-    `3-0 从侧栏进入题库时范围回到「全部」（上次的范围不粘住，全库 ${allTotal} 题）`,
-    defaultTotal,
+    carriedTotal === kidTotal,
+    `3-0 侧栏点「题库」只换视图、范围仍是正在读的知识点（${kidTotal} 题，全库 ${allTotal} 题）`,
+    carriedTotal,
   )
 
   // R61-P3：范围不再有自己的左栏——导航就是侧栏那棵树，所以断言的是
