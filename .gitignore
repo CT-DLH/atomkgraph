@@ -34,3 +34,36 @@ scripts/backup-*.json
 
 # 临时探针脚本与产物（_ 前缀：一次性诊断用，不该进版本库）
 scripts/_*
+
+# Python 侧车（scripts/ocr/*.py）的字节码缓存
+__pycache__/
+*.pyc
+
+# 任意目录下的一次性临时探针/中间产物（.tmp_ 前缀）
+**/.tmp_*
+
+# 根目录一次性诊断脚本（_ 前缀）
+/_*.py
+/_*.ts
+
+# 数据库 dump 与备份（体积大，不入库）
+/*.sql
+/*_dump.sql
+full_dump*.txt
+dump_err.txt
+
+# 数据库修复工作区（含 .db-shm / .db-wal 碎片）
+/_repair/
+
+# 服务器下载目录（运行时产物）
+apps/server/downloads/
+
+# 模型权重下载残留
+*.pt
+*.pt.part
+*.onnx
+*.part
+
+# 参考资料（教材 PDF / 导出的章节 MD，仅本地用）
+/*.pdf
+/导出-*.md
