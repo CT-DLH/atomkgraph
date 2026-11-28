@@ -1,7 +1,7 @@
 // Phase 1 Web 视图：知识树 + 详情/答题侧栏（列表/树视图是 Phase 1 要求，图谱留 Phase 2）
 
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { api } from './api.js'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { api, type RemoveKnowledgeResult } from './api.js'
 import type { KnowledgeNav, KnowledgeNavNode } from '@atomkgraph/shared'
 import { MarkdownView } from './components/MarkdownView.js'
 import { KnowledgeReferences } from './components/KnowledgeReferences.js'
@@ -160,6 +160,23 @@ function findInTree(
     if (c) return c
   }
   return null
+}
+
+/**
+ * 拍平导航树的 id → 标题映射。
+ *
+ * R62 删除弹窗要用：后端预检只回**子节点 id 列表**（它不该替前端决定展示什么），
+ * 而「你的孩子会去哪」必须显示成人能读的标题。标题只存在于树里，所以在这里一次拍平。
+ */
+function collectTitles(
+  nodes: KnowledgeNavNode[],
+  out: Map<string, string> = new Map(),
+): Map<string, string> {
+  for (const n of nodes) {
+    out.set(n.knowledge.knowledge_id, n.knowledge.title)
+    collectTitles(n.children, out)
+  }
+  return out
 }
 
 export function App() {
@@ -366,10 +383,32 @@ export function App() {
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
   const savedTimer = useRef<number | null>(null)
 
+  /**
+   * 「正在删除的节点 id」。
+   *
+   * 用途是掐掉一个假失败：正文编辑器是失焦即保存（`<RichEditor onBlur={saveContent}>`），
+   * 用户改了两笔正文直接点删除 → 失焦触发一次 PATCH。若这次 PATCH 与软删撞在一起，
+   * 后端对已删节点返回 404（数据是安全的），但 `persist` 的 catch 会弹出红色
+   * 「保存失败」——用户明明删成功了却看到报错。
+   *
+   * 用**显式 id** 而不是 boolean：删完把 selected 清空后，这个 ref 仍留着旧 id，
+   * 但 `selected?.knowledge_id` 已是别的值（或 undefined），所以不会误伤后续节点的保存。
+   * 这比按错误码猜「这个 404 是不是删除造成的」可靠——真删之外的 404 照旧要报。
+   */
+  const deletingIdRef = useRef<string | null>(null)
+
+  /** 预检请求的序号令牌，用来作废「用户已取消之后才回来的」过期响应。 */
+  const deleteSeqRef = useRef(0)
+
   const persist = useCallback(
     async (patch: Parameters<typeof api.updateKnowledge>[1]) => {
       if (!selected) return
       const id = selected.knowledge_id
+      // 这个节点正在被删除：立刻放弃保存。
+      // 场景：用户改了两笔正文直接点删除 → 编辑器失焦触发 saveContent →
+      // 对即将/已被软删的节点 PATCH → 404 → 弹「保存失败」。删除是用户的本意，
+      // 报错纯属噪音。用显式标志判断（见 deletingIdRef），不靠错误码猜。
+      if (deletingIdRef.current === id) return
       setSaveState('saving')
       try {
         const updated = await api.updateKnowledge(id, patch)
@@ -380,6 +419,8 @@ export function App() {
         savedTimer.current = window.setTimeout(() => setSaveState('idle'), 1600)
         void reload()
       } catch (e) {
+        // 请求在飞的过程中节点被删了（删除流程已启动）：同样是噪音，静默丢弃。
+        if (deletingIdRef.current === id) return
         setSaveState('error')
         setError((e as Error).message)
       }
@@ -433,6 +474,141 @@ export function App() {
       setError((e as Error).message)
     }
   }
+
+  // ── R62 删除知识点 ──────────────────────────────────────────
+  /**
+   * 删除的**唯一入口状态**。用一个判别联合而不是几个并列 boolean：
+   * 「正在预检 / 已拿到影响面 / 正在真删 / 预检失败」是互斥的四态，
+   * 分开存会出现「弹窗开着但影响面为 null」这类不可能状态。
+   */
+  const [del, setDel] = useState<
+    | { phase: 'precheck'; id: string; title: string }
+    | {
+        phase: 'ready' | 'deleting'
+        id: string
+        title: string
+        /** 预检拿到的影响面（子节点 id 列表 + 失效关系条数）。 */
+        impact: RemoveKnowledgeResult
+        /** 被删节点的父节点 id：null = 删除后子节点变顶层。 */
+        parentId: string | null
+        /** 侧栏应展开的祖先链，让上提后的子节点仍然看得见。 */
+        parentPath: string[]
+        error?: string
+      }
+    | null
+  >(null)
+
+  /** 树里 id → 标题。预检只回子节点 id，弹窗要给人看的是标题。 */
+  const titleById = useMemo(() => collectTitles(tree), [tree])
+
+  /**
+   * 第一步：dry_run 预检，**不落刀**。
+   *
+   * 为什么不直接弹「确定删除吗」：删中间层会把子节点上提到祖父，这个副作用
+   * 用户看不见就无法决策。先把真实影响面取回来渲染成弹窗，再让用户决定。
+   */
+  const startDelete = async () => {
+    if (!selected) return
+    const { knowledge_id: id, title, parent_id: parentId } = selected
+    // 序号令牌：预检请求飞在半路时用户按了 Esc / 点了取消，结果回来必须作废——
+    // 否则弹窗会在用户已经取消之后自己重新弹出来。
+    const seq = ++deleteSeqRef.current
+    deletingIdRef.current = id
+    setDel({ phase: 'precheck', id, title })
+    try {
+      const impact = await api.remove(id, { dryRun: true })
+      if (seq !== deleteSeqRef.current) return
+      setDel({
+        phase: 'ready',
+        id,
+        title,
+        impact,
+        parentId,
+        parentPath: findInTree(tree, id)?.path ?? [],
+      })
+    } catch (e) {
+      if (seq !== deleteSeqRef.current) return
+      deletingIdRef.current = null
+      // 预检失败不该静默：多数是节点已经不存在（别人/别的标签页删掉了）
+      setDel(null)
+      setError((e as Error).message)
+    }
+  }
+
+  /** 关闭弹窗 = 取消：什么都不改（预检本来就没写库）。 */
+  const cancelDelete = useCallback(() => {
+    deleteSeqRef.current++
+    deletingIdRef.current = null
+    setDel(null)
+  }, [])
+
+  /**
+   * 第二步：用户确认后真删。
+   *
+   * 成功后必须做三件事：
+   * 1. `setSelected(null)` —— 删的正是当前选中节点，不清掉详情页会挂在幽灵数据上；
+   * 2. 显式清 localStorage 的 `selectedId` —— 上面保存 UI 状态的 effect 在
+   *    `selected === null` 时**刻意保留**旧 id（防刷新瞬间误清），所以这里不主动清，
+   *    下次刷新就会白跑一次 `api.detail(已删id)`；
+   * 3. `reload()` 刷新树 —— 子节点已经上提到祖父，侧栏必须显示新的层级。
+   */
+  const confirmDelete = async () => {
+    if (!del || del.phase !== 'ready') return
+    const { id, title, impact, parentPath } = del
+    setDel({ ...del, phase: 'deleting' })
+    try {
+      const r = await api.remove(id)
+      const n = r.reparented_children.length
+      setDel(null)
+      // 清掉可能残留的保存态/错误：删除成功之后，任何「保存失败」都是噪音
+      setSaveState('idle')
+      setError(null)
+      setSelected(null)
+      saveUi({ ...loadUi(), selectedId: null })
+      setExpandPath(parentPath)
+      setFeedback(
+        n === 0
+          ? t('delete.done', { title })
+          : del.parentId === null
+            ? t('delete.doneWithChildrenRoot', { title, n: String(n) })
+            : t('delete.doneWithChildren', { title, n: String(n) }),
+      )
+      await reload()
+    } catch (e) {
+      setDel({
+        phase: 'ready',
+        id,
+        title,
+        impact,
+        parentId: del.parentId,
+        parentPath,
+        error: (e as Error).message,
+      })
+    }
+  }
+
+  // 弹窗开着时 Esc = 取消。挂在 window 上而不是弹窗上：焦点可能还在正文编辑器里。
+  useEffect(() => {
+    if (!del) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') cancelDelete()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [del, cancelDelete])
+
+  // ── 弹窗的派生展示数据 ──────────────────────────────────────
+  /** 预检回来后才有影响面可展示（`precheck` 阶段只有转圈）。 */
+  const delImpact = del && del.phase !== 'precheck' ? del.impact : null
+  const delChildren = delImpact
+    ? delImpact.reparented_children.map((id) => ({ id, title: titleById.get(id) ?? id }))
+    : []
+  const delChildCount = delChildren.length
+  const delRelationCount = delImpact ? delImpact.affected_relations.length : 0
+  const delBusy = del?.phase === 'deleting'
+  // 挂载了题目 → 当前不可删除，确认按钮必须禁用，避免用户点完才发现失败。
+  const delBlocked = delImpact ? (delImpact.blocked_by_questions ?? 0) > 0 : false
+  const delBlockedCount = delImpact?.blocked_by_questions ?? 0
 
   return (
     <div className="app">
@@ -583,7 +759,13 @@ export function App() {
       ) : (
       <main className="detail">
         {!selected ? (
-          <div className="placeholder">从左侧选择一个知识点查看详情</div>
+          <>
+            <div className="placeholder">从左侧选择一个知识点查看详情</div>
+            {/* R62：删除成功后 selected 被清空，反馈必须在这一支也能渲染——
+                否则「已删除…子节点已上提」这句唯一的结果说明永远看不到。
+                （`feedback` 原只存在于 selected 分支内。） */}
+            {feedback && <div className="feedback">{feedback}</div>}
+          </>
         ) : (
           <>
             <div className="detail-header">
@@ -618,6 +800,22 @@ export function App() {
                   {readMode === 'read' ? '自测模式' : readMode === 'cloze' ? '翻卡模式' : '阅读模式'}
                 </button>
               )}
+              {/* R62：「删除」与上面几个按钮同排。
+                  不是裸按钮——点击只做 dry_run 预检，真正落刀在弹窗里确认。
+                  删除的副作用（子节点上提到祖父）必须先在弹窗里让用户看见。
+                  预检期间按钮变「正在预检影响面…」并禁用：网络往返虽短，
+                  但没有任何反馈会让用户以为点了没反应而重复点击。
+                  `text-destructive` 用 Tailwind token（@theme 已映射），
+                  只改颜色不动布局——styles.css 不在本任务的写入范围内。 */}
+              <button
+                className="edit-btn text-destructive"
+                data-testid="knowledge-delete"
+                onClick={() => void startDelete()}
+                disabled={del?.phase === 'precheck'}
+                title={t('delete.title')}
+              >
+                {del?.phase === 'precheck' ? t('delete.prechecking') : t('common.delete')}
+              </button>
             </div>
             <div className="meta">
               <span>类型：{selected.knowledge_type}</span>
@@ -760,6 +958,93 @@ export function App() {
           </>
         )}
       </main>
+      )}
+      {/* R62 删除确认弹窗。
+          预检结果先渲染成「将发生什么」，用户点确认才真删——删除不可逆，
+          而它的核心副作用（子节点上提到祖父）不看名单根本无法预判。
+          不用 window.confirm：承载不了这份信息量，也没法被自动化断言。
+
+          ⚠️ 只有 dry_run **返回之后**才挂出 `delete-dialog`：契约约定
+          「弹窗出现即代表预检已返回」，所以预检期间不能先渲染一个空壳弹窗，
+          否则选择器拿到根节点时 `delete-impact` 还没渲染出来。
+
+          点遮罩 = 点取消：预检没写库，关掉就是什么都没发生。 */}
+      {del && del.phase !== 'precheck' && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/55 p-4"
+          data-testid="delete-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('delete.title')}
+          onClick={(e) => {
+            // 只在点遮罩本体时关闭；点弹窗内部冒泡上来的不算
+            if (e.target === e.currentTarget && !delBusy) cancelDelete()
+          }}
+        >
+          <div className="flex w-full max-w-lg flex-col gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--background)] p-4 shadow-xl">
+            <div className="text-sm font-semibold">
+              {t('delete.title')}：{del.title}
+            </div>
+            <div className="flex flex-col gap-2 text-sm">
+              {/* 影响面：N = 子节点数，M = 关系数。两个阿拉伯数字都必须出现在
+                  同一个元素的 textContent 里（验证契约要求），所以即使为 0
+                  也走带数字的模板，另用一行补充说明「无影响」。 */}
+              <div data-testid="delete-impact">
+                {t('delete.impact', {
+                  n: String(delChildCount),
+                  m: String(delRelationCount),
+                })}
+              </div>
+              {delChildCount === 0 && delRelationCount === 0 && (
+                <div className="text-[var(--fg-muted)]">{t('delete.impactNone')}</div>
+              )}
+              {delChildCount > 0 && (
+                <>
+                  <div className="text-[var(--fg-muted)]">
+                    {t(del.parentId === null ? 'delete.childrenRoot' : 'delete.childrenTitle', {
+                      n: String(delChildCount),
+                    })}
+                  </div>
+                  <ul
+                    className="max-h-48 list-disc overflow-auto pl-5 text-xs text-[var(--fg-muted)]"
+                    data-testid="delete-children"
+                  >
+                    {delChildren.map((c) => (
+                      <li key={c.id}>{c.title}</li>
+                    ))}
+                  </ul>
+                </>
+              )}
+              {delRelationCount > 0 && (
+                <div className="text-[var(--fg-muted)]">{t('delete.relationsHint')}</div>
+              )}
+              {delBlocked && (
+                <div
+                  className="mt-2 rounded border border-[var(--destructive)] bg-[var(--danger-soft, rgba(220,38,38,0.1))] p-2 text-xs text-[var(--destructive)]"
+                  data-testid="delete-blocked"
+                >
+                  {t('delete.blocked', { n: String(delBlockedCount) })}
+                  <div className="mt-1">{t('delete.blockedHint')}</div>
+                </div>
+              )}
+              <div className="text-xs text-[var(--fg-dim)]">{t('delete.confirmHint')}</div>
+              {del.error && <div className="error">{del.error}</div>}
+            </div>
+            <div className="mt-2 flex justify-end gap-2">
+              <button data-testid="delete-cancel" onClick={cancelDelete} disabled={delBusy}>
+                {t('delete.cancel')}
+              </button>
+              <button
+                className="border-[var(--destructive)] bg-[var(--destructive)] text-white hover:brightness-110"
+                data-testid="delete-confirm"
+                onClick={() => void confirmDelete()}
+                disabled={delBusy || delBlocked}
+              >
+                {delBlocked ? t('delete.confirmDisabled') : delBusy ? t('delete.deleting') : t('delete.confirm')}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {/* R50 右侧对话助手：可与任意视图同屏，模型经工具读写图谱。 */}
       <ChatPanel

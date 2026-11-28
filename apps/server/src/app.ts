@@ -3,7 +3,7 @@
 import { join, dirname } from 'node:path'
 import Fastify, { type FastifyInstance } from 'fastify'
 import { openDatabase, closeDatabase, type DB } from '@atomkgraph/core'
-import { registerRoutes } from './routes.js'
+import { registerRoutes, type RoutesHandle } from './routes.js'
 import { registerAssets } from './assets.js'
 import { registerWeb } from './web.js'
 
@@ -22,6 +22,8 @@ export interface CreateAppOptions {
 export interface AppHandle {
   app: FastifyInstance
   db: DB
+  /** 路由内部暴露的检索服务/后端身份，供启动后做向量索引自愈。 */
+  routes: RoutesHandle
   close: () => Promise<void>
 }
 
@@ -30,13 +32,14 @@ export function createApp(opts: CreateAppOptions): AppHandle {
   const app = Fastify({ logger: opts.logger ?? false })
   const db = openDatabase(opts.dbPath)
   const assetsDir = opts.assetsDir ?? join(dirname(opts.dbPath), 'assets')
-  registerRoutes(app, db, { assetsDir })
+  const routes = registerRoutes(app, db, { assetsDir })
   registerAssets(app, { assetsDir })
   // 单端口部署：接口与页面同源，前端 /api/* 相对路径无需任何代理配置。
   if (opts.webDist) registerWeb(app, { distDir: opts.webDist })
   return {
     app,
     db,
+    routes,
     close: async () => {
       await app.close()
       closeDatabase()

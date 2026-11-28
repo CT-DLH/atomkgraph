@@ -29,6 +29,35 @@ export interface TreeNode {
   children: TreeNode[]
 }
 
+/**
+ * R62：删除知识点返回的**影响面**（不是只有 `{ok:true}`）。
+ *
+ * 预检（`dry_run:true`）与真删返回**同一形状**——这样弹窗能先用预检结果渲染
+ * 「将发生什么」，用户确认后再原样走真删，前端不必维护两套字段。
+ *
+ * - `reparented_children`：被上提到祖父的直接子节点 id（删顶层则它们变顶层）。
+ *   删除是结构性的，「孩子去哪了」必须能回答，所以后端把这份名单回传而不是只回条数。
+ * - `affected_relations`：原本挂在该节点上、删后**已失效**的关系（死边）。
+ * - `migrated_relations`：只在真删且带 `migrateRelationsTo` 时才有
+ *   （迁移是写操作，`dry_run` 下后端会直接 400 拒绝）。
+ */
+export interface RemoveKnowledgeResult {
+  ok: boolean
+  /** 仅预检返回 `true`。 */
+  dry_run?: boolean
+  knowledge_id: string
+  reparented_children: string[]
+  affected_relations: Relation[]
+  migrated_relations?: { moved: number; dropped: number } | null
+  /**
+   * 挂载的存活题目数。>0 时该节点当前**不可删除**，需先移动题目。
+   * 预检（dry-run）时回填供 UI 提示，不拦截预检。
+   */
+  blocked_by_questions?: number
+  /** 后端给调用方（尤其 AI）的下一步提示，中文原文；UI 不直接展示（另有 i18n 文案）。 */
+  hint?: string
+}
+
 export interface TagTreeNode extends Tag {
   children: TagTreeNode[]
 }
@@ -190,12 +219,23 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     const body = await res.text()
     let msg = `HTTP ${res.status}`
+    let detail: { error?: string; code?: string; blocked_by_questions?: number; hint?: string } | undefined
     try {
-      msg = (JSON.parse(body) as { error?: string }).error ?? msg
+      const parsed = JSON.parse(body) as typeof detail
+      detail = parsed
+      msg = parsed.error ?? msg
     } catch {
       /* 保持默认消息 */
     }
-    throw new Error(msg)
+    // 结构化错误：保留后端给的 code / blocked_by_questions / hint，
+    // 让调用方（如删除知识点）能据此给出「先移动题目」这类针对性引导。
+    const err = new Error(msg) as Error & {
+      httpStatus?: number
+      detail?: NonNullable<typeof detail>
+    }
+    err.httpStatus = res.status
+    err.detail = detail
+    throw err
   }
   return (await res.json()) as T
 }
@@ -504,6 +544,7 @@ export const api = {
       visualizations?: KnowledgeVisual[]
     },
   ) => req<Knowledge>(`/api/knowledge/${encodeURIComponent(id)}`, json('PATCH', patch)),
+  moveKnowledge: (id: string, body: { before_id?: string; after_id?: string; parent_id?: string | null }) => req<{ ok: boolean; error?: string; code?: string }>(`/api/knowledge/${encodeURIComponent(id)}/move`, json('POST', body)),
   updateQuestion: (id: string, patch: { content?: string; options?: string[]; answer?: string; analysis?: string; summary?: string; analyses?: QuestionAnalysis[]; sub_questions?: SubQuestion[]; full_score?: number; difficulty?: number; diagnosis_hint?: string; pitfall?: string; source_detail?: string }) =>
     req<unknown>(`/api/questions/${encodeURIComponent(id)}`, json('PATCH', patch)),
   /** R19：为单题生成 AI 一句话考点概述（需后端配 LLM，未配则抛错）。 */
@@ -537,7 +578,28 @@ export const api = {
     req<{ ok: boolean }>(`/api/review/${encodeURIComponent(queueId)}/complete`, { method: 'POST' }),
   progress: () => req<Record<string, number>>('/api/progress'),
   weakPoints: () => req<Array<{ knowledge_id: string; title: string; score: number }>>('/api/weak-points'),
-  remove: (id: string) => req<{ ok: boolean }>(`/api/knowledge/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  /**
+   * R62 软删除知识点。
+   *
+   * `dryRun` = 只算影响面、**一个字节都不改**。删除不可逆且副作用不直观
+   * （子节点被上提），所以 UI 的流程是「先预检渲染弹窗 → 用户确认 → 再真删」。
+   *
+   * `migrateRelationsTo` = 删之前先把挂在它身上的关系迁到新节点，
+   * 避免留下指向已删节点的死边。与 `dryRun` 互斥（后端 400）。
+   */
+  remove: (
+    id: string,
+    opts: { dryRun?: boolean; migrateRelationsTo?: string } = {},
+  ) => {
+    const qs = new URLSearchParams()
+    if (opts.dryRun) qs.set('dry_run', 'true')
+    if (opts.migrateRelationsTo) qs.set('migrate_relations_to', opts.migrateRelationsTo)
+    const q = qs.toString()
+    return req<RemoveKnowledgeResult>(
+      `/api/knowledge/${encodeURIComponent(id)}${q ? `?${q}` : ''}`,
+      { method: 'DELETE' },
+    )
+  },
   // ---- 标签（分层标签树） ----
   tagTree: () => req<TagTreeNode[]>('/api/tags/tree'),
   tagList: () => req<Tag[]>('/api/tags'),
@@ -613,6 +675,21 @@ export const api = {
   /** 让 AI 模拟学生挑刺（可选指定角色数）。 */
   generateComments: (payload: { target_type: CommentTargetType; target_id: string; count?: number }) =>
     req<CommentGenerationResult>('/api/comments/generate', json('POST', payload)),
+  /** 用户自己在评论区发帖（顶层帖，author='user'）。 */
+  addComment: (payload: {
+    target_type: CommentTargetType
+    target_id: string
+    content: string
+    role?: string
+    persona?: string
+    suggestion?: string
+  }) => req<Comment>('/api/comments', json('POST', payload)),
+  /** 让 AI 以老师身份回复某条用户提问（只支持题目目标）。 */
+  replyComment: (id: string) =>
+    req<Comment>(`/api/comments/${encodeURIComponent(id)}/reply`, json('POST', {})),
+  /** 取某条帖子下的回复（时间正序）。 */
+  commentReplies: (id: string) =>
+    req<Comment[]>(`/api/comments/${encodeURIComponent(id)}/replies`),
 
   // ---- 图表渲染（R57）：mermaid / d2 / tikz 服务端渲染为 SVG ----
   /** 渲染一张图，返回 `{ hash, svg }`；网页与 PDF 共用同一份服务端渲染。 */

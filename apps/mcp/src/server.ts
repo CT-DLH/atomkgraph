@@ -2,7 +2,7 @@
 // 架构约定：不直连数据库，全部经 HTTP API 调 server（薄客户端）。
 // 使用 MCP SDK 低层 Server API（跨版本最稳）。
 //
-// 工具定义（63 个原始工具 + 12 个 action 派发工具）已统一收进 @atomkgraph/shared/agent，
+// 工具定义（64 个原始工具 + 12 个 action 派发工具）已统一收进 @atomkgraph/shared/agent，
 // 侧边对话用的是同一份目录——同名、同参、同语义，改一处两边一起变。
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
@@ -16,7 +16,7 @@ import { api } from './client.js'
 
 const catalog = createToolCatalog(api)
 
-/** 原始粒度工具（63 个）：保留导出供规格自检脚本使用，不再直接注册。 */
+/** 原始粒度工具（64 个）：保留导出供规格自检脚本使用，不再直接注册。 */
 export const LEGACY_TOOLS: ToolDef[] = catalog.legacy
 /** 对外工具清单（12 个）：按资源域合并，动作放进 action 字段。 */
 export const TOOLS: ToolDef[] = catalog.tools

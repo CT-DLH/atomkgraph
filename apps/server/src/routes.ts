@@ -74,7 +74,7 @@ import { runBatchOps, type BatchItemResult, type BatchOp } from './batch.js'
 import { buildGraphData, buildGraphWithTags, graphStats, computeMainline, mainlineToChain, shortestPath } from '@atomkgraph/graph-engine'
 import type { KnowledgeType, DiagramLang, QuestionSort, QuestionTier } from '@atomkgraph/shared'
 import { DIAGRAM_LANGS, FieldOpError, isQuestionSort, QUESTION_SORTS } from '@atomkgraph/shared'
-import type { QuestionScope, DifficultyBand } from '@atomkgraph/core'
+import type { QuestionScope, DifficultyBand, SplitSegmentInput } from '@atomkgraph/core'
 // R50：侧边对话的工具目录与 MCP **同源**。这里只注入传输层（app.inject），
 // 工具定义、参数 schema、处理器都在 shared 里，两边不可能各自漂移。
 import { createApi, type ApiTransport } from '@atomkgraph/shared/agent'
@@ -149,7 +149,25 @@ async function readAssetAsDataUrl(assetsDir: string, url: string): Promise<strin
   }
 }
 
-export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoutesOptions = {}): void {
+/**
+ * 路由返回的句柄：把内部装配好的检索服务与 embedding 后端暴露给启动入口，
+ * 用于「启动后按需后台重建向量索引」（见 vector-bootstrap.ts）。
+ * 不暴露这些的话，入口就只能自己再 new 一套，等于两份配置两个连接。
+ */
+export interface RoutesHandle {
+  search: SearchService
+  qsearch: QuestionSearchService
+  embed: EmbeddingFn
+  batchEmbed: EmbeddingBatchFn
+  /** 当前后端身份（provider / model），用于索引指纹比对。 */
+  identity: { provider: string; model: string }
+}
+
+export function registerRoutes(
+  app: FastifyInstance,
+  db: DB,
+  opts: RegisterRoutesOptions = {},
+): RoutesHandle {
   const knowledge = new KnowledgeService(db)
   const review = new ReviewService(db)
   const tags = new TagRepository(db)
@@ -607,6 +625,34 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
   })
 
   /**
+   * **分裂节点**：正文太长时按分割点切开，各段变成本节点的子节点，
+   * 原节点退化为空壳容器（标题/标签/复习进度/挂载题目/关系全部保留）。
+   *
+   * 与「新建 N 个子节点再手工搬内容」相比，一次请求完成，且不会因为
+   * 重建节点而丢掉 SM-2 复习进度。分割点用 `marker`（原文某行开头）比
+   * 字符偏移稳——正文改几个字也不会错位。
+   */
+  app.post('/api/knowledge/:id/split', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body ?? {}) as { segments?: SplitSegmentInput[] }
+    if (!Array.isArray(body.segments) || body.segments.length === 0) {
+      return reply.code(400).send({
+        error: 'segments 必填且不能为空：每段一个 {title, marker|split_at|content}',
+        code: 'NO_SEGMENTS',
+      })
+    }
+    const r = knowledge.split(id, body.segments)
+    if (!r.ok) {
+      return reply
+        .code(r.code === 'NOT_FOUND' ? 404 : r.code === 'WRITE_FAILED' ? 500 : 400)
+        .send({ error: r.error, code: r.code, children: r.children })
+    }
+    // 新建的子节点都要进向量索引；原节点正文已清空，也要重建（否则索引里还是旧的长文）
+    autoIndex([...r.children!.map((c) => c.knowledge_id), id])
+    return r
+  })
+
+  /**
    * 记录一次阅读（R5）：打开详情页时调用。
    * 每小时冷却一次（防刷）；durationSec 回传本次停留秒数（始终累加）。
    */
@@ -637,6 +683,22 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
     const { id } = req.params as { id: string }
     const q = (req.query ?? {}) as { migrate_relations_to?: string; dry_run?: string }
     const dryRun = q.dry_run === 'true' || q.dry_run === '1'
+
+    // 只读守卫前置：节点还挂着题目时直接拒绝。
+    // 必须放在 migrate_relations_to 之前——否则关系已经迁走了，删除才被拒绝，
+    // 留下「关系没了、节点还在」的半截状态。
+    const guard = knowledge.remove(id, { dryRun: true })
+    if (!guard.ok) return reply.code(404).send({ error: '知识点不存在或已删除' })
+    const linked = guard.blocked_by_questions ?? 0
+    if (linked > 0 && !dryRun) {
+      return reply.code(409).send({
+        error: guard.error ?? `该知识点挂载了 ${linked} 道题目，需先移动题目后才能删除`,
+        blocked_by_questions: linked,
+        knowledge_id: id,
+        hint: '请先把该知识点上的题目移动到其他知识点（或删除这些题目），再删除本节点。',
+      })
+    }
+
     let migrated: { moved: number; dropped: number } | null = null
     if (q.migrate_relations_to) {
       // 预检模式下不做迁移：迁移本身是写操作，会违背「什么都不改」的承诺
@@ -648,7 +710,16 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
       migrated = { moved: m.moved ?? 0, dropped: m.dropped ?? 0 }
     }
     const r = knowledge.remove(id, { dryRun })
-    if (!r.ok) return reply.code(404).send({ error: '知识点不存在或已删除' })
+    if (!r.ok) {
+      if ((r.blocked_by_questions ?? 0) > 0) {
+        return reply.code(409).send({
+          error: r.error,
+          blocked_by_questions: r.blocked_by_questions,
+          knowledge_id: id,
+        })
+      }
+      return reply.code(404).send({ error: '知识点不存在或已删除' })
+    }
     if (dryRun) {
       const affected = r.affected_relations.length
       return {
@@ -657,12 +728,16 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
         knowledge_id: id,
         reparented_children: r.reparented_children,
         affected_relations: r.affected_relations,
+        blocked_by_questions: linked,
+        deletable: linked === 0,
         hint:
           `【预检】不会真的删除。将上提 ${r.reparented_children.length} 个子节点、` +
           `失效 ${affected} 条关系。` +
-          (affected > 0
-            ? '确认无误后去掉 dry_run 重发；想连关系一起接管就带 ?migrate_relations_to=<新id>。'
-            : '确认无误后去掉 dry_run 重发即可。'),
+          (linked > 0
+            ? `⚠️ 该节点还挂载了 ${linked} 道题目，当前**不可删除**——需先把题目移到别的知识点。`
+            : affected > 0
+              ? '确认无误后去掉 dry_run 重发；想连关系一起接管就带 ?migrate_relations_to=<新id>。'
+              : '确认无误后去掉 dry_run 重发即可。'),
       }
     }
     // 知识点已删除：其向量索引是纯缓存，直接移除即可；评论随目标清理
@@ -2088,7 +2163,7 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
    * 把题挂进卷 / 移出卷（人工归卷）。
    *
    * `paper_order` **由服务端顺序生成**，不由调用方给——调用方给顺序等于
-   * 每次重挂都换一个卷面顺序。传了 `paper_part_id` 就从该大题的现有最大序号接着排。
+   * 每次重挂都换一个卷面顺序。序号接在**全卷**现有最大值之后（不按大题分段）。
    *
    * 支持批量：`{ question_ids: [...], paper_id, paper_part_id }`。
    */
@@ -2114,32 +2189,14 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
       return reply.code(404).send({ error: `大题不存在：${body.paper_part_id}`, code: 'PART_NOT_FOUND' })
     }
 
-    const missing: string[] = []
-    let attached = 0
-    // `paper_order` 是**全卷**连续递增的排序键（不按大题分段）——
-    // 按 part 查最大值会让两个大题都从 1 开始，卷面顺序错乱。
-    let order = detach ? 0 : papers.maxPaperOrder(targetPaper)
-    const now = new Date().toISOString()
-    const run = db.transaction(() => {
-      for (const qid of body.question_ids!) {
-        if (!questions.findById(qid)) {
-          missing.push(qid)
-          continue
-        }
-        if (detach) {
-          db.prepare(
-            "UPDATE question SET paper_id = '', paper_part_id = '', paper_no = '', paper_order = 0, update_time = ? WHERE question_id = ?",
-          ).run(now, qid)
-        } else {
-          order++
-          db.prepare(
-            'UPDATE question SET paper_id = ?, paper_part_id = ?, paper_no = ?, paper_order = ?, update_time = ? WHERE question_id = ?',
-          ).run(targetPaper, body.paper_part_id ?? '', String(order), order, now, qid)
-        }
-        attached++
-      }
-    })
-    run()
+    // 写库统一走 PaperRepository（内部经 QuestionRepository.update，留有 revision 快照），
+    // routes 层不再直接写库。
+    const { attached, missing } = papers.attachQuestions(
+      targetPaper,
+      body.paper_part_id ?? '',
+      body.question_ids,
+      { detach },
+    )
     // 缺失的题要报出来，不能只回「成功 N 道」——否则调用方不知道有几道没挂上
     return {
       ok: missing.length === 0,
@@ -2828,6 +2885,34 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
     return { ok: true }
   })
 
+  /**
+   * AI 以**老师身份**回复某条用户提问（手动触发，不自动）。
+   *
+   * 只支持题目目标：知识点评论返回 404，因为本功能的定位是
+   * 「针对题目上下文在评论区给出解释」，硬套会答得文不对题。
+   * 同一父帖已有 AI 回复时不重复生成（防连点烧 token），直接返回已有那条。
+   */
+  app.post('/api/comments/:id/reply', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    try {
+      const created = await comments.generateReply(id)
+      if (!created) {
+        return reply.code(404).send({
+          error: '无法回复：评论不存在、目标（题目或知识点）已被删除，或目标类型不支持',
+        })
+      }
+      return created
+    } catch (e) {
+      return llmErrorReply(reply, e, 'POST /api/comments/:id/reply')
+    }
+  })
+
+  /** 取某条帖子下的回复（按时间正序）。 */
+  app.get('/api/comments/:id/replies', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    return comments.listReplies(id)
+  })
+
   // ---- 关联关系 ----
   /**
    * 建一条关系。
@@ -3152,4 +3237,16 @@ export function registerRoutes(app: FastifyInstance, db: DB, opts: RegisterRoute
     }
     return reply
   })
+
+  // 暴露给启动入口做向量索引自愈（见 vector-bootstrap.ts）。
+  // identity 取当前设置页/环境变量生效的那一套，重建时用来比对索引指纹。
+  const activeEmbedding = settings.get().embedding
+  const activeEmbedder = createEmbedder(activeEmbedding, settings.resolveApiKey(activeEmbedding))
+  return {
+    search,
+    qsearch,
+    embed: (text, role) => activeEmbedder.embed(text, role),
+    batchEmbed: (texts, role) => activeEmbedder.embedBatch(texts, role),
+    identity: { provider: activeEmbedding.provider, model: activeEmbedding.model },
+  }
 }

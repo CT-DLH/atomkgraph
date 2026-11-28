@@ -224,6 +224,56 @@ try {
 assert(badAction, '未知 action 应报错')
 console.log('[17] 未知 action 报错 OK')
 
+// ---- 12c) 分裂：长正文节点切成多个子节点，原节点变空壳 ----
+const longNode = await call('akg_knowledge', {
+  action: 'create',
+  title: '传输层长文',
+  content:
+    '## 一、传输层与IP\n\nIP 只负责把包送到主机，靠端口号交给具体进程。\n\n' +
+    '## 二、UDP 与 TCP\n\nUDP 无连接、不确认重传。TCP 三次握手建连，确认重传保序。\n\n' +
+    '## 三、MSS 权衡\n\nMSS = MTU − IP头 − TCP头，设太大易分片，设太小首部开销高。\n\n' +
+    '## 四、端口号\n\n端口号区分同一主机上的不同进程。',
+})
+const splitRes = await call('akg_knowledge', {
+  action: 'split',
+  knowledge_id: longNode.knowledge_id,
+  segments: [
+    { title: '传输层与IP', marker: '## 一、传输层与IP' },
+    { title: 'UDP 与 TCP', marker: '## 二、UDP 与 TCP' },
+    { title: 'MSS 权衡', marker: '## 三、MSS 权衡' },
+    { title: '端口号', marker: '## 四、端口号' },
+  ],
+})
+assert(splitRes.ok === true, 'split 应 ok')
+assert((splitRes.children ?? []).length === 4, `应建出 4 个子节点（实际 ${(splitRes.children ?? []).length}）`)
+assert(splitRes.leftover_chars === 0, '原节点正文应清空（无残留）')
+// 原节点变空壳，标题保留
+const afterDetail = await call('akg_knowledge_query', {
+  action: 'detail',
+  knowledge_id: longNode.knowledge_id,
+})
+assert(afterDetail.knowledge.content === '', '原节点正文应已清空')
+assert(afterDetail.knowledge.title === '传输层长文', '原节点标题应保留')
+// 子节点挂在原节点下、内容从各自标题行起
+for (const c of splitRes.children as Array<Record<string, unknown>>) {
+  const cdetail = await call('akg_knowledge_query', { action: 'detail', knowledge_id: c.knowledge_id as string })
+  assert(cdetail.knowledge.parent_id === longNode.knowledge_id, '子节点应挂在原节点下')
+  assert(
+    typeof cdetail.knowledge.content === 'string' && cdetail.knowledge.content.startsWith('##'),
+    `子节点「${c.title}」应从标题行开头，不截断小节`,
+  )
+}
+// 树里能同时看到空壳原节点与 4 个子节点
+const splitTree = await call('akg_knowledge_query', {
+  action: 'tree',
+  root_id: longNode.knowledge_id,
+  format: 'json',
+})
+assert(splitTree.roots[0].children.length === 4, '原节点下应有 4 个子节点')
+console.log(
+  `[18] akg_knowledge(split) OK -> ${splitRes.children.length} 个子节点，原节点正文清空，标题保留`,
+)
+
 // ---- 13) 上下文成本对比：骨架视图 vs 完整实体树 ----
 // 这是本次优化的核心指标——同样的数据，骨架视图应显著小于完整实体树。
 // 完整树没有 MCP 工具入口（`/api/knowledge/tree` 仅供 Web 用），故直接打 HTTP。
@@ -232,7 +282,7 @@ const full = JSON.stringify(await fullRes.json())
 const compact = JSON.stringify(await call('akg_knowledge_query', { action: 'tree', format: 'json' }))
 assert(full.length > compact.length, '骨架视图应显著小于完整实体树')
 console.log(
-  `[18] 体积对比 -> 骨架 ${compact.length}B / 完整 ${full.length}B ` +
+  `[19] 体积对比 -> 骨架 ${compact.length}B / 完整 ${full.length}B ` +
     `（省 ${Math.round((1 - compact.length / full.length) * 100)}%）`,
 )
 

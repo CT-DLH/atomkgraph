@@ -1,6 +1,6 @@
 // 左侧导航栏（R2）：可折叠 + shadcn/ui 组件。
 // 折叠状态持久化到 localStorage。折叠时只显示图标（带 tooltip）。
-import { useCallback, useEffect, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { useCallback, useEffect, useState, type MouseEvent as ReactMouseEvent, type DragEvent } from 'react'
 import {
   Network,
   Share2,
@@ -19,6 +19,7 @@ import {
 import { Button } from './ui/button.js'
 import { Tooltip } from './ui/tooltip.js'
 import { cn } from '../lib/utils.js'
+import { api } from '../api.js'
 import type { Knowledge, KnowledgeNav, KnowledgeNavNode } from '@atomkgraph/shared'
 import { ImportPanel } from './ImportPanel.js'
 
@@ -94,6 +95,16 @@ const VIEWS: { mode: ViewMode; icon: typeof Network; key: string }[] = [
   { mode: 'settings', icon: Settings, key: 'view.settings' },
 ]
 
+/**
+ * 当前拖拽源（id + parent_id）。
+ *
+ * **为什么需要这个模块级变量**：HTML5 DnD 的 `dataTransfer.getData()` 在
+ * `dragover` 阶段返回空字符串（浏览器安全限制，只有 `types` 可读），
+ * 只有在 `drop` 里才拿得到真实数据。所以「dragover 时判断是否同级、
+ * 要不要画插入位置线」不能依赖 getData，必须自己记一份。
+ */
+let dragSource: { id: string; parentId: string | null } | null = null
+
 /** 递归渲染树节点，可展开/收起。展开状态由父级统一持有并持久化。 */
 function TreeNodeView({
   node,
@@ -104,6 +115,7 @@ function TreeNodeView({
   onToggle,
   onExpand,
   onSelect,
+  onReload,
   depth,
 }: {
   node: KnowledgeNavNode
@@ -115,6 +127,8 @@ function TreeNodeView({
   onToggle: (id: string, open: boolean) => void
   onExpand: (id: string) => void
   onSelect: (k: KnowledgeNav) => void
+  /** 拖拽排序成功后重新拉取树（整棵侧栏树共用一个，递归传递）。 */
+  onReload: () => void
   depth: number
 }) {
   const id = node.knowledge.knowledge_id
@@ -122,6 +136,12 @@ function TreeNodeView({
   const isSelected = selectedId === id
   const open = persisted ? expanded.has(id) : depth < 2
   const mustExpand = expandPath.includes(id)
+  // 拖拽视觉反馈：被拖起的节点半透明；拖动中目标节点显示插入位置线（上/下边）。
+  const [dragging, setDragging] = useState(false)
+  const [dropSide, setDropSide] = useState<'before' | 'after' | null>(null)
+
+  // 卸载时清掉模块级的拖拽源，避免「拖到一半组件被重渲染掉」留下脏状态。
+  useEffect(() => () => { dragSource = null }, [])
 
   useEffect(() => {
     if (!selectedId || !hasChildren) return
@@ -135,14 +155,80 @@ function TreeNodeView({
     if (mustExpand) onExpand(id)
   }, [mustExpand, id, onExpand])
 
+  // 拖拽排序：**只允许同级兄弟节点之间拖动**。
+  // 拖拽源同时把「自己的 parent_id」写进 dataTransfer，落下时与目标的 parent_id 比对；
+  // 不同父节点直接忽略——否则拖到别的分类下会变成「移动父节点」，
+  // 那是 reparent 的语义，不属于手动排序。
+  // 鼠标落在目标上半区 → 插到它之前（before_id），下半区 → 之后（after_id）。
+  const handleDragStart = (e: DragEvent) => {
+    e.stopPropagation()
+    setDragging(true)
+    const parentId = node.knowledge.parent_id ?? null
+    dragSource = { id, parentId }
+    e.dataTransfer!.setData('text/plain', id)
+    e.dataTransfer!.setData('application/x-parent-id', parentId ?? '')
+    e.dataTransfer!.effectAllowed = 'move'
+  }
+
+  const handleDragEnd = () => {
+    setDragging(false)
+    setDropSide(null)
+    dragSource = null
+  }
+
+  const handleDragOver = (e: DragEvent) => {
+    e.preventDefault()
+    e.dataTransfer!.dropEffect = 'move'
+    // dragover 拿不到 getData（见 dragSource 注释），用模块级变量判断是否同级。
+    // 不在同级时清掉提示——否则用户会以为能放到别的分类下。
+    const dstParent = node.knowledge.parent_id ?? null
+    if (!dragSource || dragSource.parentId !== dstParent || dragSource.id === id) {
+      setDropSide(null)
+      return
+    }
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    setDropSide(e.clientY - rect.top < rect.height / 2 ? 'before' : 'after')
+  }
+
+  const handleDragLeave = () => setDropSide(null)
+
+  const handleDrop = (e: DragEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setDropSide(null)
+    const draggedId = dragSource?.id ?? e.dataTransfer!.getData('text/plain')
+    const srcParent = dragSource?.parentId ?? null
+    dragSource = null
+    if (!draggedId || draggedId === id) return
+    // 同级校验：源与目标的 parent_id 必须相同
+    const dstParent = node.knowledge.parent_id ?? null
+    if (srcParent !== dstParent) return
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    const before = e.clientY - rect.top < rect.height / 2
+    const body = before ? { before_id: id } : { after_id: id }
+    api.moveKnowledge(draggedId, body).then(onReload).catch((err) => {
+      console.error('moveKnowledge failed', err)
+    })
+  }
+
   return (
     <div>
       <div
         className={cn(
           'flex items-center gap-1 rounded px-1 py-0.5 text-sm hover:bg-accent',
           isSelected && 'bg-accent text-accent-foreground',
+          dragging && 'opacity-40',
+          // 插入位置提示线：拖到上半区在上边画线，下半区在下边画线
+          dropSide === 'before' && 'shadow-[inset_0_2px_0_0_hsl(var(--primary))]',
+          dropSide === 'after' && 'shadow-[inset_0_-2px_0_0_hsl(var(--primary))]',
         )}
         style={{ paddingLeft: depth * 16 + 4 }}
+        draggable
+        onDragStart={handleDragStart}
+        onDragEnd={handleDragEnd}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
       >
         <button
           className="w-4 shrink-0 text-xs text-muted-foreground disabled:opacity-30"
@@ -181,6 +267,7 @@ function TreeNodeView({
             onToggle={onToggle}
             onExpand={onExpand}
             onSelect={onSelect}
+            onReload={onReload}
             depth={depth + 1}
           />
         ))}
@@ -427,6 +514,7 @@ export function Sidebar(props: SidebarProps) {
                 onToggle={onToggleNode}
                 onExpand={onExpandNode}
                 onSelect={onSelect}
+                onReload={onReload}
                 depth={0}
               />
             ))}
