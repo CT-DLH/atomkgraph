@@ -22,7 +22,9 @@ import { copyFileSync, existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
+import { newId, nowIso } from '../packages/core/src/db/util.js'
 import { QuestionQueryService } from '../packages/core/src/services/question-query-service.js'
+import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
 import { PaperRepository } from '../packages/core/src/repositories/paper-repo.js'
 import { decodeCursor } from '../packages/core/src/question-cursor.js'
 import type { DB } from '../packages/core/src/db/connection.js'
@@ -251,7 +253,9 @@ assert(calcSub.scope.path === '数学 / 微积分', '1-10 范围路径回显正�
 // ===========================================================================
 console.log('\n[R61] §2 层级与排序')
 // ===========================================================================
-const many = svc.query({ limit: 200 })
+// 层级顺序要**收齐全量**再看：单页上限是 200，题量增长后首页可能全是 basic，
+// comprehensive 被挤到第 2 页——那时 `indexOf('comprehensive')` 恒为 -1，测试会假红。
+const many = { items: fetchAll() }
 const tiersInOrder = many.items.map((i) => i.tier)
 const firstComp = tiersInOrder.indexOf('comprehensive')
 const lastBasic = tiersInOrder.lastIndexOf('basic')
@@ -730,6 +734,94 @@ assert(realGroup!.parts[0]!.count === 1, '7-17 大题题数正确', realGroup!.p
 assert(pG2.groups[0]!.paper_id === pg.paper_id, '7-18 有年份的卷排在散题池之前')
 assert(pG2.groups[pG2.groups.length - 1]!.paper_id === '', '7-19 散题池仍在最后')
 pRepo.remove(pg.paper_id)
+
+// ===========================================================================
+console.log('\n[R61] §8 已删祖先不进面包屑（口径漂移回归锁）')
+// ===========================================================================
+// 为什么单开一节：`KNOWLEDGE_ANCESTOR_CTE_SQL` 的递归步曾经漏了 `deleted_at IS NULL`，
+// 于是同一节点在「题库视图的面包屑」里带出已删祖先、在「知识点视图」里不带。
+// §1-§7 那 106 条断言全绿也发现不了它——没有任何一条造过软删祖先。
+// 这里自己造 fixture，并把「两条路径给出同一套层级」钉死。
+//
+// fixture 现建现删（finally 里物理删）：这个脚本跑真库副本，但同进程里 §1-§7 的
+// BASE 是启动时算的，留脏行会让「重跑一次数字就变」——正是文件头警告的那种自证。
+const T8_ROOT = newId('kn')
+const T8_MID = newId('kn')
+const T8_LEAF = newId('kn')
+const T8_QID = newId('q')
+const T8_TITLE = { root: '§8测试根A', mid: '§8已删中间层B', leaf: '§8叶子C' } as const
+const t8now = nowIso()
+
+try {
+  const insKn = db.prepare(
+    'INSERT INTO knowledge (knowledge_id, title, parent_id, is_orphan, create_time, update_time) VALUES (?, ?, ?, ?, ?, ?)',
+  )
+  insKn.run(T8_ROOT, T8_TITLE.root, null, 0, t8now, t8now)
+  insKn.run(T8_MID, T8_TITLE.mid, T8_ROOT, 0, t8now, t8now)
+  insKn.run(T8_LEAF, T8_TITLE.leaf, T8_MID, 0, t8now, t8now)
+  db.prepare('INSERT INTO question (question_id, content, create_time, update_time) VALUES (?, ?, ?, ?)').run(
+    T8_QID,
+    '§8 面包屑回归锁用途',
+    t8now,
+    t8now,
+  )
+  db.prepare('INSERT INTO question_knowledge (question_id, knowledge_id, create_time) VALUES (?, ?, ?)').run(
+    T8_QID,
+    T8_LEAF,
+    t8now,
+  )
+  // 只软删中间层：叶子 C 仍活，且它的父节点从此查不到
+  db.prepare('UPDATE knowledge SET deleted_at = ? WHERE knowledge_id = ?').run(t8now, T8_MID)
+
+  // 范围收在 C：真库里其它题不在 C 子树，所以分组只会有一个
+  const t8Groups = svc.groupsByKnowledge({ scope: { kind: 'knowledge', id: T8_LEAF } })
+  const t8Group = t8Groups.groups.find((g) => g.knowledge_id === T8_LEAF)
+  // 期望是「停在删除层」而不是「跳过已删节点继续向上」：与 knowledge-service 的
+  // pathToRoot 一致（它走 repo.findById，父节点已删就返回 null，循环直接结束）。
+  // 两条路径给出**同一套**层级才是本次要锁的不变量。
+  assert(
+    t8Group?.path === T8_TITLE.leaf,
+    `8-1 分组面包屑不含已删祖先（期望 "${T8_TITLE.leaf}"）`,
+    { got: t8Group?.path, title: t8Group?.title },
+  )
+  assert(
+    !String(t8Group?.path ?? '').includes(T8_TITLE.mid),
+    '8-2 分组面包屑里没有已删中间层的标题',
+    t8Group?.path,
+  )
+
+  const t8Scoped = svc.query({ scope: { kind: 'knowledge', id: T8_LEAF }, limit: 5 })
+  assert(
+    t8Scoped.scope.path === T8_TITLE.leaf,
+    `8-3 范围面包屑同样不含已删祖先（期望 "${T8_TITLE.leaf}"）`,
+    { got: t8Scoped.scope.path, title: t8Scoped.scope.title },
+  )
+
+  // 归属口径不受软删祖先影响：题仍然归属最深的**活**关联（C）
+  const t8Item = t8Scoped.items.find((i) => i.question_id === T8_QID)
+  assert(t8Item?.owner_knowledge_id === T8_LEAF, '8-4 owner_knowledge_id 仍是最深的活关联（软删祖先不影响归属）', {
+    got: t8Item?.owner_knowledge_id,
+    want: T8_LEAF,
+  })
+
+  // 与知识点视图（另一条独立读写路径）交叉验证：两边层级必须一致
+  const t8ChainViaFindById = new KnowledgeService(db)
+    .pathToRoot(T8_LEAF)
+    .map((k) => k.title)
+    .join(' / ')
+  assert(
+    t8ChainViaFindById === t8Group?.path,
+    '8-5 与知识点视图路径一致（同一节点不允许两套层级）',
+    { 题库视图: t8Group?.path, 知识点视图: t8ChainViaFindById },
+  )
+} finally {
+  // 先子后父，避免外键；物理删而不是软删——软删行会留在库里影响后续重跑
+  db.prepare('DELETE FROM question_knowledge WHERE question_id = ?').run(T8_QID)
+  db.prepare('DELETE FROM question WHERE question_id = ?').run(T8_QID)
+  for (const id of [T8_LEAF, T8_MID, T8_ROOT]) {
+    db.prepare('DELETE FROM knowledge WHERE knowledge_id = ?').run(id)
+  }
+}
 
 closeDatabase()
 try {

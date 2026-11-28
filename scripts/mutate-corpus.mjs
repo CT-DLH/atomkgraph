@@ -73,6 +73,64 @@ const CASES = [
     to: '  if (false) {',
     expect: '2-2c',
   },
+  {
+    // 教辅材料的「题干/压轴题」认不出题目卷：整份卷子在清单里显示「没有线索」，
+    // 规划模型就会把它当成讲义 skip 掉
+    name: 'M7 教辅题干不认题目卷',
+    file: CORPUS,
+    from: '  else if (/试题|试卷|题干|练习|压轴题|作业/.test(basename)) hints.role = \'questions\'',
+    to: '  else if (/试题|试卷/.test(basename)) hints.role = \'questions\'',
+    expect: '1-6',
+  },
+  {
+    // 救援不排除讲解材料：课堂笔记/课件被强行改判成视觉试卷，覆盖模型「应走知识点链路」的判断
+    name: 'M8 救援把讲义也塞进题库',
+    file: CORPUS,
+    from: '      if (f && isExplanatory(f) && f.layer !== \'usable\') {',
+    to: '      if (false) {',
+    expect: '2-12',
+  },
+  {
+    // 编目只认 PDF：docx/pptx 与转写件全被静默丢掉，全局视图缺一块
+    name: 'M9 编目只认 PDF',
+    file: CORPUS,
+    from: "const SOURCE_EXTS = new Set(['.pdf', '.md', '.markdown', '.txt'])",
+    to: "const SOURCE_EXTS = new Set(['.pdf'])",
+    expect: '3-5',
+  },
+  {
+    // 同内容副本不标重复：模型会把两份都规划进去，后面抽题整批重复
+    name: 'M10 副本不查重',
+    file: CORPUS,
+    from: '      const owner = hashOwner.get(doc.content_hash)',
+    to: '      const owner = undefined',
+    expect: '3-7',
+  },
+  {
+    // --skip-pdf 不生效：清洗产物和脏 PDF 一起编目，又回到脏文本层
+    name: 'M11 skipPdf 不生效',
+    file: CORPUS,
+    from: '          if (SOURCE_EXTS.has(ext) && !(skipPdf && ext === \'.pdf\') && !seen.has(p)) {',
+    to: '          if (SOURCE_EXTS.has(ext) && !seen.has(p)) {',
+    expect: '3-9',
+  },
+  {
+    // 递归不跳过依赖/缓存目录 → 400 个 node_modules README 吃光 MAX_FILES
+    name: 'M12 递归不跳过噪音目录',
+    file: CORPUS,
+    from: '        if (e.isDirectory() && SKIP_WALK_DIRS.has(e.name)) continue',
+    to: '        // MUTANT: 不跳过',
+    expect: '3-11',
+  },
+  {
+    // 先 resolve 再 filter：resolve('') = cwd，空参数变成把整个项目根当语料目录
+    name: 'M13 空 text-dir 变成项目根目录',
+    file: CORPUS,
+    from: `    .filter(Boolean)
+    .map((s) => resolve(s))`,
+    to: `    .map((s) => resolve(s))`,
+    expect: '3-12',
+  },
 ]
 
 function runTest() {

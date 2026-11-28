@@ -15,6 +15,10 @@ import { PaperPlanner, makePaperOrder, PART_ORDER_STRIDE } from '../packages/cor
 import { applyQuestions } from '../packages/core/src/ingest/apply.js'
 import { applyUnifiedPlan, type UnifiedPlan } from '../packages/core/src/ingest/unified.js'
 import { PaperRepository } from '../packages/core/src/repositories/paper-repo.js'
+import {
+  QuestionRepository,
+  QuestionRevisionRepository,
+} from '../packages/core/src/repositories/question-repo.js'
 import type { DB } from '../packages/core/src/db/connection.js'
 import type { ExtractedQuestion } from '../packages/core/src/ingest/extract.js'
 
@@ -325,6 +329,90 @@ assert(
   makePaperOrder(1, 1) > makePaperOrder(0, 9999),
   '6-4 第 1 大题的第 1 题 排在 第 0 大题的第 9999 题之后（分段正确）',
   { a: makePaperOrder(1, 1), b: makePaperOrder(0, 9999) },
+)
+
+// ===========================================================================
+console.log('\n[R61-P3] §7 PaperRepository.attachQuestions（人工挂卷 / 退卷）')
+// ===========================================================================
+// 这段守的是「挂卷这一步必须可追溯」：attach 走 QuestionRepository.update，
+// 才会留 revision 快照；原先 routes.ts 里的内联 UPDATE 不留，导致
+// `GET /api/questions/:id/revisions` 看不到挂卷、rollback 也滚不回来。
+const attachPaper = paperRepo.create({ title: '人工挂卷测试卷', kind: 'manual', confirmed: true })
+const part1 = paperRepo.createPart({ paperId: attachPaper.paper_id, title: '一、选择题', sortOrder: 0 })
+const part2 = paperRepo.createPart({ paperId: attachPaper.paper_id, title: '二、解答题', sortOrder: 1 })
+const qRepo = new QuestionRepository(db)
+const revRepo = new QuestionRevisionRepository(db)
+const looseIds = Array.from(
+  { length: 5 },
+  (_v, i) => qRepo.create({ type: 'short', content: `人工挂卷第 ${i + 1} 题的题干内容足够长以通过校验` }).question_id,
+)
+
+const revBefore = revRepo.countByQuestion(looseIds[0]!)
+const a1 = paperRepo.attachQuestions(attachPaper.paper_id, part1.part_id, looseIds.slice(0, 3))
+assert(a1.attached === 3 && a1.missing.length === 0, '7-1 第一批 3 道挂上', a1)
+const a2 = paperRepo.attachQuestions(attachPaper.paper_id, part2.part_id, looseIds.slice(3))
+assert(a2.attached === 2 && a2.missing.length === 0, '7-2 第二批 2 道挂上（不同大题）', a2)
+
+const orders = (
+  db
+    .prepare('SELECT paper_order FROM question WHERE paper_id = ? ORDER BY paper_order')
+    .all(attachPaper.paper_id) as Array<{ paper_order: number }>
+).map((r) => r.paper_order)
+assert(
+  JSON.stringify(orders) === JSON.stringify([1, 2, 3, 4, 5]),
+  '7-3 paper_order 全卷连续 1..5（两批接续、跨大题不重置、无重复无跳号）',
+  orders,
+)
+
+// 挂卷 +1 条 revision（内联 UPDATE 的旧实现这里是 +0）
+assert(
+  revRepo.countByQuestion(looseIds[0]!) === revBefore + 1,
+  '7-4 挂卷留下 revision 快照（+1）',
+  { before: revBefore, after: revRepo.countByQuestion(looseIds[0]!) },
+)
+
+// missing 里的 id 不能中断整批：前面一道有效题照样挂上
+const a3 = paperRepo.attachQuestions(attachPaper.paper_id, part1.part_id, ['q-not-exist-xxx', looseIds[0]!])
+assert(a3.attached === 1 && a3.missing.join(',') === 'q-not-exist-xxx', '7-5 不存在的 id 进 missing 且不中断整批', a3)
+
+const detachRes = paperRepo.attachQuestions(attachPaper.paper_id, '', looseIds, { detach: true })
+assert(detachRes.attached === 5 && detachRes.missing.length === 0, '7-6 退卷 5 道全成功', detachRes)
+const cleared = db
+  .prepare(
+    `SELECT COUNT(*) AS n FROM question
+      WHERE question_id IN (${looseIds.map(() => '?').join(',')})
+        AND paper_id = '' AND paper_part_id = '' AND paper_no = '' AND paper_order = 0`,
+  )
+  .get(...looseIds) as { n: number }
+assert(cleared.n === 5, '7-7 退卷把四列全清（paper_id/part_id/no 空串、order 0）', cleared.n)
+
+// 7-8 回滚撤销挂卷：挂卷产生的那条 revision 存的是「挂卷前」快照，
+// 回滚到它应当把题退回散题池（rollback 原先不套用 paper 四列，撤不回来）
+const rbId = qRepo.create({ type: 'short', content: '回滚撤销挂卷验证用的题干内容足够长以通过校验' }).question_id
+paperRepo.attachQuestions(attachPaper.paper_id, part1.part_id, [rbId])
+const preAttachRev = qRepo.listRevisions(rbId)[0]! // 最新一条 = 挂卷前的快照
+const rb = qRepo.rollback(rbId, preAttachRev.revision_id)!
+assert(
+  rb.paper_id === '' && rb.paper_part_id === '' && rb.paper_no === '' && rb.paper_order === 0,
+  '7-8 回滚到挂卷前的快照 → 题退回散题池（四列全清）',
+  { paper_id: rb.paper_id, paper_part_id: rb.paper_part_id, paper_no: rb.paper_no, paper_order: rb.paper_order },
+)
+
+// 7-9 老快照（v24 之前没有 paper 四列）回滚**不能**把题踢出卷。
+// 这条才是条件式展开真正的护栏：改成无条件展开，undefined 会被落库成 ''
+// （paper_order 归 0），等于「回滚一次内容编辑就把题移出卷」。
+const legacyId = qRepo.create({ type: 'short', content: '老快照不清卷验证用的题干内容足够长以通过校验' }).question_id
+paperRepo.attachQuestions(attachPaper.paper_id, part1.part_id, [legacyId])
+const legacySnap: Record<string, unknown> = { ...qRepo.findById(legacyId)! }
+for (const k of ['paper_id', 'paper_part_id', 'paper_no', 'paper_order']) delete legacySnap[k]
+db.prepare(
+  'INSERT INTO question_revision (revision_id, question_id, snapshot, change_note, create_time) VALUES (?, ?, ?, ?, ?)',
+).run('qrev_legacy_no_paper_keys', legacyId, JSON.stringify(legacySnap), 'v23 老快照（无卷归属四列）', new Date().toISOString())
+const kept = qRepo.rollback(legacyId, 'qrev_legacy_no_paper_keys')!
+assert(
+  kept.paper_id === attachPaper.paper_id && kept.paper_part_id === part1.part_id && kept.paper_order === 1,
+  '7-9 回滚到 v24 前的老快照（无 paper 四键）→ 题仍在卷里，不被踢出',
+  { paper_id: kept.paper_id, paper_part_id: kept.paper_part_id, paper_order: kept.paper_order },
 )
 
 closeDatabase()

@@ -109,6 +109,14 @@ const CASES = [
     to: '        if (false) {',
     expect: '1-6',
   },
+  {
+    // 整页位图产出 0 张图又变回静默成功：流水线一路绿灯，用户以为教材没图
+    name: 'M13 静默页不报',
+    file: FIG,
+    from: '  if (!silent.length) return []',
+    to: '  if (true) return [] // MUTANT',
+    expect: '8-1',
+  },
 ]
 
 function runTest() {

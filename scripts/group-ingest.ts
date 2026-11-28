@@ -49,6 +49,8 @@ interface Args {
   plan: string
   groups: string[]
   limit?: number
+  /** 只抽前 N 块（试点用，慢端点上快速走通整条链路）；不传 = 全量 */
+  maxSegments?: number
   apply: boolean
   force: boolean
   /** 跳过「先拿不可靠文本层抽一轮」，直接视觉。乱码卷能省一两分钟一轮的浪费 */
@@ -67,6 +69,8 @@ interface Args {
   layoutConcurrency: number
   /** 抽配图并挂回题干。依赖结构层（图要靠题号/页码归位），默认关 */
   figures: boolean
+  /** 整页位图页启用位图子图检测（教材类 PDF）；矢量卷不需要 */
+  rasterFigures: boolean
   /** 配图落盘目录（server 静态托管的就是它） */
   assetsDir: string
 }
@@ -80,8 +84,8 @@ function parseArgs(argv: string[]): Args {
   if (!plan) {
     console.error(
       '用法：--plan plan.json --group g15[,g16] [--limit N] [--apply] [--force] [--force-vision] ' +
-        '[--no-dedup] [--no-link] [--link-scope 标题] [--link-overwrite] [--link-min-confidence 0.4] ' +
-        '[--no-backfill] [--layout] [--layout-concurrency 2] [--figures] [--assets 目录] [--db 路径]',
+        '[--max-segments N] [--no-dedup] [--no-link] [--link-scope 标题] [--link-overwrite] [--link-min-confidence 0.4] ' +
+        '[--no-backfill] [--layout] [--layout-concurrency 2] [--figures] [--raster-figures] [--assets 目录] [--db 路径]',
     )
     process.exit(2)
   }
@@ -94,6 +98,7 @@ function parseArgs(argv: string[]): Args {
     plan,
     groups,
     ...(get('limit') ? { limit: Number(get('limit')) } : {}),
+    ...(get('max-segments') ? { maxSegments: Number(get('max-segments')) } : {}),
     apply: argv.includes('--apply'),
     force: argv.includes('--force'),
     forceVision: argv.includes('--force-vision'),
@@ -107,6 +112,7 @@ function parseArgs(argv: string[]): Args {
     layout: argv.includes('--layout'),
     layoutConcurrency: Number(get('layout-concurrency') ?? 2),
     figures: argv.includes('--figures'),
+    rasterFigures: argv.includes('--raster-figures'),
     assetsDir: get('assets') ?? join(process.cwd(), 'apps', 'server', 'data', 'assets'),
   }
 }
@@ -117,6 +123,7 @@ interface BuildOptions {
   layout: boolean
   layoutConcurrency: number
   figures: boolean
+  rasterFigures: boolean
   assetsDir: string
 }
 
@@ -235,7 +242,7 @@ async function buildSegments(
         if (opts.figures) {
           const t0 = Date.now()
           try {
-            const fig = await extractFigures(file.path)
+            const fig = await extractFigures(file.path, { rasterRegions: opts.rasterFigures })
             const att = await attachFigures(asm.questions, fig.regions, { assetsDir: opts.assetsDir })
             figureProblems.push(...fig.problems, ...att.problems)
             for (const [k, v] of collectFiguresByQuestion(asm.questions)) {
@@ -299,7 +306,7 @@ function report(res: ExtractResult): void {
   const pending = res.questions.filter((q) => q.needs_review).length
   console.log(
     `  抽题：${res.questions.length} 题 / 带答案 ${withAnswer} / 待复核 ${pending} / 丢弃 ${res.stats.dropped} / ` +
-      `跨块重复 ${res.stats.duplicates_removed}`,
+      `跨块重复 ${res.stats.duplicates_removed}${res.stats.failed_blocks ? ` / ✗ 失败块 ${res.stats.failed_blocks}` : ''}`,
   )
   for (const q of res.questions) {
     const ans = q.answer.trim() ? `答案 ${q.answer.trim().length} 字` : '无答案'
@@ -340,11 +347,14 @@ function reportBind(b: BindResult, res: ExtractResult): void {
  * 每段都含完整解答，4 段就可能把输出预算撑爆（R30：Unterminated string at 6962）。
  * 按总字数估：约 2500 字一次，最多 3 题。
  */
-async function extractStage(built: Built): Promise<ExtractResult> {
-  const perQuestion = built.questionSegs.every((s) => s.questionNo)
-  const total = built.questionSegs.reduce((n, s) => n + s.text.length, 0)
+async function extractStage(built: Built, maxSegments?: number): Promise<ExtractResult> {
+  // 试点开关：只抽前 N 块，用来在慢端点上快速走通「抽题 → 回填 → 落库」整条链路。
+  // 正式导入不传（全量）。组身份仍按文件 hash 算，所以试点与全量重跑要用 --force。
+  const segs = maxSegments && maxSegments > 0 ? built.questionSegs.slice(0, maxSegments) : built.questionSegs
+  const perQuestion = segs.length > 0 && segs.every((s) => s.questionNo)
+  const total = segs.reduce((n, s) => n + s.text.length, 0)
   const batchSize = perQuestion ? Math.min(3, Math.max(1, Math.round(total / 2500))) : 1
-  return extractQuestions(built.questionSegs, { batchSize })
+  return extractQuestions(segs, { batchSize })
 }
 
 /** 阶段 2：题目清单 + 答案册 → 按题号回填。 */
@@ -373,6 +383,7 @@ async function main(): Promise<void> {
     layout: args.layout,
     layoutConcurrency: args.layoutConcurrency,
     figures: args.figures,
+    rasterFigures: args.rasterFigures,
     assetsDir: args.assetsDir,
   }
 
@@ -411,9 +422,15 @@ async function main(): Promise<void> {
         continue
       }
 
-      console.log(`\n  阶段 1 抽题（${built.questionSegs.length} 块，只送试题）`)
+      const stageSegs = args.maxSegments
+        ? Math.min(args.maxSegments, built.questionSegs.length)
+        : built.questionSegs.length
+      console.log(
+        `\n  阶段 1 抽题（${stageSegs}/${built.questionSegs.length} 块，只送试题）` +
+          (args.maxSegments ? '（--max-segments 试点）' : ''),
+      )
       let t = Date.now()
-      let res = await extractStage(built)
+      let res = await extractStage(built, args.maxSegments)
       console.log(`  ${((Date.now() - t) / 1000).toFixed(1)}s`)
       report(res)
 
@@ -432,7 +449,7 @@ async function main(): Promise<void> {
           console.log('  → 换视觉重解析本组（ocr=force ocr-engine=vision）…')
           built = await buildSegments(plan, group, { ...buildOpts, forceVision: true })
           t = Date.now()
-          res = await extractStage(built)
+          res = await extractStage(built, args.maxSegments)
           console.log(`  ${((Date.now() - t) / 1000).toFixed(1)}s`)
           report(res)
         }
@@ -466,6 +483,16 @@ async function main(): Promise<void> {
         for (const p of rep.problems.slice(0, 5)) console.log(`    ⚠ ${p}`)
       }
       for (const p of built.figureProblems.slice(0, 5)) console.log(`    ⚠ 配图：${p}`)
+
+      // 有块抽题失败 = 这批题不完整。仍写入已抽出的部分（总比一题没有强），
+      // 但统计行会显得「一切正常」，只有这一行 + 退出码能提醒补跑。
+      if (res.stats.failed_blocks > 0) {
+        console.error(
+          `  ✗ 有 ${res.stats.failed_blocks} 块抽题失败，本组题目不完整；已抽出的题照常写入，` +
+            '请补跑本组（--force）后再核对',
+        )
+        process.exitCode = 1
+      }
 
       totals.groups++
       totals.questions += res.questions.length

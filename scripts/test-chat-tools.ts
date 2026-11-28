@@ -10,23 +10,41 @@
 //   [C] root_id 落空误报「知识图谱为空」：库里有 994 个节点，模型却以为空了而停止下钻
 //   [D] knowledge_type 写 method/concept/theorem 被拒，报错不给替代建议
 import { createToolCatalog } from '../packages/shared/src/agent/catalog.js'
+import type { ToolDef } from '../packages/shared/src/agent/types.js'
+import type { Api } from '../packages/shared/src/agent/api.js'
 import { suggestKnowledgeType, knowledgeTypeHint, KNOWLEDGE_TYPES, KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
 import { ChatService } from '../packages/core/src/services/chat-service.js'
 import { openDatabase } from '../packages/core/src/db/connection.js'
 
 let pass = 0
 let failed = 0
-const check = (ok, msg, detail = '') => {
+const check = (ok: boolean, msg: string, detail = '') => {
   if (ok) { pass++; console.log(`✅ ${msg}${detail ? '  -> ' + detail : ''}`) }
   else { failed++; console.log(`❌ ${msg}${detail ? '  -> ' + detail : ''}`) }
 }
 
+// handler 的返回值是 unknown（工具面前后端共用同一份定义），取值一律走收窄：拿不到就给空串，
+// 让失败信息是「期望的文案不在」而不是「Cannot read property of undefined」。
+const str = (v: unknown): string => (typeof v === 'string' ? v : '')
+
+/** 取工具：目录装配坏了就该立刻停，别让后续断言在 undefined 上崩出天书。 */
+function pick(tools: ToolDef[], name: string): ToolDef {
+  const t = tools.find((x) => x.name === name)
+  if (!t) {
+    check(false, `[0] 工具目录里没有 ${name}（目录装配坏了，后续断言全部无意义）`)
+    process.exit(1)
+  }
+  return t
+}
+
 // 伪造 api：记录调用，供断言
-const calls = []
+const calls: Array<{ name: string; arg: Record<string, unknown> }> = []
+// 动态代理无法静态满足 Api 的 70 个方法，此处的断言是刻意的：运行时行为由下面的 get 陷阱决定，
+// 断言只影响类型检查，不改任何被测代码。
 const api = new Proxy(
   {},
   {
-    get: (_t, name) => (arg) => {
+    get: (_t, name) => (arg: Record<string, unknown>) => {
       calls.push({ name: String(name), arg })
       if (String(name) === 'knowledgeOutline') {
         // 模拟：给了 root_id 就返回空 roots；没给就返回真实根
@@ -47,14 +65,15 @@ const api = new Proxy(
       return Promise.resolve({ ok: true })
     },
   },
-)
+) as unknown as Api
 
 const { tools } = createToolCatalog(api)
-const byName = new Map(tools.map((t) => [t.name, t]))
 
 console.log('\n[A] 逐动作必填写进 action.description')
-const q = byName.get('akg_question')
-const actionDesc = q.inputSchema.properties.action.description
+const q = pick(tools, 'akg_question')
+// inputSchema.properties 是动态结构（工具定义前后端共用一份），本文件只关心 action 的 description，
+// 就按这一处需要收窄
+const actionDesc = str((q.inputSchema.properties as Record<string, { description?: unknown }>).action?.description)
 check(actionDesc.includes('各动作的必填参数'), '[A1] action 描述里带「逐动作必填」说明')
 check(/similar→[^；]*content/.test(actionDesc), '[A2] similar 的必填 content 可见', actionDesc.match(/similar→[^；]*/)?.[0])
 check(/detail→[^；]*question_id/.test(actionDesc), '[A3] detail 的必填 question_id 可见', actionDesc.match(/detail→[^；]*/)?.[0])
@@ -62,10 +81,10 @@ check(actionDesc.includes('(无)'), '[A4] 无必填的动作标成 (无)（不�
 
 console.log('\n[B] query → content 别名兜底')
 {
-  let err = null
+  let err: Error | null = null
   try {
     await q.handler({ action: 'similar', query: '求极限' })
-  } catch (e) { err = e }
+  } catch (e) { err = e as Error }
   check(err === null, '[B1] similar 传 query 不再被拒（自动当 content）', err ? String(err.message) : '')
   const call = calls.filter((c) => c.name === 'similarQuestions').pop()
   check(call?.arg?.content === '求极限', '[B2] query 的值确实传到了 content', JSON.stringify(call?.arg ?? {}))
@@ -80,15 +99,15 @@ console.log('\n[B] query → content 别名兜底')
 {
   // 两个都没给：仍要报错，且点明字段
   let msg = ''
-  try { await q.handler({ action: 'similar' }) } catch (e) { msg = String(e.message) }
+  try { await q.handler({ action: 'similar' }) } catch (e) { msg = String((e as Error).message) }
   check(msg.includes('content'), '[B4] 两个都没给时仍报错并点明 content', msg)
 }
 
 console.log('\n[C] root_id 落空：区分「库空」与「id 不存在」')
-const tree = byName.get('akg_knowledge_query')
+const tree = pick(tools, 'akg_knowledge_query')
 {
   calls.length = 0
-  const text = await tree.handler({ action: 'tree', root_id: '__math__', filter: '积分', depth: 3 })
+  const text = str(await tree.handler({ action: 'tree', root_id: '__math__', filter: '积分', depth: 3 }))
   check(!/知识图谱为空/.test(text), '[C1] 不再误报「知识图谱为空」', text.split('\n')[0])
   check(/不存在/.test(text) && /994/.test(text), '[C2] 明说 root_id 不存在且库里有 994 个节点')
   check(/数学=kn_1057de1cb65242f4/.test(text), '[C3] 回给可用根节点（含 id）', text.match(/可用根节点：[^\n]*/)?.[0]?.slice(0, 90))
@@ -97,17 +116,18 @@ const tree = byName.get('akg_knowledge_query')
 }
 {
   // 不给 root_id 且库真的空 → 保留「空」文案
-  const emptyApi = new Proxy({}, { get: () => () => Promise.resolve({ roots: [], total_nodes: 0, returned_nodes: 0, depth_limit: 2, children_limit: 20, filter: null }) })
-  const et = createToolCatalog(emptyApi).tools.find((t) => t.name === 'akg_knowledge_query')
-  const text = await et.handler({ action: 'tree' })
+  // 动态代理无法静态满足 Api 的 70 个方法，断言是刻意的（同上方 api）
+  const emptyApi = new Proxy({}, { get: () => () => Promise.resolve({ roots: [], total_nodes: 0, returned_nodes: 0, depth_limit: 2, children_limit: 20, filter: null }) }) as unknown as Api
+  const et = pick(createToolCatalog(emptyApi).tools, 'akg_knowledge_query')
+  const text = str(await et.handler({ action: 'tree' }))
   check(/知识图谱为空/.test(text), '[C6] 真的是空库时仍说「为空」', text)
 }
 {
   // root_id 有效时不打第二次
   calls.length = 0
-  const okApi = new Proxy({}, { get: () => (arg) => Promise.resolve(arg?.rootId ? { roots: [{ id: arg.rootId, title: '数学', child_count: 2 }], total_nodes: 994, returned_nodes: 1, depth_limit: 2, children_limit: 20, filter: null } : {}) })
-  const ot = createToolCatalog(okApi).tools.find((t) => t.name === 'akg_knowledge_query')
-  const text = await ot.handler({ action: 'tree', root_id: 'kn_1057de1cb65242f4' })
+  const okApi = new Proxy({}, { get: () => (arg: Record<string, unknown>) => Promise.resolve(arg?.rootId ? { roots: [{ id: arg.rootId, title: '数学', child_count: 2 }], total_nodes: 994, returned_nodes: 1, depth_limit: 2, children_limit: 20, filter: null } : {}) }) as unknown as Api
+  const ot = pick(createToolCatalog(okApi).tools, 'akg_knowledge_query')
+  const text = str(await ot.handler({ action: 'tree', root_id: 'kn_1057de1cb65242f4' }))
   check(/数学/.test(text) && calls.length === 0, '[C7] root_id 有效时不多打接口（零额外成本）', String(calls.length))
 }
 
@@ -157,7 +177,8 @@ console.log('\n[E] 锚点 id 注入（防编造）')
   if (!anchor) {
     check(false, '[E0] 找不到可用于测试的锚点（需要一个有父节点的知识点）')
   } else {
-    const api = new Proxy({}, { get: () => () => ({}) })
+    // 动态代理无法静态满足 Api 的 70 个方法，断言是刻意的（同上方 api）
+    const api = new Proxy({}, { get: () => () => ({}) }) as unknown as Api
     const svc = new ChatService(db, { api })
     const session = svc.createSession({ anchor_id: anchor.knowledge_id })
     const prompt = await (svc as unknown as {

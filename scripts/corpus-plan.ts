@@ -2,7 +2,14 @@
 //
 // 用法：
 //   node node_modules/tsx/dist/cli.mjs scripts/corpus-plan.ts \
-//     --dir "D:/path/真题" [--out plan.json] [--max-files 400] [--no-plan]
+//     --dir "D:/path/真题" [--text-dir "scripts/output/xxx-text"] [--out plan.json] \
+//     [--max-files 400] [--skip-pdf] [--no-plan]
+//
+// `--text-dir` 挂 Office 转写产物目录（由 scripts/ocr/extract_office.py 生成），
+// 让 docx/pptx 也能进全局视图；不传就只看 PDF，其它格式会被静默漏掉。
+//
+// `--skip-pdf` 只编目 md/txt，跳过原 PDF。视觉清洗链路（R59）产出 `.clean.md` 后
+// 必须加它，否则编目会回头读那份脏文本层，甚至整本被判成扫描件。
 //
 // `--no-plan` 只编目（读文本层，不调模型），用来先看清「这批文件长什么样」。
 // 默认会再花一次模型调用，把文件分成「卷组」：哪份是题、哪份是答案、哪几份是同一场考试。
@@ -12,13 +19,17 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
-import { catalogCorpus, executableGroups, planCorpus, type CorpusPlan } from '../packages/core/src/ingest/corpus.js'
+import { catalogCorpus, executableGroups, parseTextDirs, planCorpus, type CorpusPlan } from '../packages/core/src/ingest/corpus.js'
 
 interface Args {
   dir: string
   out: string
   maxFiles?: number
   noPlan: boolean
+  /** Office 转写产物目录，逗号分隔可传多个 */
+  textDirs: string[]
+  /** 只编目 md/txt，跳过原 PDF（视觉清洗产物的下游入口） */
+  skipPdf: boolean
 }
 
 function parseArgs(argv: string[]): Args {
@@ -28,7 +39,7 @@ function parseArgs(argv: string[]): Args {
   }
   const dir = get('dir')
   if (!dir) {
-    console.error('用法：--dir <语料目录> [--out plan.json] [--max-files N] [--no-plan]')
+    console.error('用法：--dir <语料目录> [--text-dir <转写产物目录>] [--out plan.json] [--max-files N] [--skip-pdf] [--no-plan]')
     process.exit(2)
   }
   return {
@@ -36,6 +47,9 @@ function parseArgs(argv: string[]): Args {
     out: resolve(get('out') ?? join(process.cwd(), 'scripts/output/corpus-plan.json')),
     ...(get('max-files') ? { maxFiles: Number(get('max-files')) } : {}),
     noPlan: argv.includes('--no-plan'),
+    // 用 parseTextDirs：空参数不能变成「把项目根目录当转写目录」（resolve('') = cwd）
+    textDirs: parseTextDirs(get('text-dir')),
+    skipPdf: argv.includes('--skip-pdf'),
   }
 }
 
@@ -51,9 +65,13 @@ function printCatalog(files: CorpusPlan['files']): void {
   for (const f of files) {
     const h = f.hints
     const tag = [h.edition, h.track, h.round, h.role].filter(Boolean).join('/') || '-'
+    const marks = [
+      f.duplicate_of ? `重复=${f.duplicate_of}` : '',
+      f.source_kind && f.source_kind !== 'pdf' ? f.source_kind : '',
+    ].filter(Boolean).join(' ')
     console.log(
       `  ${f.id.padStart(3)} ${LAYER_LABEL[f.layer] ?? f.layer} ${String(f.pages).padStart(3)}页 ` +
-        `${String(f.chars).padStart(6)}字  ${tag.padEnd(28)} ${f.rel.replace(/\\/g, '/')}`,
+        `${String(f.chars).padStart(6)}字  ${tag.padEnd(28)} ${marks.padEnd(12)} ${f.rel.replace(/\\/g, '/')}`,
     )
     if (f.error) console.log(`      └ ${f.error}`)
   }
@@ -99,6 +117,8 @@ async function main(): Promise<void> {
   const t0 = Date.now()
   const files = await catalogCorpus(args.dir, {
     ...(args.maxFiles ? { maxFiles: args.maxFiles } : {}),
+    ...(args.textDirs.length ? { extraDirs: args.textDirs } : {}),
+    ...(args.skipPdf ? { skipPdf: true } : {}),
     onFile: (f, i, total) => {
       if (i % 10 === 0 || i === total) process.stdout.write(`  ${i}/${total}\r`)
     },

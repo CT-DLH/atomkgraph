@@ -25,7 +25,7 @@ import { createApi } from '../packages/shared/src/agent/api.js'
 process.loadEnvFile(join(process.cwd(), '.env'))
 
 let pass = 0, failed = 0
-const check = (ok, msg, detail = '') => {
+const check = (ok: boolean, msg: string, detail = '') => {
   if (ok) { pass++; console.log(`✅ ${msg}${detail ? '  -> ' + detail : ''}`) }
   else { failed++; console.log(`❌ ${msg}${detail ? '  -> ' + detail : ''}`) }
 }
@@ -38,9 +38,10 @@ const DOC = `<!DOCTYPE html>
 const GOOD = DOC.replace('</body>', `${'<!--' + 'x'.repeat(500) + '-->'}</body>`)
 
 console.log('[A] extractStandaloneHtml 判据（只认完整自包含文档）')
-check(extractStandaloneHtml(GOOD)?.html.startsWith('<!DOCTYPE html>'), '[A1] 完整文档被认出')
-check(extractStandaloneHtml('```html\n' + GOOD + '\n```')?.html.startsWith('<!DOCTYPE'), '[A2] 围栏形态被剥掉')
-check(extractStandaloneHtml('好的，这是演示：\n' + GOOD + '\n希望有帮助。')?.html.endsWith('</html>'), '[A3] 前后夹带文字能切出文档')
+// 没切出文档（undefined）即视为不通过，所以统一 ?? false
+check(extractStandaloneHtml(GOOD)?.html.startsWith('<!DOCTYPE html>') ?? false, '[A1] 完整文档被认出')
+check(extractStandaloneHtml('```html\n' + GOOD + '\n```')?.html.startsWith('<!DOCTYPE') ?? false, '[A2] 围栏形态被剥掉')
+check(extractStandaloneHtml('好的，这是演示：\n' + GOOD + '\n希望有帮助。')?.html.endsWith('</html>') ?? false, '[A3] 前后夹带文字能切出文档')
 check(extractStandaloneHtml('<div>只有一小段</div>') === null, '[A4] 片段不认（避免造假可视化）')
 check(extractStandaloneHtml(GOOD.replace(/<script[\s\S]*?<\/script>/, '').replace(/<button[^>]*>[^<]*<\/button>/, '').replace(/<canvas[^>]*><\/canvas>/, '')) === null, '[A5] 无交互不认')
 check(extractStandaloneHtml(GOOD.replace('<title>示例</title>', '<title>示例</title><script src="https://cdn.x/y.js"></script>')) === null, '[A6] 有外链不认（CSP 会挡掉）')

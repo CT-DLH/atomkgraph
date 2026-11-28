@@ -86,7 +86,11 @@ function describe(p: RepairPlanItem): string {
   if (p.kind === 'rename') {
     return `rename  ${p.id}${p.title ? ` → 「${p.title}」` : ' → 标题待定'}`
   }
-  return `reparent ${p.id} → ${p.toParentId ?? '（根级）'}`
+  if (p.kind === 'reparent') return `reparent ${p.id} → ${p.toParentId ?? '（根级）'}`
+  if (p.kind === 'collapse') {
+    return `collapse ${p.containerId} → 子上提为 ${p.childId}  [${p.contentPolicy ?? 'keep'}]`
+  }
+  return `rewrite ${p.id}（${p.content.length} 字）${p.title ? ` → 「${p.title}」` : ''}`
 }
 
 /** rename 类的计划项（含 from/reason）。 */
@@ -244,9 +248,30 @@ async function main(): Promise<void> {
           return { kind: 'rename', id: p.id, title: t }
         }
         if (p.kind === 'merge') {
-          return { kind: 'merge', keepId: p.keepId, absorbIds: p.absorbIds, contentPolicy: p.contentPolicy }
+          return {
+            kind: 'merge',
+            keepId: p.keepId,
+            absorbIds: p.absorbIds,
+            contentPolicy: p.contentPolicy,
+            replacementContent: p.replacementContent,
+          }
         }
-        return { kind: 'reparent', id: p.id, toParentId: p.toParentId }
+        if (p.kind === 'collapse') {
+          return {
+            kind: 'collapse',
+            containerId: p.containerId,
+            childId: p.childId,
+            contentPolicy: p.contentPolicy,
+          }
+        }
+        if (p.kind === 'reparent') return { kind: 'reparent', id: p.id, toParentId: p.toParentId }
+        return {
+          kind: 'rewrite',
+          id: p.id,
+          content: p.content,
+          title: p.title,
+          expectContentHash: p.expectContentHash,
+        }
       })
 
       const r = svc.run(proposals, { dryRun: dry, note: 'kg-repair apply' })

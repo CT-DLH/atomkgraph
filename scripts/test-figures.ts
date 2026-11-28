@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import {
   attachFigures,
   collectFiguresByQuestion,
+  figureDiagnosticsProblems,
   figureUrlsIn,
   questionNoFromAnchor,
   repairExtractedFigures,
@@ -247,6 +248,21 @@ function caseRepairIdempotent(): void {
   eq('7-17 重跑后仍只有一张图', figureUrlsIn(q.content).length, 1)
 }
 
+/** 整页位图页产出 0 张图时，必须报出来（过去是完全静默的成功）。 */
+function caseDiagnostics(): void {
+  // 变异：figureDiagnosticsProblems 恒返回 [] → 8-1 红
+  const p = figureDiagnosticsProblems({ silent_pages: [14, 15, 18] }, false)
+  eq('8-1 静默页要报出来', p.length, 1)
+  assert(p[0]!.includes('14, 15, 18'), '8-2 点名是哪几页')
+  assert(p[0]!.includes('rasterRegions'), '8-3 要告诉用户怎么才能拿到图')
+  eq('8-4 没有诊断不误报', figureDiagnosticsProblems(undefined, false).length, 0)
+  eq('8-5 空列表不误报', figureDiagnosticsProblems({ silent_pages: [] }, true).length, 0)
+  assert(
+    figureDiagnosticsProblems({ silent_pages: [60] }, true)[0]!.includes('本来就没有插图'),
+    '8-6 已开 raster 时换一种说法',
+  )
+}
+
 async function main(): Promise<void> {
   caseAnchorNo()
   await caseByNo()
@@ -260,6 +276,7 @@ async function main(): Promise<void> {
   caseRepairKept()
   caseRepairUnmapped()
   caseRepairIdempotent()
+  caseDiagnostics()
   console.log('✅ 配图测试全部通过')
 }
 

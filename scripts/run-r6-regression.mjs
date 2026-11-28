@@ -1,63 +1,143 @@
-// R61 回归运行器：顺序跑关键测试脚本（各自 :memory: 或真库副本，互不干扰）。
+// R6x 回归运行器：**自动发现** + **显式排除** + 逐条超时/耗时。
 //
-// 两类脚本的分工：
-//   `test-*.ts`  —— 单元/集成断言，`npx tsx` 跑（本文件负责）
-//   `verify-*.mjs` —— 需要真实 HTTP 或浏览器的验证，见文件末尾的提示（不在此跑：
-//                    它们依赖 server/Chrome 在跑，进了 CI 会假红）
+// 为什么从「手抄 26 个文件名」改成自动发现：手抄漏过两次——唯一管耗时的
+// `test-perf-budget.ts` 至今不在清单里，R62 的两个新脚本也没进。手工清单的本质问题是
+// 「加了测试要记得改清单」，而记得改的人永远是最后一个知道清单存在的人。
+// 现在规则反过来：文件名命中 test-*/verify-* 就自动进回归，想不跑必须写进 EXCLUDED
+// 并写明理由；EXCLUDED 里指向不存在的文件会直接启动失败（防改名后排除表腐化）。
+//
+// 跑法：
+//   node scripts/run-r6-regression.mjs                   全量
+//   node scripts/run-r6-regression.mjs --only=test-db    只跑名字含该子串的套件（单点调试提速）
 import { spawnSync } from 'node:child_process'
+import { existsSync, readdirSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 
-const tests = [
-  'test-repos.ts',
-  'test-services.ts',
-  'test-quiz.ts',
-  'test-search.ts',
-  'test-import.ts',
-  'test-export.ts',
-  'test-revision.ts',
-  'test-question-link.ts',
-  'test-question-search.ts',
-  'test-draft.ts',
-  'test-mastery.ts',
-  'test-db.ts',
-  'test-graph-engine.ts',
-  'test-tag-vnodes.ts',
-  // R5 阅读计数 / R4 AI 学生评论 / R3 分区层 + 领土
-  'test-read.ts',
-  'test-comment.ts',
-  'test-partition.ts',
-  'test-territory.ts',
-  // R3-b3 语义噪声地形（树布局 + 有机领土）
-  'test-terrain.ts',
-  // R18 字段级操作（标签增删 / 正文局部编辑 / 类型枚举 / 排序锚点）
-  'test-field-ops.ts',
-  // R19 题目概述 + 一题多解（含题干兜底截断）
-  'test-question-ops.ts',
-  // R61 题库视图地基：source 筛选不丢弃 / 失效关联 / 排序 SQL 与 JS 等价
-  'test-question-order.ts',
-  // R61 题目视图查询层（真库副本）：范围语义 / 层级排序 / 游标分页 / facets / 卷
-  'test-question-view.ts',
-  // R61 重挂载服务：目标口径与视图同源 / 四种结局 / 不硬凑 / prune 干跑
-  'test-relink.ts',
-  // R61 录入建卷：PaperPlanner / paper_order 全卷递增 / 幂等 / 降级散题池
-  'test-paper-ingest.ts',
-  // R61-P5 变式题族：source_detail 反填 / 族列表 / 出题去重（练迁移不练记忆）
-  'test-variant.ts',
-]
+const ROOT = join(import.meta.dirname, '..')
+const TSX_CLI = join(ROOT, 'node_modules/tsx/dist/cli.mjs')
+const DEFAULT_TIMEOUT_S = 180
 
-let failed = 0
-for (const t of tests) {
-  const r = spawnSync('npx', ['tsx', `scripts/${t}`], { stdio: 'inherit', shell: true })
-  if (r.status !== 0) {
-    console.error(`\n❌ ${t} 失败（exit ${r.status}）`)
-    failed++
-  }
+// 排除表：每一项都必须写**人话理由**（会打印出来，不是给人看的注释）。
+// 理由全部经 Grep 复核，括号里是文件:行号的证据。
+const EXCLUDED = {
+  // ── 写真库 / 改真实配置 ──
+  'scripts/test-chat-tools.ts':
+    '写主库：L152 openDatabase(AKG_TEST_DB ?? apps/server/data/atomkgraph.db)，会把测试会话和知识写进真库',
+  'scripts/test-chat-viz-landing.ts':
+    '写主库：L62/L117 直接 openDatabase(apps/server/data/atomkgraph.db)，还会 fetch 127.0.0.1:3939',
+  'scripts/verify-r6-migration.ts':
+    '写主库：L4 openDatabase(apps/server/data/atomkgraph.db)，迁移直接打在真库上',
+  'scripts/verify-viz-pipeline.mjs':
+    '写主库：L27 DB_PATH = apps/server/data/atomkgraph.db，会留下 __viz_test__ 残留可视化',
+  'scripts/verify-chat-profiles.ts':
+    '写主库 + 需要浏览器：L21 puppeteer-core、L29-31 找本机 Chrome、L88 AKG_DB_PATH 默认真库',
+
+  // ── 需要浏览器 ──
+  'scripts/verify-graph-gesture.mjs':
+    '需要浏览器：L7 import { chromium } from "playwright"，而 playwright 未在本仓 package.json 声明（依赖机器上碰巧装过）',
+
+  // ── 需要 server 已在跑（连不上会静默降级成假绿） ──
+  'apps/mcp/verify-protocol.mjs': '需要 server 已在跑：L23 API_BASE 默认 http://127.0.0.1:3939',
+  'scripts/test-md-roundtrip.ts':
+    '需要 server 已在跑：L15 API 默认 127.0.0.1:3939，连不上时 try/catch 只打一行警告就跳过「真实库数据」那半段，剩下的构造用例照样 exit 0',
+
+  // ── 零断言探针（永远 exit 0，混进回归就是假绿） ──
+  'scripts/test-explain.ts':
+    '零断言探针 + 真打在线模型：全文只有 console.log，走 ExplainService.generateAndSave 真调 nvidia 模型，凭眼睛看输出',
+  'scripts/test-embed.ts':
+    '零断言探针：全文只有 console.log，产出 scripts/output/embed-report.json；配了 key 就真打 embedding API',
+  'scripts/test-split.ts':
+    '零断言探针 + 需外部入参：process.argv[2] 是待拆解的 md 路径，没有断言，只往 scripts/output 写文件',
+
+  // ── 已知红灯（不是设计如此，是待修） ──
+  'scripts/test-elevation.ts': '已知 1 条断言长期失败（L3 高程引擎），修好后再放回来，否则全量回归永远红',
+  'scripts/test-server.ts':
+    "createApp({ dbPath: ':memory:' })（L10）让 assetsDir 退化成相对路径，FST_STATIC_INVALID_OPTION 直接崩，不是断言失败",
 }
-console.log(failed === 0 ? '\n✅ 全部回归通过' : `\n❌ ${failed} 个测试失败`)
+
+// 默认 180s 是「挂住了」的兜底；实测接近这个量级的单独收紧，免得真挂住时要等 3 分钟。
+const TIMEOUTS = {
+  'scripts/test-visualize.ts': 120, // 实测 46~52s（含真库副本 + 判定调用），留一倍余量
+}
+
+// 自动发现：`scripts/test-*`、`apps/*/test-*`、`apps/*/verify-*.mjs`。
+// 后缀同时认 .ts 和 .mjs——R62 的 test-r62-delete-api.mjs 就是 .mjs，只认 .ts 会继续漏。
+// `scripts/verify-*` 不在其中：它们要真端口 / 真 Chrome，进全量必假红。
+function discover() {
+  const found = []
+  for (const f of readdirSync(join(ROOT, 'scripts'))) {
+    if (/^test-.*\.(ts|mjs)$/.test(f)) found.push(`scripts/${f}`)
+  }
+  for (const app of readdirSync(join(ROOT, 'apps'))) {
+    const dir = join(ROOT, 'apps', app)
+    if (!statSync(dir).isDirectory()) continue
+    for (const f of readdirSync(dir)) {
+      if (/^test-.*\.(ts|mjs)$/.test(f) || /^verify-.*\.mjs$/.test(f)) found.push(`apps/${app}/${f}`)
+    }
+  }
+  return found.sort()
+}
+
+// 守卫：排除表指向不存在的文件 = 有人改了名却没跟排除表，静默漏跑或静默报错都不如直接红。
+for (const [file, reason] of Object.entries(EXCLUDED)) {
+  if (existsSync(join(ROOT, file))) continue
+  console.error(`❌ 陈旧排除项：${file} 不存在，但 EXCLUDED 里还留着它。`)
+  console.error(`   理由原本是：${reason}`)
+  console.error('   请从 EXCLUDED 删掉这一项（或修正文件名）后重跑。')
+  process.exit(1)
+}
+
+const only = process.argv.slice(2).find((a) => a.startsWith('--only='))?.slice('--only='.length) ?? ''
+const discovered = discover()
+const targets = discovered.filter((f) => !EXCLUDED[f] && (!only || f.includes(only)))
+const excludedCount = discovered.filter((f) => EXCLUDED[f]).length
+
+if (targets.length === 0) {
+  // 拼错 --only 时不能静默 exit 0，否则「只跑一个看看」会变成「什么都没跑但通过」。
+  console.error(`❌ 没有可跑的套件（--only=${only || '（空）'}）。已发现 ${discovered.length} 个，排除 ${excludedCount} 个。`)
+  process.exit(1)
+}
+
 console.log(
-  '\nℹ 需要运行中环境的验证脚本（不在此跑，避免 CI 假红）：\n' +
-    '   node scripts/verify-r61-p0.ts            真库副本：source/失效关联/排序一致性\n' +
-    '   node node_modules/tsx/dist/cli.mjs scripts/verify-r61-api.mjs   app.inject：双路径/参数校验/卷 CRUD/重挂\n' +
-    '   node scripts/verify-r61-live.mjs         打真实端口（需 server:3939）\n' +
-    '   node scripts/verify-r61-ui.mjs           真实 Chrome（需 server:3939 + web:5173）',
+  `发现 ${discovered.length} 个套件｜排除 ${excludedCount} 个｜本次实跑 ${targets.length} 个｜单条超时 ${DEFAULT_TIMEOUT_S}s\n`,
 )
-process.exit(failed === 0 ? 0 : 1)
+
+const results = []
+const startedAt = Date.now()
+
+for (const file of targets) {
+  const timeout = (TIMEOUTS[file] ?? DEFAULT_TIMEOUT_S) * 1000
+  const t0 = Date.now()
+  // 用 node + tsx/cli.mjs 而不是 `npx tsx`：省掉 npx 的解析开销，且不经 shell，
+  // 超时能直接杀掉子进程（shell: true 时杀的是 shell，TS 进程可能变孤儿继续占 CPU）。
+  const r = spawnSync(process.execPath, [TSX_CLI, file], { cwd: ROOT, stdio: 'inherit', timeout })
+  const secs = (Date.now() - t0) / 1000
+  const timedOut = r.error?.code === 'ETIMEDOUT' || r.signal === 'SIGTERM'
+  const code = timedOut ? 'TIMEOUT' : (r.status ?? r.error?.code ?? 'ERROR')
+  results.push({ file, secs, code })
+  console.log(timedOut || r.status !== 0 ? `\n✘ ${file}  ${secs.toFixed(1)}s  exit=${code}\n` : `\n✔ ${file}  ${secs.toFixed(1)}s\n`)
+}
+
+const failed = results.filter((r) => r.code !== 0)
+const slowest = [...results].sort((a, b) => b.secs - a.secs).slice(0, 5)
+const totalSecs = (Date.now() - startedAt) / 1000
+
+console.log('── 回归汇总 ────────────────────────────')
+console.log(`发现 ${discovered.length} 个｜排除 ${excludedCount} 个｜实跑 ${results.length} 个`)
+console.log(`通过 ${results.length - failed.length} 个｜失败 ${failed.length} 个${failed.some((f) => f.code === 'TIMEOUT') ? '（含超时）' : ''}`)
+console.log(`总耗时 ${totalSecs.toFixed(1)}s`)
+console.log(`最慢 5 个：${slowest.map((r) => `${r.file} ${r.secs.toFixed(1)}s`).join('，')}`)
+if (failed.length > 0) {
+  console.log('\n失败明细：')
+  for (const f of failed) console.log(`  ✘ ${f.file}  ${f.secs.toFixed(1)}s  exit=${f.code}`)
+}
+// 全量跑时把排除理由打出来，免得「被排除」等于「被遗忘」；单点调试时不必刷屏。
+if (excludedCount > 0 && !only) {
+  console.log(`\n被排除的 ${excludedCount} 个（理由见 EXCLUDED 表）：`)
+  for (const f of discovered) if (EXCLUDED[f]) console.log(`  - ${f}：${EXCLUDED[f]}`)
+  // 不自动发现是故意的：这些要真端口 / 真 Chrome，进全量必假红。
+  const manual = readdirSync(join(ROOT, 'scripts')).filter((f) => /^verify-.*\.(ts|mjs)$/.test(f))
+  console.log(`\nℹ scripts/verify-* 共 ${manual.length} 个不自动发现（依赖真实端口/浏览器），按需手跑。`)
+}
+
+process.exit(failed.length === 0 ? 0 : 1)

@@ -87,6 +87,71 @@ def clamp_box(b, rect):
     return [max(b[0], rect[0]), max(b[1], rect[1]), min(b[2], rect[2]), min(b[3], rect[3])]
 
 
+def raster_region_boxes(page, page_area, dpi, min_area, max_area, gap_pt):
+    """整页位图页：涂白文字层 → 非白连通域 → 合并相邻子框 → 候选图区（pt 坐标）。
+
+    王道这类教材每页是一张整页 JPX 位图，另叠一层可读 OCR 文本，`get_drawings()` 恒为 0，
+    矢量聚簇一条区域都产不出来。但文字层给出了每个文字行的 bbox，把它们涂白后，
+    剩下的非白像素就是「线框 / 箭头 / 示意图」。实测 p60 的「图 2.7 多线程模型」
+    正好是三个并排方框，会被切成三个连通域，所以还要按间距合并成一张图。
+
+    图注（「图 2.7 …」）本身是文字、被涂白，不影响像素检测；但它仍留在 text_lines 里，
+    后续会自然成为 region 的 text_below 锚点 —— 这比按像素猜位置可靠得多。
+    """
+    try:
+        import numpy as np
+        import cv2
+        import pymupdf
+    except Exception as exc:
+        return [], f"缺 numpy/cv2/pymupdf：{exc}"
+
+    try:
+        pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+        gray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+        mask = (gray < 232).astype(np.uint8) * 255
+        sx = pix.width / page.rect.width
+        sy = pix.height / page.rect.height
+        for blk in page.get_text("dict").get("blocks", []):
+            if blk.get("type", 0) != 0:
+                continue
+            for ln in blk.get("lines", []):
+                x0, y0, x1, y1 = ln["bbox"]
+                # 2px 外扩：抗锯齿的字边不涂掉会残留成大片细碎噪点
+                mask[max(0, int(y0 * sy) - 2):int(y1 * sy) + 2,
+                     max(0, int(x0 * sx) - 2):int(x1 * sx) + 2] = 0
+        # 细线会被文字 bbox 切断，轻度膨胀把它们接回来
+        mask = cv2.dilate(mask, np.ones((3, 3), np.uint8), iterations=1)
+        n, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+        comps = []
+        for i in range(1, n):
+            x, y, w, h, area = stats[i]
+            if area < 400 or w < 20 or h < 20:
+                continue
+            if w > pix.width * 0.95 and h < 8:
+                continue  # 页眉横线
+            comps.append([x / sx, y / sy, (x + w) / sx, (y + h) / sy])
+        merged: list[list[float]] = []
+        for c in comps:
+            hit = False
+            for j, b in enumerate(merged):
+                if close(b, c, gap_pt):
+                    merged[j] = union_box(b, c)
+                    hit = True
+                    break
+            if not hit:
+                merged.append(c)
+        out = []
+        for b in merged:
+            ratio = (b[2] - b[0]) * (b[3] - b[1]) / max(1.0, page_area)
+            if min_area <= ratio <= max_area:
+                # items=-1 是「来自位图检测」的标记：图内标注文字（用户级线程、内核空间…）
+                # 会抬高 text_ratio，不能套用区分「公式块 vs 示意图」的那条阈值
+                out.append((b, -1))
+        return out, None
+    except Exception as exc:
+        return [], f"位图区域检测失败：{exc}"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pdf", required=True)
@@ -105,6 +170,13 @@ def main() -> int:
         "实测 70 份卷 93 个区域：18 个 ≈0.00（真图），75 个 0.40–1.00（公式/正文块），中间 0.05–0.40 为空",
     )
     ap.add_argument("--force", action="store_true")
+    ap.add_argument(
+        "--raster-regions",
+        action="store_true",
+        help="整页位图页：涂白文字层后按非白连通域找子图。"
+        "王道教材这类「整页 JPX 位图 + 可读 OCR 文本层」矢量聚簇完全失效，需要这条路。"
+        "默认关：不改变既有 70 份矢量竞赛卷的行为",
+    )
     args = ap.parse_args()
 
     t0 = time.time()
@@ -134,6 +206,15 @@ def main() -> int:
         pw, ph = pr.width, pr.height
         page_area = pw * ph
         rect_t = (pr.x0, pr.y0, pr.x1, pr.y1)
+        # 诊断：0 区域必须能说清「为什么」，不能静默（王道整页位图曾产出 0 区域且无任何提示）
+        diag: dict = {
+            "drawings": 0,
+            "images": 0,
+            "fullpage_raster": 0,
+            "skipped_text_ratio": 0,
+            "raster_boxes": 0,
+            "raster_error": None,
+        }
 
         # ---- 1. 收集候选矩形 ----
         boxes: list[tuple[list[float], int]] = []  # (bbox, 绘图指令数)
@@ -142,6 +223,7 @@ def main() -> int:
         except Exception as exc:
             log(f"page {pno}: get_drawings 失败：{exc}")
             drawings = []
+        diag["drawings"] = len(drawings)
         for d in drawings:
             r = d.get("rect")
             if r is None:
@@ -161,6 +243,7 @@ def main() -> int:
             infos = page.get_image_info()
         except Exception:
             infos = []
+        diag["images"] = len(infos)
         for info in infos:
             bb = info.get("bbox")
             if not bb:
@@ -168,10 +251,25 @@ def main() -> int:
             b = [float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])]
             w, h = b[2] - b[0], b[3] - b[1]
             if w * h > page_area * 0.7:
+                diag["fullpage_raster"] += 1
+                log(f"page {pno}: 整页位图（{int(w)}x{int(h)}pt）被跳过；矢量聚簇不适用")
                 continue
             if w < 30 or h < 30:
                 continue
             boxes.append((b, 1))
+
+        # 整页位图 + 无矢量绘图：改用「涂白文字后的非白连通域」找子图。
+        # 不加开关时不启用，保证既有 70 份矢量竞赛卷的行为逐字不变。
+        if args.raster_regions and diag["fullpage_raster"] > 0 and diag["drawings"] == 0:
+            # 同一张图的多个子框常相隔 40–60pt（实测王道 p60「图 2.7」三个方框间隔 46.5pt），
+            # 而矢量聚簇的 gap 只有 6pt，照搬会把一张图拆成三张。
+            rb, err = raster_region_boxes(
+                page, page_area, min(args.dpi, 150), args.min_area, args.max_area, max(args.gap * 10, 40.0)
+            )
+            diag["raster_boxes"] = len(rb)
+            diag["raster_error"] = err
+            boxes.extend(rb)
+            log(f"page {pno}: 位图子图检测得到 {len(rb)} 个候选区域 err={err}")
 
         # ---- 2. 聚簇（相交或相近的绘图块合成一张图）----
         n = len(boxes)
@@ -201,10 +299,12 @@ def main() -> int:
         regions: list[dict] = []
         for idx, members in enumerate(groups.values(), start=1):
             box = boxes[members[0]][0]
-            items = 0
+            items_raw = 0
             for m in members:
                 box = union_box(box, boxes[m][0])
-                items += boxes[m][1]
+                items_raw += boxes[m][1]
+            from_raster = items_raw < 0
+            items = abs(items_raw)
             box = clamp_box(box, rect_t)
             w, h = box[2] - box[0], box[3] - box[1]
             area_ratio = (w * h) / page_area
@@ -227,15 +327,19 @@ def main() -> int:
             text_ratio = text_area / max(1.0, w * h)
             word_count = len(words)
 
-            if text_ratio > args.max_text_ratio:
+            if text_ratio > args.max_text_ratio and not from_raster:
+                diag["skipped_text_ratio"] += 1
                 log(f"page {pno} region {idx}: 文字占 {text_ratio:.0%}（{word_count} 词）→ 判为公式/正文块，跳过")
                 continue
 
+            # 连通域只框到线条本身，图外的括号/标注贴着边（实测 p60 第三个子框右侧）。
+            # 位图检测到的区域多外扩一倍，把贴边标注一起带进来。
+            pad = args.pad * 2 if from_raster else args.pad
             clip = [
-                max(pr.x0, box[0] - args.pad),
-                max(pr.y0, box[1] - args.pad),
-                min(pr.x1, box[2] + args.pad),
-                min(pr.y1, box[3] + args.pad),
+                max(pr.x0, box[0] - pad),
+                max(pr.y0, box[1] - pad),
+                min(pr.x1, box[2] + pad),
+                min(pr.y1, box[3] + pad),
             ]
             png = os.path.join(args.out_dir, f"p{pno:04d}_r{idx}.png")
             size = (0, 0)
@@ -273,7 +377,7 @@ def main() -> int:
                 {
                     "bbox": [round(v, 1) for v in box],
                     "clip": [round(v, 1) for v in clip],
-                    "kind": "raster" if items <= 1 else "vector",
+                    "kind": "raster" if (from_raster or items <= 1) else "vector",
                     "png": png,
                     "width": size[0],
                     "height": size[1],
@@ -289,13 +393,35 @@ def main() -> int:
 
         # 从上到下排序：与版式块的行顺序一致，便于按顺序对齐
         regions.sort(key=lambda r: (r["bbox"][1], r["bbox"][0]))
-        pages.append({"page": pno, "width": round(pw, 1), "height": round(ph, 1), "regions": regions})
+        diag["regions"] = len(regions)
+        pages.append({
+            "page": pno,
+            "width": round(pw, 1),
+            "height": round(ph, 1),
+            "regions": regions,
+            "diagnostics": diag,
+        })
 
+    # 「有整页位图 + 无矢量绘图 + 产出 0 区域」就是过去那种静默失效，必须点名页号
+    silent = [
+        p["page"]
+        for p in pages
+        if not p["regions"]
+        and p["diagnostics"]["fullpage_raster"] > 0
+        and p["diagnostics"]["drawings"] == 0
+    ]
     out = {
         "engine": f"pymupdf/{getattr(pymupdf, '__version__', '?')}",
         "pdf": args.pdf,
         "total_pages": total,
         "pages": pages,
+        "diagnostics": {
+            "raster_regions_enabled": args.raster_regions,
+            "fullpage_raster_pages": sum(1 for p in pages if p["diagnostics"]["fullpage_raster"] > 0),
+            "silent_pages": silent,
+            "regions_total": sum(len(p["regions"]) for p in pages),
+            "skipped_text_ratio": sum(p["diagnostics"]["skipped_text_ratio"] for p in pages),
+        },
         "ms": int((time.time() - t0) * 1000),
     }
     print(json.dumps(out, ensure_ascii=False))

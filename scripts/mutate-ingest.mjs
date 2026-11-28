@@ -193,7 +193,7 @@ const CASES_R40 = [
     // 已有挂载不跳过 → 每跑一次就往同一题上叠一批 AI 边
     name: 'M38 已有挂载仍重挂',
     file: LINK,
-    from: '    if (q.question_id && !opts.overwrite && repo.findKnowledgeIds(q.question_id).length > 0) {',
+    from: '    if (q.question_id && !opts.overwrite && repo.liveKnowledgeIds(q.question_id).length > 0) {',
     to: '    if (false) { // MUTANT',
     expect: '11-13',
   },
@@ -670,7 +670,7 @@ const CASES_R42 = [
     // 不剥页眉 → 页码行混进题干，查重永远对不上（同一题每次导入文本都不同）
     name: 'M66 不剥页眉',
     file: 'packages/core/src/ingest/exercise-sheet.ts',
-    from: '  return RUNNING_HEADER_RES.some((re) => re.test(line))',
+    from: '  return isRunningHeaderLine(line) || isPageNumberLine(line)',
     to: '  return false // MUTANT',
     expect: '15-4',
   },
@@ -769,16 +769,18 @@ const CASES_R42 = [
     // 兜底边不看「是不是已经有边」→ 同一份计划重跑一次就叠一条
     name: 'M77 兜底边不判已有挂载',
     file: 'packages/core/src/ingest/unified.ts',
-    from: '    if (repo.findKnowledgeIds(p.question_id).length > 0) continue',
+    from: '    if (repo.liveKnowledgeIds(p.question_id).length > 0) continue',
     to: '    if (false) continue // MUTANT',
     expect: '16-10',
   },
   {
     // 掌握度落点退回「按创建时间取第一条」→ 结构化导入的粗边排在前面，永远记在节上
+    // R61 后排序口径搬到 shared/question-order.ts 的 ownerSubquery()（视图与答题落点共用一段正文），
+    // 不再写在 question-repo.ts 里——变异点跟着搬，否则「改了没反应」被误读成测试失效。
     name: 'M78 掌握度落点不看深度',
-    file: 'packages/core/src/repositories/question-repo.ts',
-    from: '          ORDER BY coalesce(depth.d, 0) DESC, qk.create_time',
-    to: '          ORDER BY qk.create_time -- MUTANT',
+    file: 'packages/shared/src/question-order.ts',
+    from: '  ORDER BY COALESCE(depth.d, 0) DESC, qk_o.create_time LIMIT 1)',
+    to: '  ORDER BY qk_o.create_time /* MUTANT */ LIMIT 1)',
     expect: '16-8',
   },
   {
@@ -1933,6 +1935,22 @@ const CASES_R54 = [
     expect: '3-21',
   },
   {
+    // 单块失败不记账：统计行一切正常，实际少了一整块的题
+    name: 'M212 失败块不计数',
+    file: EXTRACT,
+    from: '      failedBlocks++',
+    to: '      void 0',
+    expect: '25-2',
+  },
+  {
+    // 抽题沿用客户端默认 180s：这个端点的抽题调用稳定 110–300s，实测第 4 块连撞两次
+    name: 'M213 抽题超时用默认 180s',
+    file: EXTRACT,
+    from: '            { json: true, maxTokens, temperature: opts.temperature ?? 0, timeoutMs: opts.timeoutMs ?? 300_000 },',
+    to: '            { json: true, maxTokens, temperature: opts.temperature ?? 0 },',
+    expect: '25-5',
+  },
+  {
     // 计数不符不留痕：题号错位在报告里一个字都看不到
     name: 'M211 计数不符不留痕',
     file: EXTRACT,
@@ -1945,6 +1963,74 @@ const CASES_R54 = [
         index: -1,
         kind: 'count_mismatch',`,
     expect: '3-20',
+  },
+  {
+    // 整串 parse 侧车 stdout：MuPDF 的 xref 警告混在 JSON 前面 → 中文 PDF 仍被判成扫描件
+    name: 'M214 侧车 stdout 不做逐行容错',
+    file: 'packages/core/src/ingest/parse.ts',
+    from: '      return JSON.parse(line) as NativeTextOut',
+    to: '      return JSON.parse(stdout) as NativeTextOut // MUTANT',
+    expect: '26-1',
+  },
+  {
+    // 页眉正则写死书名：换一本教材（2027王道操作系统）整条判据失效
+    name: 'M215 页眉又硬编码书名',
+    file: 'packages/core/src/ingest/text-clean.ts',
+    from: '  /^\\s*\\d{0,3}\\s*20\\d{2}\\s*年[^\\n]{0,30}(?:考研|复习指导|教材|讲义|教程|习题|指南)[^\\n]{0,12}\\s*$/,',
+    to: "  /^\\s*\\d{0,3}\\s*20\\d{2}\\s*年\\s*计算机网络.*$/, // MUTANT",
+    expect: '27-3',
+  },
+  {
+    // 只删书眉、不删紧邻的独立页码：页码被 joinHardWraps 粘进正文（「…概述5」）
+    name: 'M216 不删书眉相邻页码',
+    file: 'packages/core/src/ingest/text-clean.ts',
+    from: `    for (const j of [i - 1, i + 1]) {
+      if (j >= 0 && j < lines.length && isPageNumberLine(lines[j]!)) drop.add(j)
+    }`,
+    to: '    // MUTANT: 不删相邻页码',
+    expect: '27-6',
+  },
+  // R63：清洗产物（md）直接导入 —— 一节都认不出来 / 选项被中文枚举切坏
+  {
+    // `、`/`。` 不设「行首或宽间距」门槛：`A、B、C 三站` 变成一组假选项
+    name: 'M217 、分隔符不看位置',
+    file: 'packages/core/src/ingest/exercise-sheet.ts',
+    from: '    if (/[、。]/.test(sep) && !atLineOrWideGap(text, m.index)) continue',
+    to: '    // MUTANT: 不判位置',
+    expect: '17-18',
+  },
+  {
+    // 无描述 alt 也删图注行：`![图 1](…)` 时图注是这张图唯一的说明
+    name: 'M219 无描述 alt 也删图注',
+    file: 'packages/core/src/ingest/text-clean.ts',
+    from: "      if (img && (img[1] ?? '').replace(/\\s/g, '').length >= 6) continue",
+    to: '      if (img) continue // MUTANT',
+    expect: '17-27',
+  },
+  {
+    // 图排在选项后面时最后一项吞到图注里（D 选项 = "512m ⟦图：…⟧ ![…](…)"）
+    name: 'M222 图被吞进最后一个选项',
+    file: 'packages/core/src/ingest/exercise-sheet.ts',
+    from: '  const tailEnd = figAt >= 0 ? figAt : text.length',
+    to: '  const tailEnd = text.length // MUTANT',
+    expect: '17-28',
+  },
+  {
+    // parsePlain 不剥 Markdown：`# 第3章` 挡住 buildOutline 的行首匹配，整本一章都认不出
+    name: 'M220 md 解析不剥标记',
+    file: 'packages/core/src/ingest/parse.ts',
+    from: '    const clean = stripMarkdownMarks(p.text)',
+    to: '    const clean = p.text // MUTANT',
+    expect: '28-1',
+  },
+  {
+    // 开头就是章标题时不补回起点：章被切掉，`--chapter 第3章` 报「没匹配到任何章」
+    name: 'M221 章标题被切入点切掉',
+    file: 'packages/core/src/ingest/outline.ts',
+    from: '  if (head < 0) return start',
+    to: '  if (true) return start // MUTANT',
+    test: 'scripts/test-knowledge-merge.ts',
+    expect: '1-21',
   },
 ]
 

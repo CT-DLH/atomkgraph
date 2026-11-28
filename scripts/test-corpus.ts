@@ -8,9 +8,16 @@
 //
 // 运行：npx tsx scripts/test-corpus.ts
 
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import {
+  catalogCorpus,
   readHints,
   normalizePlan,
+  parseTextDirs,
+  sourceKindOf,
   type CorpusFile,
   type CorpusPlan,
 } from '../packages/core/src/ingest/corpus.js'
@@ -74,6 +81,13 @@ eq('1-4e 第二次补赛', readHints('第十四届…初赛第二次补赛试题
 
 // 1-5 文件名没有线索时不能瞎猜
 eq('1-5 无线索', readHints('scan001.pdf'), {})
+
+// 1-6 教辅材料不是竞赛卷：「题干 / 练习 / 压轴题」也是题目卷，
+// 而「答案」优先（10.27作业答案 不能被「作业」抢走），讲解材料仍保持无线索。
+eq('1-6 题干是题目卷', readHints('初一-爱豆爱做题-题干.pdf').role, 'questions')
+eq('1-6b 压轴题是题目卷', readHints('初一人教期中压轴题.pdf').role, 'questions')
+eq('1-6c 作业答案优先判答案', readHints('10.27作业答案.docx.md').role, 'answers')
+eq('1-6d 课堂笔记不带线索', readHints('初一A+秋下第2讲课堂笔记.pdf'), {})
 
 // ---------------------------------------------------------------------------
 // 2. 计划归一与校验
@@ -225,5 +239,90 @@ const badEnum = normalizePlan('/x', [files[0]!], {
 })
 assert(hasProblem(badEnum, 'action 非法'), '2-11 非法 action 要报')
 assert(hasProblem(badEnum, 'role 非法'), '2-11b 非法 role 要报')
+
+// 2-12 救援规则的适用边界：讲解材料不是试卷，模型判 skip 时不能被强行改判成视觉试卷。
+// 实测 15 份初中资料里有两份「课堂笔记」就是这么被塞进题库的。
+const noteFiles: CorpusFile[] = [
+  mkFile('n1', 'empty', '初一A+秋下第2讲课堂笔记.pdf'),
+  { ...mkFile('n2', 'empty', 'office/期中复习小灶课.pptx.md'), source_kind: 'pptx' },
+  mkFile('n3', 'empty', '第十七届/试题及参考答案（数学A类）.pdf'),
+]
+const mixed = normalizePlan('/x', noteFiles, {
+  groups: [
+    {
+      title: '不可读材料',
+      action: 'skip',
+      reason: '讲解材料与残缺扫描件',
+      files: [
+        { file_id: 'n1', role: 'duplicate' },
+        { file_id: 'n2', role: 'duplicate' },
+        { file_id: 'n3', role: 'duplicate' },
+      ],
+    },
+  ],
+})
+// 变异：救援不排除讲解材料 → 2-12 红（三份全被 lift）
+eq('2-12 只救真试卷，不救讲义/课件', mixed.stats.rescued, 1)
+eq('2-12b 被救的是试卷', mixed.groups.find((g) => g.action === 'single')?.files[0]?.file_id, 'n3')
+assert(hasWarning(mixed, '讲解材料'), '2-12c 不救援也要留痕说明该走知识点链路')
+eq('2-12d skip 组还在', mixed.stats.skipped, 1)
+
+// ---------------------------------------------------------------------------
+// 3. 全局视图：Office 转写件能进编目 / 同内容副本自动标重复
+// ---------------------------------------------------------------------------
+
+eq('3-1 pptx 转写件认出载体', sourceKindOf('office/课件.pptx.md', '.md'), 'pptx')
+eq('3-2 docx 转写件认出载体', sourceKindOf('office/讲义.docx.md', '.md'), 'docx')
+eq('3-3 普通 md 是纯文本', sourceKindOf('office/note.md', '.md'), 'text')
+eq('3-4 PDF 就是 PDF', sourceKindOf('卷.pdf', '.pdf'), 'pdf')
+
+const tmpRoot = mkdtempSync(join(tmpdir(), 'akg-corpus-root-'))
+const tmpExtra = mkdtempSync(join(tmpdir(), 'akg-corpus-extra-'))
+try {
+  writeFileSync(join(tmpRoot, '题干.txt'), '1. 求 x 的值。\n2. 求 y 的值。')
+  writeFileSync(join(tmpExtra, '课件.pptx.md'), '## 第 1 页\n用字母表示数')
+  writeFileSync(join(tmpExtra, '副本.txt'), '1. 求 x 的值。\n2. 求 y 的值。')
+  const listed = await catalogCorpus(tmpRoot, { extraDirs: [tmpExtra] })
+  // 变异：listSources 退回「只收 .pdf」→ 3-5 红（一份都收不到）
+  eq('3-5 转写件与纯文本都进全局视图', listed.length, 3)
+  eq('3-6 编目认出 pptx 载体', listed.find((f) => f.rel.includes('pptx'))?.source_kind, 'pptx')
+  // 变异：不按 content_hash 查重 → 3-7 红
+  eq('3-7 同内容副本标重复', listed.filter((f) => f.duplicate_of).length, 1)
+  const dup = listed.find((f) => f.duplicate_of)
+  eq('3-8 重复指向另一份真实文件', !!dup && dup.duplicate_of !== dup.id && listed.some((f) => f.id === dup.duplicate_of), true)
+
+  // 视觉清洗产物的下游入口：只认 md/txt，别回头读脏 PDF
+  writeFileSync(join(tmpRoot, '原书.pdf'), '%PDF-1.4 fake')
+  const skipped = await catalogCorpus(tmpRoot, { extraDirs: [tmpExtra], skipPdf: true })
+  // 变异：skipPdf 不生效 → 3-9 红
+  eq('3-9 skipPdf 只收清洗后的文本', skipped.length, 3)
+  const withPdf = await catalogCorpus(tmpRoot, { extraDirs: [tmpExtra] })
+  eq('3-10 不跳过时 PDF 也在清单里', withPdf.length, 4)
+} finally {
+  rmSync(tmpRoot, { recursive: true, force: true })
+  rmSync(tmpExtra, { recursive: true, force: true })
+}
+
+// R59 收尾：编目目录里混进依赖/缓存目录时，不能让它们把 MAX_FILES 名额吃光。
+// 实测「--text-dir 传空 → resolve('') = 项目根 → 收了 400 个 node_modules README」。
+const tmpNoisy = mkdtempSync(join(tmpdir(), 'akg-corpus-noisy-'))
+try {
+  mkdirSync(join(tmpNoisy, 'node_modules', 'pkg'), { recursive: true })
+  mkdirSync(join(tmpNoisy, '.cache'), { recursive: true })
+  writeFileSync(join(tmpNoisy, '正文.clean.md'), '## 第一章\n1. 题目一')
+  writeFileSync(join(tmpNoisy, 'node_modules', 'pkg', 'README.md'), '# 这不是语料')
+  writeFileSync(join(tmpNoisy, '.cache', 'junk.md'), '缓存垃圾')
+  const noisy = await catalogCorpus(tmpNoisy, { skipPdf: true })
+  // 变异：递归不跳过噪音目录 → 3-11 红（会收到 3 份）
+  eq('3-11 递归跳过 node_modules 与 .cache', noisy.length, 1)
+  eq('3-11b 留下的正是清洗产物', noisy[0]?.rel.includes('正文.clean.md'), true)
+} finally {
+  rmSync(tmpNoisy, { recursive: true, force: true })
+}
+
+// 变异：先 resolve 再 filter → 空参数变成「把项目根目录当语料目录」 → 3-12 红
+eq('3-12 不传 --text-dir 不产生额外目录', parseTextDirs(undefined).length, 0)
+eq('3-12b 只有逗号和空白也不产生目录', parseTextDirs(' , ,  ').length, 0)
+eq('3-13 多个目录按逗号拆开', parseTextDirs('a,b').length, 2)
 
 console.log('✅ 语料编目 / 卷组规划测试全部通过')

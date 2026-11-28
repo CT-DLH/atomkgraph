@@ -43,10 +43,15 @@ import {
   splitOptions,
   splitBlankAnswers,
 } from '../packages/core/src/ingest/exercise-sheet.js'
+import { cutSheetWithLlm } from '../packages/core/src/ingest/sheet-llm.js'
 import {
+  dropCaptionBeforeImage,
+  isPageNumberLine,
+  isRunningHeaderLine,
   normalizeStem,
   normalizeProse,
   normalizeOption,
+  RUNNING_HEADER_RES,
   stripMarkdownMarks,
   stripPageChrome,
 } from '../packages/core/src/ingest/text-clean.js'
@@ -96,7 +101,8 @@ import {
 
 import { KnowledgeRepository } from '../packages/core/src/repositories/knowledge-repo.js'
 import { SCHEMA_VERSION } from '../packages/core/src/db/schema.js'
-import { ocrEngineKind, parseFile, ParseError, type ParsedDocument } from '../packages/core/src/ingest/parse.js'
+import { ocrEngineKind, parseFile, parseNativeTextStdout, ParseError, type ParsedDocument } from '../packages/core/src/ingest/parse.js'
+import { buildOutline } from '../packages/core/src/ingest/outline.js'
 import {
   VisionError,
   DEFAULT_VISION_MAX_TOKENS,
@@ -1781,6 +1787,97 @@ A.传输单位更小且有固定的最大长度B.传输单位更大
   // 变异：去掉 `· ${g.title}` → 15-17 红
   const detail = built[0]?.source_detail ?? ''
   check('15-17 溯源标签带题型', detail.includes('单项选择题') && /第\s*0?1\s*题/.test(detail), detail)
+
+  // ===== 答案绑定不再依赖题号 =====
+  //
+  // 真实事故（第4章 4.2 节）：87 道题只配上 2 道，85 道误报 answer_missing。
+  // 两层原因，各自都要有测试钉住，否则改一个另一个会悄悄回归。
+
+  // 第一层：标题判据。「地址解析协议（ARP）」含「解析」二字，曾被 ANSWER_RE 当成答案节，
+  // 于是 4.2.8 的 87 道题全去配 ARP 那两段正文，真正的「4.2.9 答案与解析」成了孤儿。
+  // 变异：ANSWER_RE 退回裸 /答案|解析/ → 15-18 红
+  const arpDoc = {
+    markdown: [
+      '4.2.5 地址解析协议（ARP）',
+      'ARP 负责把 IP 地址映射到 MAC 地址。',
+      '4.2.8 本节习题精选',
+      '1. ARP 的作用是（ ）。',
+      'A. 解析域名B. 解析地址',
+      '4.2.9 答案与解析',
+      '1. B',
+    ].join('\n'),
+    source: 'x',
+    kind: 'pdf',
+    tokens: [],
+  } as unknown as Parameters<typeof buildOutline>[0]
+  const arpTree = buildOutline(arpDoc)
+  const flatArp: Array<{ title: string; kind: string }> = []
+  const walkArp = (nodes: typeof arpTree): void => {
+    for (const n of nodes) {
+      flatArp.push({ title: n.title, kind: n.kind })
+      walkArp(n.children)
+    }
+  }
+  walkArp(arpTree)
+  const arpNode = flatArp.find((n) => n.title.includes('地址解析协议'))
+  check(
+    '15-18 「地址解析协议」是正文章节，不是答案节',
+    arpNode?.kind === 'content',
+    JSON.stringify(flatArp.map((n) => `${n.kind}:${n.title}`)),
+  )
+  check(
+    '15-19 「答案与解析」仍认成答案节',
+    flatArp.find((n) => n.title.includes('答案与解析'))?.kind === 'answer',
+    JSON.stringify(flatArp.map((n) => `${n.kind}:${n.title}`)),
+  )
+
+  // 第二层：题号对不上时按顺序兜底。
+  // 答案册常见两件事：编号从 1 重排（题面是 01/02，答案是 1/2），或漏了一个号。
+  // 只认「题型+题号」时这两件事都会让整节答案作废。
+  // 变异：buildQuestions 里去掉 bySeq 兜底 → 15-20 红
+  const seqSheet = parseSheet('一、单项选择题\n01. 甲（ ）。\nA.aB.b\n02. 乙（ ）。\nA.aB.b')
+  const seqAns = parseSheet('一、单项选择题\n1. A 因为甲\n2. B 因为乙')
+  const seqBinding = bindAnswers(seqSheet, seqAns)
+  const seqBuilt = buildQuestions(seqSheet, seqBinding, { source_detail: 'x' })
+  check(
+    '15-20 题号写法不同（01 vs 1）仍能配上答案',
+    seqBuilt[0]?.answer === 'A' && seqBuilt[1]?.answer === 'B' && seqBinding.matched === 2,
+    JSON.stringify({ b: seqBuilt.map((q) => q.answer), m: seqBinding.matched, miss: seqBinding.missing }),
+  )
+  check(
+    '15-20b 纯写法差异走题号匹配，不算顺序兜底',
+    seqBinding.matchedBySeq === 0 && seqBuilt[0]?.answer_origin !== undefined,
+    JSON.stringify({ bySeq: seqBinding.matchedBySeq, o: seqBuilt[0]?.answer_origin }),
+  )
+
+  // 真正的编号错位：题面 01/02，答案册 5/6（教材答案册另起编号 / 跨节续号）。
+  // 题号一个都对不上，只有顺序还对得上——这才是 bySeq 兜底的作用场景。
+  const offSheet = parseSheet('一、单项选择题\n01. 甲（ ）。\nA.aB.b\n02. 乙（ ）。\nA.aB.b')
+  const offAns = parseSheet('一、单项选择题\n5. A 因为甲\n6. B 因为乙')
+  const offBinding = bindAnswers(offSheet, offAns)
+  const offBuilt = buildQuestions(offSheet, offBinding, { source_detail: 'x' })
+  check(
+    '15-21 编号整体错位（01/02 vs 5/6）靠顺序配上答案',
+    offBuilt[0]?.answer === 'A' && offBuilt[1]?.answer === 'B' && offBinding.matchedBySeq === 2,
+    JSON.stringify({ b: offBuilt.map((q) => q.answer), bySeq: offBinding.matchedBySeq, miss: offBinding.missing }),
+  )
+  check(
+    '15-21b 顺序配上的答案标 answer_by_order 进复核',
+    offBuilt[0]?.issues.includes('answer_by_order') === true,
+    JSON.stringify({ i: offBuilt[0]?.issues }),
+  )
+
+  // 反向兜底：真没有答案时仍如实标 missing，不能靠顺序凭空编一个
+  const noAnsSeq = buildQuestions(
+    parseSheet('一、单项选择题\n01. 甲（ ）。\nA.aB.b\n02. 乙（ ）。\nA.aB.b'),
+    bindAnswers(parseSheet('一、单项选择题\n01. 甲（ ）。\nA.aB.b\n02. 乙（ ）。\nA.aB.b'), parseSheet('')),
+    { source_detail: 'x' },
+  )
+  check(
+    '15-22 完全没有答案册时仍是 answer_missing（不许靠顺序编）',
+    noAnsSeq.every((q) => q.answer === '' && q.answer_origin === 'missing' && q.issues.includes('answer_missing')),
+    JSON.stringify(noAnsSeq.map((q) => ({ a: q.answer, o: q.answer_origin }))),
+  )
 }
 
 // ============ 16. 录入的第三段：落库不建边，归属由挂载阶段判 ============
@@ -2041,6 +2138,72 @@ check(
 // （变异 M108 去掉这条保护后，`x 1|答` 会变成一个孤零零的 `x`）
 check('17-16 切完太短就整行保留', stripPageChrome('x 1|答') === 'x 1|答', JSON.stringify(stripPageChrome('x 1|答')))
 check('17-17 短串不当页眉', stripPageChrome('1|答') === '1|答', JSON.stringify(stripPageChrome('1|答')))
+
+// ---- 选项标记 vs 中文枚举 ----
+// `、` 既是「A、选项内容」的分隔符，也是「A、B、C 三站」的列举符。一律当标记的后果（实测 3.x）：
+//   · 题干里的枚举多出一组假选项 → runs>1 → 判成 multi_blank → 四个真选项整段清空、题型降级 short；
+//   · 或者把后半截选项粘进前一个选项（只剩 2/3 个选项）。
+// 判据：`、`/`。` 只在**行首或宽间距之后**才算标记。
+const enumStem = [
+  '站 A、B、C、D 通过 CDMA 共享链路，A、B、C 要向 D 发送数据。',
+  'A. 1,0,1　　B. 0,0,1　　C. 1,0,0　　D. 0,1,0',
+].join('\n')
+const enumOpt = splitOptions(enumStem)
+eq('17-18 题干里的 A、B、C 枚举不算选项', enumOpt.options.length, 4)
+eq('17-19 枚举不触发 runs>1', enumOpt.runs, 1)
+
+// 选项正文里带 `A、B 和 C 都是`：不能把 D 选项切坏（实测 3.7 的第 09 题只剩 3 个选项）
+const dmOpt = splitOptions(['PPP 提供的功能有（）。', 'A. 一种组帧方法　　B. 链路控制协议（LCP）', 'C. 网络控制协议（NCP）　　D. A、B 和 C 都是'].join('\n'))
+eq('17-20 选项正文里的「A、B」不打断选项', dmOpt.options.length, 4)
+eq('17-21 最后一个选项内容完整', dmOpt.options[3], 'A、B 和 C 都是')
+
+// 图注行里的 `A、B、C` 是图里的标签，不是选项（实测 3.6 第 13 题因此丢掉四个选项）
+const figOpt = splitOptions(
+  [
+    '如下图所示，交换机分别接三个集线器（图中标注一系A、二系B、三系C）。总吞吐量最大为（ ）。',
+    '⟦图1：拓扑图，交换机下接一系A、二系B、三系C三个集线器⟧',
+    '![图1 拓扑图](/api/assets/fig-6a8dff3e4374.png)',
+    'A. 1100Mb/s　　B. 500Mb/s　　C. 1100Mb/s　　D. 500Mb/s',
+  ].join('\n'),
+)
+eq('17-22 图注里的标签不算选项', figOpt.options.length, 4)
+eq('17-23 图注不算一组 runs', figOpt.runs, 1)
+
+// 重复图注行（`⟦图⟧` 后面紧跟着同名图片）要删；没配到图的必须留着
+check(
+  '17-24 紧跟图片的图注行被删',
+  !normalizeStem('题干（ ）。\n⟦图3.1：连接示意图⟧\n![图3.1 连接示意图](/api/assets/fig-77ae38b71993.png)').includes('⟦图'),
+  normalizeStem('题干（ ）。\n⟦图3.1：连接示意图⟧\n![图3.1 连接示意图](/api/assets/fig-77ae38b71993.png)'),
+)
+check(
+  '17-25 没配到图的图注行保留',
+  normalizeStem('题干（ ）。\n⟦图3.1：连接示意图⟧').includes('⟦图3.1'),
+  normalizeStem('题干（ ）。\n⟦图3.1：连接示意图⟧'),
+)
+check('17-26 不含图注的文本原样返回', dropCaptionBeforeImage('普通题干（ ）。') === '普通题干（ ）。')
+
+// 图排在选项后面（教材常见「题干 → A/B/C/D → 图」）：最后一个选项会把图注与图片行一起吞掉。
+// 实测 3.6 第 41 题的 D 选项 = "512m ⟦图：网络拓扑…⟧ ![网络拓扑…](…)"，图片等于塞进了选项里。
+const tailFig = splitOptions(
+  [
+    '如下图所示，主机 H3 和 H4 之间理论上可以相距的最远距离是（ ）。',
+    'A. 200m　　B. 205m　　C. 359m　　D. 512m',
+    '⟦图：网络拓扑图，R2 连接 Switch，Switch 连接 H1、H2 和 Hub⟧',
+    '![网络拓扑图](/api/assets/fig-8b56c8005665.png)',
+  ].join('\n'),
+)
+eq('17-28 图不会被吞进最后一个选项', tailFig.options[3], '512m')
+check('17-29 图接到题干末尾（仍挂在题上）', tailFig.stem.includes('/api/assets/fig-8b56c8005665.png'), tailFig.stem)
+check('17-30 图注不会留在题干之外', !tailFig.options.some((o) => o.includes('⟦图')), tailFig.options)
+
+// 反面：裁图时没拿到图注 → alt 只剩 `图 1` 这种占位符，此时 `⟦…⟧` 是这张图唯一的说明，
+// 删掉用户就只看到一张没有上下文的图（实测 3.4 的时序图就是这种）。
+check(
+  '17-27 alt 只是占位符时保留图注行',
+  normalizeStem('题干（ ）。\n⟦图：主机甲与乙的通信时序图⟧\n![图 1](/api/assets/fig-eedff4a05e45.png)').includes('⟦图：主机甲'),
+  normalizeStem('题干（ ）。\n⟦图：主机甲与乙的通信时序图⟧\n![图 1](/api/assets/fig-eedff4a05e45.png)'),
+)
+
 
 // ---------------------------------------------------------------- 18. 解题对照
 
@@ -3198,6 +3361,631 @@ async function alignIntegration(): Promise<void> {
       /* Windows 上 sqlite 句柄可能还没释放 */
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// 25. 单块抽题失败：不拖垮整组、必须记账
+//
+// 实测：初中资料 g1 的第 4 块连撞两次 180s 超时后直接 throw，前 3 块白跑、一题没写进库。
+// 现在块级兜底继续跑后面的块，但「这批不完整」要显式记进 stats / issues。
+// ---------------------------------------------------------------------------
+const failSegs = [1, 2, 3].map((i) => ({
+  index: i - 1,
+  kind: 'question' as const,
+  label: `块${i}`,
+  page_from: 1,
+  page_to: 1,
+  text: `【试题原文】\n${i}. 求${['三角形面积', '圆的周长', '立方体体积'][i - 1]}，请写出完整计算过程与结果。`,
+}))
+let failCall = 0
+const seenTimeouts: Array<number | undefined> = []
+const fakeFailOne: ChatFn = async (_c, _m, o) => {
+  seenTimeouts.push(o?.timeoutMs)
+  failCall++
+  if (failCall === 2) throw new Error('模拟这块超时')
+  const i = failCall === 1 ? 1 : 3
+  const content = `${i}. 求${['三角形面积', '圆的周长', '立方体体积'][i - 1]}，请写出完整计算过程与结果。`
+  return {
+    content: JSON.stringify({ questions: [{ content, type: 'short', answer: '', answer_origin: 'missing' }] }),
+    finish_reason: 'stop',
+    truncated: false,
+  }
+}
+const failedRes = await extractQuestions(failSegs, { chat: fakeFailOne, cfg: FAKE_CFG, batchSize: 1 })
+// 变异：catch 里改成 throw（退回「一块失败整组崩」）→ 25-1 红
+check('25-1 失败块不拖垮整组', failedRes.questions.length === 2, failedRes.questions.length)
+// 变异：failed_blocks 恒为 0（不记账）→ 25-2 红
+check('25-2 失败块要计数', failedRes.stats.failed_blocks === 1, failedRes.stats.failed_blocks)
+check(
+  '25-3 issues 点名是哪一块',
+  failedRes.issues.some((i) => i.kind === 'parse_failed' && i.detail.includes('第 2')),
+  failedRes.issues,
+)
+check('25-4 成功调用仍记账', failedRes.stats.llm_calls === 2, failedRes.stats.llm_calls)
+// 变异：抽题沿用客户端默认 180s → 25-5 红（这端点实测 110–300s）
+check('25-5 抽题超时显式给 300s', seenTimeouts.every((t) => t === 300_000), seenTimeouts)
+
+// ---- 26. L0 兜底：MuPDF 的 xref 警告会混进 stdout，不能整串 parse ----
+const noisyStdout = [
+  'MuPDF error: format error: cannot find object in xref (1974 0 R)',
+  '',
+  'MuPDF error: format error: cannot find object in xref (3471 0 R)',
+  JSON.stringify({ engine: 'pymupdf/1.28.2', pages: [{ page: 1, text: '第一章 绪论' }] }),
+].join('\n')
+// 变异：改成 JSON.parse(stdout) → 26-1 红（实测王道 371 页就这么整本判成扫描件）
+check('26-1 侧车 stdout 带警告仍能取回文本', parseNativeTextStdout(noisyStdout)?.pages?.[0]?.text === '第一章 绪论', parseNativeTextStdout(noisyStdout))
+check('26-2 侧车自己报的 error 也要读出来', parseNativeTextStdout('{"error":"no pymupdf"}')?.error === 'no pymupdf')
+check('26-3 只有警告时返回 null', parseNativeTextStdout('MuPDF error: x\nMuPDF error: y') === null)
+check(
+  '26-4 末行残缺要继续往前找 JSON',
+  parseNativeTextStdout('{"pages":[{"page":1,"text":"好"}]}\n{broken')?.pages?.[0]?.text === '好',
+)
+
+// ---- 27. 页眉判据：不硬编码书名、书眉与相邻页码一起剥、不误删正文数字 ----
+check('27-1 王道「第N章」书眉认得出', isRunningHeaderLine('第1章 计算机系统概述'), true)
+check('27-2 计网「20xx年…」书眉认得出', isRunningHeaderLine('102027年计算机网络考研复习指导'), true)
+// 变异：把正则改回写死「计算机网络」→ 27-3 红
+check('27-3 换一本教材也认得出（不再硬编码书名）', isRunningHeaderLine('2027年操作系统考研复习指导'), true)
+check('27-4 独立页码行', isPageNumberLine('5'), true)
+check('27-5 规则里不含硬编码书名', !RUNNING_HEADER_RES.some((re) => re.source.includes('计算机网络')))
+const wangdaoHead = '第1章 计算机系统概述\n5\n1.1 操作系统的基本概念\n正文中间的数据：\n42\n结束。'
+const cleanedHead = stripPageChrome(wangdaoHead)
+// 变异：不删书眉相邻的页码 → 27-6 红（页码会被 joinHardWraps 粘进正文）
+check(
+  '27-6 书眉与相邻页码一起剥掉',
+  !cleanedHead.includes('计算机系统概述') && !cleanedHead.startsWith('5\n'),
+  cleanedHead,
+)
+check('27-7 正文中间的独立数字必须保留', cleanedHead.includes('42'), cleanedHead)
+const sheet27 = parseSheet(
+  '第1章 计算机系统概述\n5\n一、单项选择题\n01. 题一。\n2027年操作系统考研复习指导\n6\n02. 题二。',
+)
+check('27-8 parseSheet 剥掉新形态书眉', sheet27.header_lines === 4, sheet27.header_lines)
+check('27-9 剥完题号仍连续', sheet27.groups[0]?.questions.map((q) => q.no).join(',') === '01,02')
+
+// ---------------------------------------------------------------- 28. 清洗产物（md）直接导入
+// 这条链路的入口是 `vision-clean` 产出的 .md：标题带 `#`、每页有 `<!-- page N -->`。
+// `buildOutline` 的标题判据是**行首**匹配编号，`#` 一挡就整本「一章都认不出来」
+// （实测：`--chapter 第3章` 报「没匹配到任何章，可选：」）。所以剥标记必须在解析层做，
+// 而不是让每个下游各自记得剥。
+console.log('\n=== 28. 清洗产物（md）直接导入 ===')
+{
+  const mdDir = mkdtempSync(join(tmpdir(), 'akg-md-'))
+  try {
+    const mdPath = join(mdDir, 'ch3.clean.md')
+    writeFileSync(
+      mdPath,
+      [
+        '<!-- 视觉清洗产物 v2 · source=x.pdf · model=m · dpi=200 -->',
+        '<!-- page 63 -->',
+        '# 第3章 数据链路层',
+        '',
+        '**【考纲内容】**',
+        '',
+        '（一）数据链路层的功能',
+        '',
+        '## 3.1 数据链路层的功能',
+        '',
+        '数据链路层在物理层提供的服务基础上向网络层提供服务，负责把比特流组织成帧并加上校验。',
+        '',
+        '## 3.1.1 数据链路层所处的地位',
+        '',
+        '链路是从一个节点到相邻节点的一段物理线路，数据链路是在其上添加协议软硬件后的逻辑通道。',
+      ].join('\n'),
+      'utf8',
+    )
+    const doc = await parseFile(mdPath, { useCache: false })
+    // 变异：parsePlain 不剥 Markdown → 28-1/28-3 红
+    check('28-1 md 标题的 # 被剥掉', doc.markdown.includes('\n第3章 数据链路层'), doc.markdown.slice(0, 40))
+    eq('28-2 解析结果带 plain_version', doc.plain_version, 2)
+    const tree28 = buildOutline(doc)
+    eq('28-3 清洗 md 能建出章', tree28.length, 1)
+    eq('28-4 章下的节挂对了', tree28[0]?.children.length, 1)
+    check('28-5 节正文没被 markdown 标记污染', !(tree28[0]?.children[0]?.body ?? '').includes('#'), tree28[0]?.children[0]?.body?.slice(0, 30))
+  } finally {
+    rmSync(mdDir, { recursive: true, force: true })
+  }
+}
+
+// ===== LLM 切分主路径（sheet-llm）：题号不再是身份 =====
+//
+// 真实事故（第4章 4.2 节）：OCR 把「10.」读成「30.」，超出 maxSkip 被当续行，
+// 整道题并进上一题 → 习题侧 69 道、答案侧 72 道，08/10/18 三条答案成孤儿。
+// 协议是「模型抄锚点，程序搜位置」——第一版让模型直接给字符偏移，实测区间全错位。
+async function testSheetLlm() {
+  const ex =
+    '09. 某一个 IP 分组的片偏移字段值为 100，则数据部分从第（）字节开始。\nA. 100B. 101C. 800D. 801\n' +
+    '30. 下列关于 IP 分组分片基本方法的描述中，错误的是（）。\nA. 分片必须按 8 字节对齐B. 每片都有首部\n' +
+    '11. 某 IP 分组的片偏移字段值为 100，其数据部分长度可能是（）。\nA. 400B. 800'
+  const an =
+    '9. B解析：片偏移以 8 字节为单位。\n10. D解析：分片偏移必须是 8 的倍数。\n11. A解析：偏移 100 即第 800 字节。'
+
+  // 模型只抄锚点。题号被 OCR 读成 30 也一样照抄，程序照样能按内容切出来。
+  const stub = async (): Promise<{ content: string }> => ({
+    content: JSON.stringify({
+      groups: [
+        {
+          title: '一、单项选择题',
+          kind: 'choice',
+          questions: [
+            { stem_anchor: '09. 某一个 IP 分组的片偏移字段值为 100', answer_anchor: '9. B解析', type: 'choice', no: '09' },
+            { stem_anchor: '30. 下列关于 IP 分组分片基本方法的描述中', answer_anchor: '10. D解析', type: 'choice', no: '30' },
+            { stem_anchor: '11. 某 IP 分组的片偏移字段值为 100', answer_anchor: '11. A解析', type: 'choice', no: '11' },
+          ],
+        },
+      ],
+    }),
+  })
+
+  const cut = await cutSheetWithLlm(ex, an, { chat: stub as unknown as ChatFn, noCache: true, sourceDetail: 'test' })
+  eq('30-1 题号错乱(30 for 10)仍切出 3 道题', cut?.questionCount, 3)
+  eq('30-2 三题都配上答案', cut?.answerCount, 3)
+  // 变异：locate 不按游标单调前进、或区间按锚点长度而非相邻锚点切 → 30-3 红
+  check(
+    '30-3 题干取自原文：第2题从自己的题号起、不含前一题的选项',
+    cut?.questions[1]?.content.startsWith('下列关于 IP 分组分片基本方法的描述中') === true,
+    JSON.stringify(cut?.questions[1]?.content?.slice(0, 60)),
+  )
+  check('30-4 题号仅作展示保留', cut?.questions[1]?.no === '30', String(cut?.questions[1]?.no))
+  check(
+    '30-5 第1题不把第2题的题干吞进来',
+    cut?.questions[0]?.content?.includes('下列关于 IP 分组分片') !== true,
+    JSON.stringify(cut?.questions[0]?.content?.slice(-40)),
+  )
+
+  // 锚点在原文里搜不到 → 丢弃并计数，绝不拿模型文本顶上
+  const ghost = async (): Promise<{ content: string }> => ({
+    content: JSON.stringify({
+      groups: [
+        {
+          title: '',
+          kind: 'choice',
+          questions: [
+            { stem_anchor: '这段文字在原文里根本不存在啊', answer_anchor: null, type: 'choice', no: '1' },
+            { stem_anchor: '09. 某一个 IP 分组的片偏移字段值为 100', answer_anchor: null, type: 'choice', no: '2' },
+          ],
+        },
+      ],
+    }),
+  })
+  const cut2 = await cutSheetWithLlm(ex, '', { chat: ghost as unknown as ChatFn, noCache: true })
+  eq('30-6 锚点找不到的题被丢弃', cut2?.questionCount, 1)
+  eq('30-7 丢弃数被计数', cut2?.dropped, 1)
+
+  // 白空格被模型改动（换行→空格）时仍应定位成功
+  const wsStub = async (): Promise<{ content: string }> => ({
+    content: JSON.stringify({
+      groups: [{ title: '', kind: 'choice', questions: [{ stem_anchor: '30. 下列关于 IP 分组分片基本方法的描述中', answer_anchor: null, type: 'choice', no: '1' }] }],
+    }),
+  })
+  const cut3 = await cutSheetWithLlm(ex, '', { chat: wsStub as unknown as ChatFn, noCache: true })
+  eq('30-8 空白差异不影响锚点定位', cut3?.questionCount, 1)
+
+  // 有答案节却一条都没配上 → 降级，让正则接手
+  const noAns = async (): Promise<{ content: string }> => ({
+    content: JSON.stringify({
+      groups: [{ title: '', kind: 'choice', questions: [{ stem_anchor: '09. 某一个 IP 分组的片偏移字段值为 100', answer_anchor: null, type: 'choice', no: '1' }] }],
+    }),
+  })
+  check('30-9 有答案节却一条都没配上时降级（返回 null）', (await cutSheetWithLlm(ex, an, { chat: noAns as unknown as ChatFn, noCache: true })) === null)
+
+  // 缓存：同一对文本必须得到同一结果，重跑不会把老题当新增
+  const cache = new Map()
+  let calls = 0
+  const counting = async (): Promise<{ content: string }> => {
+    calls++
+    return stub()
+  }
+  const c1 = await cutSheetWithLlm(ex, an, { chat: counting as unknown as ChatFn, cache: cache as never })
+  const c2 = await cutSheetWithLlm(ex, an, { chat: counting as unknown as ChatFn, cache: cache as never })
+  eq('30-10 第二次命中缓存，只调一次模型', calls, 1)
+  check(
+    '30-11 缓存命中结果一致',
+    c1?.questionCount === c2?.questionCount && c2?.cached === true,
+    JSON.stringify({ a: c1?.questionCount, b: c2?.questionCount, cached: c2?.cached }),
+  )
+
+  // 30-12/13：模型「抄错答案字母」时必须靠题号救回。
+  // 真实失效（2026-11-20 操作系统第2章）：原文答案节是 `43. D`，
+  // 模型给的锚点却是 `43. A` —— 它没照抄，而是按自己的计算填了它认为的答案。
+  // 整串锚点永远搜不到，但题号那半截是对的，答案节里 `43.` 唯一。
+  const wrongLetter = async (): Promise<{ content: string }> => ({
+    content: JSON.stringify({
+      groups: [
+        {
+          title: '一、单项选择题',
+          kind: 'choice',
+          questions: [
+            // 原文 09 的答案是 `9. B解析：…`，模型硬说成 `9. Z`（Z 在原文根本不出现）
+            { stem_anchor: '09. 某一个 IP 分组的片偏移字段值为 100', answer_anchor: '9. Z', type: 'choice', no: '09' },
+          ],
+        },
+      ],
+    }),
+  })
+  const cut4 = await cutSheetWithLlm(ex, an, { chat: wrongLetter as unknown as ChatFn, noCache: true })
+  // 变异：去掉「只问题号」兜底 → 这里会变成 0 条答案，30-12 红
+  eq('30-12 锚点答案字母抄错时，靠题号救回该答案', cut4?.answerCount, 1)
+  check(
+    '30-13 救回的是原文内容（B解析），不是模型声称的 A',
+    (cut4?.questions[0]?.answer ?? '').includes('片偏移') === true,
+    JSON.stringify(cut4?.questions[0]?.answer?.slice(0, 30)),
+  )
+  check('30-14 救回行为被如实计数', (cut4?.ansRecoveredByNo ?? 0) === 1, String(cut4?.ansRecoveredByNo))
+}
+
+await testSheetLlm()
+
+// ══════════════════════════════════════════════════════════
+// 31. 视觉清洗的产物校验与去重
+// ══════════════════════════════════════════════════════════
+async function testVisionGuards(): Promise<void> {
+  const { dedupeParagraphs, assertPageCoverage, collapseSymbolNoise } = await import(
+    '../packages/core/src/ingest/vision-clean.js'
+  )
+
+  // --- 整段去重 ---
+  const long = '进程调度是操作系统中最核心的功能之一它决定了下一次该让哪个进程占用CPU这是一段足够长的正文'
+  const dup = `${long}\n\n另一段不同的正文内容这里也要足够长才能参与判重否则会被当作短段落保留下来\n\n${long}`
+  const r1 = dedupeParagraphs(dup)
+  eq('31-1 整段重复被去掉一个', r1.removedBlocks, 1)
+  check('31-2 保留第一次出现的位置', r1.text.startsWith(long), r1.text.slice(0, 20))
+  check('31-3 重复内容只留一份', r1.text.split(long).length === 2)
+
+  // 短段落不参与判重：选项 A/B/C/D、公式重复出现是正常的
+  const short = 'A. 提高效率\n\nA. 提高效率\n\nA. 提高效率'
+  const r2 = dedupeParagraphs(short)
+  eq('31-4 短段落（选项）重复不被删', r2.removedBlocks, 0)
+
+  // 空白差异视为同一段（真实页至少三段，少于三段函数直接返回，故这里凑三段）
+  const other = '中间夹一段完全无关的正文用来满足至少三段的判重前提否则函数会直接返回不做处理'
+  const ws = `${long}\n\n${other}\n\n${long.replace(/核心/, ' 核心 ')}`
+  const r3 = dedupeParagraphs(ws)
+  eq('31-5 空白差异仍判为重复', r3.removedBlocks, 1)
+
+  // 正常页不应被动到
+  const cleanPage = `${long}\n\n第三段也是完全不同的内容同样需要足够长度才不会被当成短段落`
+  const r4 = dedupeParagraphs(cleanPage)
+  eq('31-6 无重复页原样返回', r4.removedBlocks, 0)
+  eq('31-7 无重复页字符数不变', r4.text.length, cleanPage.length)
+
+  // 表格内重复行不能删（真实事故：p50 表格页被削掉一半）
+  const tableBlock = [
+    '| 状态 | 说明 |',
+    '| --- | --- |',
+    '| 运行态 | 占用 CPU 正在执行，这是很长的一段说明文字用于满足长度阈值 |',
+    '| 就绪态 | 占用 CPU 正在执行，这是很长的一段说明文字用于满足长度阈值 |',
+    '| 阻塞态 | 占用 CPU 正在执行，这是很长的一段说明文字用于满足长度阈值 |',
+  ].join('\n')
+  const tb = dedupeParagraphs(`${tableBlock}\n\n正文段落在表格之后需要足够长度才会参与判重处理`)
+  eq('31-7b 表格内重复行不被删', tb.removedBlocks, 0)
+
+  // 代码块同理
+  const codeBlock = '```\nwhile(1){\n  x = x + 1;\n}\n```\n\n' + 'y'.repeat(60) + '\n\n' + 'y'.repeat(60)
+  const cb = dedupeParagraphs(codeBlock)
+  eq('31-7c 代码块不参与判重', cb.removedBlocks, 1) // 只删后面重复的正文段
+
+  // 重复出现时保留**后写的那一份**，不是草稿
+  // 真实事故：p50 先写残稿（带自我说明）再写完整版，旧实现保留残稿、删掉完整版
+  // 用完全相同的正文，但第二份前面带一句模型独白，靠独白位置区分是谁被留下
+  const shared =
+    '进程标识信息用于唯一标识一个进程及其归属关系，进程是系统分配的唯一编号，父进程标识给出其家族关系，用户标识用于权限控制'
+  const twoPass =
+    `${shared}\n\n` +
+    '中间其他内容段落用于隔开两遍重写这件事需要足够长度才会参与判重\n\n' +
+    `（注意表格可能需要调整换行）\n\n${shared}`
+  const tp = dedupeParagraphs(twoPass)
+  eq('31-7d 两遍重写只保留一份', tp.removedBlocks, 1)
+  check('31-7f 正文本身被保留下来', tp.text.includes(shared))
+  check('31-7g 只保留一份正文（不重复出现）', tp.text.split(shared).length === 2)
+
+  // --- 覆盖率校验 ---
+  const throws = (fn: () => void): boolean => {
+    try {
+      fn()
+      return false
+    } catch {
+      return true
+    }
+  }
+
+  // 真实事故复刻：p207 原文 1348 字符，产物 91 字符
+  check(
+    '31-8 产物只有原文 7% 时判失败（复刻 p207 事故）',
+    throws(() => assertPageCoverage('x'.repeat(91), 207, 'y'.repeat(1348))),
+  )
+  // 健康页不应误杀
+  check(
+    '31-9 正常覆盖（90%）通过',
+    !throws(() => assertPageCoverage('x'.repeat(900), 100, 'y'.repeat(1000))),
+  )
+  // 产物比原文长是正常的（模型会展开代码和表格）
+  check(
+    '31-10 产物比原文长也通过',
+    !throws(() => assertPageCoverage('x'.repeat(2000), 100, 'y'.repeat(1000))),
+  )
+  // 图片为主的页：文本层只有几十字符，不能用比例卡
+  check(
+    '31-11 原文过短（图片页）时不套用比例判据',
+    !throws(() => assertPageCoverage('x'.repeat(200), 50, 'y'.repeat(80))),
+  )
+  check('31-12 绝对过少仍被拦下', throws(() => assertPageCoverage('x'.repeat(30), 100, '')))
+  check(
+    '31-13 把提示语抄回来会被拦下',
+    throws(() => assertPageCoverage('没有可用文本层，全部内容请从图片读取'.repeat(5), 1, '')),
+  )
+
+  // --- 符号噪声（复刻 p305：2185 行纯箭头）---
+  const arrows = '这是图前的正文段落内容足够长才会被保留下来作为判断依据\n\n' + '→\n'.repeat(30) + '这是图后的正文'
+  const sn = collapseSymbolNoise(arrows)
+  check('31-19 连续符号行被压成一行占位符', sn.collapsed === 30, String(sn.collapsed))
+  check('31-20 占位符注明此处有图', sn.text.includes('图表'))
+  check('31-21 图前正文保留', sn.text.includes('图前的正文段落'))
+  check('31-22 图后正文保留', sn.text.includes('图后的正文'))
+
+  // 零散符号行（有效表格边框）不能被误伤
+  const scattered = '正文一\n\n→\n\n正文二\n\n|\n\n正文三'
+  const sn2 = collapseSymbolNoise(scattered)
+  eq('31-23 不足 3 行的符号不压', sn2.collapsed, 0)
+  eq('31-24 零散符号页原样返回', sn2.text, scattered)
+
+  // --- 目录行不能进大纲 ---
+  const { extractOutlineEntries } = await import('../packages/core/src/ingest/vision-clean.js')
+  // 真实目录页的样子：带编号 + 引导点线 + 页码
+  const tocPage = [
+    '2.1 进程与线程············7',
+    '2.1.1 进程的概念············8',
+    '第2章 进程与线程············6',
+  ].join('\n')
+  eq('31-25 目录行不进大纲', extractOutlineEntries(tocPage, 7).length, 0)
+
+  // 正文里的真标题必须照常收进来
+  const realPage = ['## 2.1 进程与线程', '### 2.1.1 进程的概念', '第三章 内存管理'].join('\n')
+  const real = extractOutlineEntries(realPage, 50)
+  eq('31-26 真标题正常收录', real.length, 3)
+  eq('31-27 页码记为所在页而非目录页', real[0]!.page, 50)
+  eq('31-28 两级编号判为 2 级', real[0]!.level, 2)
+  eq('31-29 三级编号判为 3 级', real[1]!.level, 3)
+  // 正文里引用章节名，不能当成章标题（真实事故：前言页把第3章标成 p9）
+  const prose = '本书共分 6 章，第 3 章内存管理、第 4 章文件管理、第 5 章输入输出管理，内容循序渐进。'
+  eq('31-31 正文提及章节名不算章标题', extractOutlineEntries(prose, 9).length, 0)
+
+  // 真章标题（独占一行）仍要收
+  eq('31-32 独占一行的章标题正常收录', extractOutlineEntries('# 第3章 内存管理', 188).length, 1)
+  eq('31-33 中文数字章号也认', extractOutlineEntries('第三章 内存管理', 188).length, 1)
+
+  // 章名与标题分两行（真实排版：第 1 章首页）
+  const twoLine = '# 第 1 章\n\n计算机系统概述\n\n【考纲内容】'
+  const tl = extractOutlineEntries(twoLine, 12)
+  eq('31-33b 章号独占一行时也能抽出标题', tl.length, 1)
+  eq('31-33c 标题取自下一行', tl[0]!.title, '计算机系统概述')
+
+  // --- 页眉页脚剥离 ---
+  const { stripRunningHeaders } = await import('../packages/core/src/ingest/vision-clean.js')
+  const withHeader = '## 第2章 进程与线程 62\n\n正文第一段\n\n正文第二段'
+  const sh = stripRunningHeaders(withHeader)
+  /**
+   * 带章名的页眉**不再由正则剥离**（CLEAN_VERSION 9 起）。
+   *
+   * 页眉形态因书而异，正则只能覆盖当下这本，换材料就失效，还容易误伤真章标题
+   * （实测剥掉过第 1 章首页的大号标题）。语义判断交给 LLM——prompt 规则 2
+   * 已明确要求它按「位于页首/页尾且像书眉」自行辨认。
+   *
+   * 所以这里断言的是「正则**不碰**它」，而不是「正则剥掉它」。
+   */
+  check('31-34 带章名的页眉交给 LLM，正则不越权', sh.includes('第2章'), sh.slice(0, 30))
+  check('31-35 纯页码仍由正则兜底（通用形态）', !stripRunningHeaders('62\n\n正文').includes('62'))
+  check('31-36 正文段落完整保留', sh.includes('正文第一段') && sh.includes('正文第二段'))
+
+  // 真章标题页（没有页码伴随）绝不能被当页眉剥掉
+  // 真实事故：第1章首页的大号标题正好在页首，被误剥后整本书没有第1章
+  const chapterStart = '# 第 1 章\n\n计算机系统概述\n\n【考纲内容】\n\n（一）操作系统的基本概念'
+  const cs = stripRunningHeaders(chapterStart)
+  check('31-36b 真章标题不被误剥', cs.includes('第 1 章'), cs.slice(0, 30))
+  check('31-36c 章名与标题都保留', cs.includes('计算机系统概述'))
+
+  // 真实事故复刻：第1章首页含空行，旧实现把 3420 字符削到 771（丢 78%）
+  const chapterPage = [
+    '# 第 1 章',
+    '',
+    '计算机系统概述',
+    '',
+    '【考纲内容】',
+    '（一）操作系统的基本概念',
+    '（二）操作系统的发展历程',
+    '（三）程序运行环境',
+    'CPU 运行模式：内核模式与用户模式；中断和异常的处理；系统调用；',
+    '程序的链接与装入；程序运行时内存映像与地址空间',
+    '（四）操作系统结构',
+    '分层、模块化、宏内核、微内核、外核',
+    '（五）操作系统引导',
+    '（六）虚拟机',
+  ].join('\n')
+  const cp = stripRunningHeaders(chapterPage)
+  check('31-36d 含空行的章首页不被误剥（第1章事故）', cp.includes('第 1 章'), `len=${cp.length}`)
+  check('31-36e 章首页正文完整保留', cp.includes('（六）虚拟机'))
+  eq('31-36f 章首页字符数不减', cp.length, chapterPage.length)
+
+  // 页脚
+  const withFooter = '正文内容\n\n第 88 页'
+  const sf = stripRunningHeaders(withFooter)
+  check('31-37 页尾页码被剥掉', !sf.includes('88'))
+  check('31-38 页尾剥离不伤正文', sf.includes('正文内容'))
+
+  // 正文中间的章名绝不能删（那是在讲这一章的内容）
+  const mid = '正文前段\n\n第2章 进程与线程 是本书重点，需要重点掌握\n\n正文后段'
+  const sm = stripRunningHeaders(mid)
+  check('31-39 正文中间的章名不删', sm.includes('第2章 进程与线程 是本书重点'))
+
+  // 干净页不受影响
+  const clean2 = '普通正文第一段\n\n普通正文第二段'
+  eq('31-40 无页眉页的正文不变', stripRunningHeaders(clean2), clean2)
+
+  // --- 章条目去重（页眉残留的兜底）---
+  // 同一章标题在两页都出现，大纲里只应有 1 条，且页码是第一处
+  const multi = '# 第2章 进程与线程\n\n正文'
+  const entriesA = extractOutlineEntries(multi, 52)
+  const entriesB = extractOutlineEntries(multi, 80)
+  eq('31-41 同一章标题两次抽取都各自成立', entriesA.length + entriesB.length, 2)
+  check('31-42 抽取函数本身不去重（去重在汇总层）', entriesA[0]!.page === 52 && entriesB[0]!.page === 80)
+
+  // --- 目录页识别 ---
+  const { looksLikeTocPage } = await import('../packages/core/src/ingest/vision-clean.js')
+  // 真实目录页：整页堆叠章节标题，没有正文段落
+  const tocReal = [
+    '第1章 计算机系统概述 1',
+    '1.1 计算机系统概述 1',
+    '1.2 计算机系统层次结构 2',
+    '1.3 计算机的性能指标 5',
+    '第2章 进程与线程 6',
+    '2.1 进程与线程 7',
+    '2.1.1 进程的概念 8',
+    '2.2 CPU 调度 30',
+  ].join('\n')
+  check('31-43 整页章节列表判为目录页', looksLikeTocPage(tocReal))
+
+  // 正文页：标题少、成段文字多，绝不能判成目录
+  const bodyPage = [
+    '# 2.1 进程与线程',
+    '',
+    '进程是程序的一次执行过程，是系统进行资源分配和调度的基本单位。进程实体由程序段、相关数据段和 PCB 三部分组成，其中 PCB 是进程存在的唯一标志。',
+    '',
+    '线程是进程中的一个执行单元，是 CPU 调度的基本单位。同一进程内的多个线程共享该进程的资源，因此线程切换的开销比进程切换小得多。',
+    '',
+    '### 2.1.1 进程的概念',
+    '',
+    '在多道程序环境下，程序的并发执行破坏了程序的封闭性和可再现性，使得程序的执行失去了封闭性。',
+  ].join('\n')
+  check('31-44 正常正文页不判为目录', !looksLikeTocPage(bodyPage))
+
+  // 边界：标题多但有实质段落 → 不是目录（比如「本节小结」列表页）
+  const summaryPage = [
+    '本节小结',
+    '',
+    '本章主要介绍了进程与线程的基本概念，包括进程的状态与转换、进程控制、进程通信、线程和多线程模型等内容。',
+    '1. 进程是资源分配的基本单位',
+    '2. 线程是调度的基本单位',
+    '3. 进程有五种基本状态',
+    '4. 进程通信有共享内存和消息传递两种方式',
+  ].join('\n')
+  check('31-45 带实质段落的小结页不判为目录', !looksLikeTocPage(summaryPage))
+}
+
+async function testKeyPool(): Promise<void> {
+  const { createKeyPool } = await import('../packages/core/src/llm/key-pool.js')
+  const { collectProviderKeys } = await import('../packages/core/src/llm/client.js')
+
+  // 不冲突：任何时刻同一 key 不会被两个任务同时持有
+  const pool = createKeyPool(['a', 'b', 'c'])
+  const inUse = new Set<string>()
+  let overlap = false
+  await Promise.all(
+    Array.from({ length: 12 }, () =>
+      pool.withKey(async (k) => {
+        if (inUse.has(k)) overlap = true
+        inUse.add(k)
+        await new Promise((r) => setTimeout(r, 5))
+        inUse.delete(k)
+      }),
+    ),
+  )
+  check('31-14 同一 key 不会被并发占用', !overlap)
+
+  // 抛错也要归还，否则池子会越跑越少直到卡死
+  const pool2 = createKeyPool(['x'])
+  for (let i = 0; i < 3; i++) {
+    try {
+      await pool2.withKey(async () => {
+        throw new Error('boom')
+      })
+    } catch {
+      // 预期
+    }
+  }
+  const gotAfter = await pool2.withKey(async (k) => k)
+  eq('31-15 任务抛错后 key 仍会被归还', gotAfter, 'x')
+
+  // 并发度真的等于 key 数
+  const pool3 = createKeyPool(['p', 'q'])
+  let peak = 0
+  let cur = 0
+  await Promise.all(
+    Array.from({ length: 8 }, () =>
+      pool3.withKey(async () => {
+        cur++
+        peak = Math.max(peak, cur)
+        await new Promise((r) => setTimeout(r, 10))
+        cur--
+      }),
+    ),
+  )
+  eq('31-16 2 个 key 的峰值并发恰好是 2', peak, 2)
+
+  // 环境变量收集
+  const saved = { ...process.env }
+  try {
+    process.env.ZHIPU_API_KEY = 'k1'
+    process.env.ZHIPU_API_KEY2 = 'k2'
+    process.env.ZHIPU_API_KEY3 = 'k3'
+    eq('31-17 多 key 从环境变量收集到 3 个', collectProviderKeys('zhipu').length, 3)
+    process.env.ZHIPU_API_KEY = 'a,b,c'
+    delete process.env.ZHIPU_API_KEY2
+    delete process.env.ZHIPU_API_KEY3
+    eq('31-18 逗号分隔的多 key 也被识别', collectProviderKeys('zhipu').length, 3)
+  } finally {
+    for (const k of ['ZHIPU_API_KEY', 'ZHIPU_API_KEY2', 'ZHIPU_API_KEY3']) {
+      if (saved[k] === undefined) delete process.env[k]
+      else process.env[k] = saved[k]
+    }
+  }
+}
+
+await testVisionGuards()
+await testKeyPool()
+await testTextClean()
+await testAnswerSplit()
+
+async function testAnswerSplit(): Promise<void> {
+  const { splitAnswerAndAnalysis } = await import('../packages/core/src/ingest/sheet-llm.js')
+
+  const r1 = splitAnswerAndAnalysis('C\n操作系统管理计算机的硬件和软件资源，这些资源统称为计算机资源')
+  eq('31-50 单选字母与解析分开', r1.answer, 'C')
+  check('31-51 解析完整保留', r1.analysis.startsWith('操作系统管理计算机'), r1.analysis.slice(0, 20))
+
+  const r2 = splitAnswerAndAnalysis('D 时间片用完时进程从运行态变为就绪态')
+  eq('31-52 同行字母也能拆出', r2.answer, 'D')
+  check('31-53 同行解析保留', r2.analysis.includes('时间片用完'))
+
+  const r3 = splitAnswerAndAnalysis('ABD\n这是多选题的解析内容')
+  eq('31-54 多选字母完整', r3.answer, 'ABD')
+
+  const r4 = splitAnswerAndAnalysis('对。进程是资源分配的基本单位。')
+  eq('31-55 判断题答案只留「对」', r4.answer, '对')
+  check('31-56 判断题解析去掉前导句号', r4.analysis.startsWith('进程是'), r4.analysis.slice(0, 15))
+
+  const r5 = splitAnswerAndAnalysis('C')
+  eq('31-57 裸字母答案正确', r5.answer, 'C')
+  eq('31-58 裸字母无解析', r5.analysis, '')
+
+  const r6 = splitAnswerAndAnalysis('进程调度负责决定哪个进程获得 CPU，是操作系统的核心功能之一')
+  eq('31-59 简答题整块作为答案', r6.answer, '进程调度负责决定哪个进程获得 CPU，是操作系统的核心功能之一')
+  eq('31-60 简答题无解析', r6.analysis, '')
+
+  const r7 = splitAnswerAndAnalysis('43. D 时间片用完时进程变为就绪态')
+  eq('31-61 残留题号被剥掉', r7.answer, 'D')
+}
+
+async function testTextClean(): Promise<void> {
+  const { cleanTextPages } = await import('../packages/core/src/ingest/vision-text-clean.js')
+
+  // 不调用真实模型：给一个必然失败的 cfg，验证「失败时保留原文」这条兜底
+  const badCfg = { provider: 'mock' as const, model: 'nope', apiKey: '', baseUrl: 'http://127.0.0.1:1' }
+  const input = [{ page: 42, markdown: '这是这一页的正文内容，需要足够长以便确认兜底逻辑不会把它弄丢'.repeat(3) }]
+  const r = await cleanTextPages(input, { cfg: badCfg, timeoutMs: 2000 })
+  eq('31-46 清洗失败时页数不变', r.length, 1)
+  eq('31-47 清洗失败时页码不变', r[0]!.page, 42)
+  eq('31-48 清洗失败时原文完整保留', r[0]!.markdown, input[0]!.markdown)
+  check('31-49 清洗失败时标记为未改动', r[0]!.changed === false)
 }
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`)
