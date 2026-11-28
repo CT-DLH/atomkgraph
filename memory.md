@@ -240,7 +240,7 @@
 
 **Web**：`components/DraftPanel.tsx`（活动区/归档区 Tab + 列表 + 编辑 textarea + 处理入库 + 归档/删除）；`Sidebar` 新增 `drafts` 视图（StickyNote 图标）；i18n 加 `view.drafts`
 
-**测试**：`scripts/test-draft.ts` **11/11**；`apps/mcp/verify-r1.mjs` **9/9**（真实 HTTP + InMemory MCP 端到端，含处理入库/重复处理/归档流转/404）；回归 `scripts/run-r6-regression.mjs` 加入 test-draft 后 **10 套件全绿**
+**测试**：`scripts/test-draft.ts` **11/11**；`apps/mcp/verify-r1.mjs` **9/9**（真实 HTTP + InMemory MCP 端到端，含处理入库/重复处理/归档流转/404）；回归 `scripts/verify/run-r6-regression.mjs` 加入 test-draft 后 **10 套件全绿**
 
 **关键约定**：
 - 草稿处理与归档是**两个独立动作**：处理不自动归档，由用户手动归档（可再转回）
@@ -263,7 +263,7 @@ R6 分两子任务完成：
 - `autoLinkKnowledge`：新知识点入库时用向量匹配已有题目，经 `addKnowledgeLink(source='vector')` 建关联；幂等（INSERT OR IGNORE 不覆盖 manual）
 - HTTP：`GET /api/question-search`、`POST /api/question-search/reindex`、`POST /api/knowledge/:id/auto-link`；知识点 create 后自动 `autoLink`，题目 create/patch/delete 后自动 `qAutoIndex`
 - MCP：`akg_question_search`、`akg_reindex_questions`、`akg_auto_link`（共 28 工具）
-- 测试：`test-question-link.ts` 7/7、`test-question-search.ts` 6/6（mock embedding）；`scripts/run-r6-regression.mjs` 9 套件全绿
+- 测试：`test-question-link.ts` 7/7、`test-question-search.ts` 6/6（mock embedding）；`scripts/verify/run-r6-regression.mjs` 9 套件全绿
 - **真实库验证**：schema v5，33 题回填 34 关联；真实 embedding 重建 33 题索引成功，语义搜题精准命中信号题（distance 1.11）
 
 **注意**：mock embedding 的 L2 距离尺度（最大 √2≈1.414）与真实模型不同，测试需传宽松阈值（1.5）验证关联逻辑；生产默认 0.6 需按真实 embedding 调参。
@@ -311,7 +311,7 @@ R6 分两子任务完成：
 
 ### 回归与文档
 
-- `scripts/run-r6-regression.mjs` 从 10 套件扩到 **17 套件**（补 test-mastery / test-db / test-graph-engine / test-tag-vnodes / test-read / test-comment / test-partition）→ **全绿**
+- `scripts/verify/run-r6-regression.mjs` 从 10 套件扩到 **17 套件**（补 test-mastery / test-db / test-graph-engine / test-tag-vnodes / test-read / test-comment / test-partition）→ **全绿**
 - 顺带修的旧断言：`test-mastery.ts` 综合期望 68 → **60**（权重变了）；`test-db.ts` 硬编码 `schema_version === '1'` → 改为断言 `SCHEMA_VERSION`（这条 TODO 在文档里挂很久了，终于清掉）；4 个 `Knowledge` 字面量补 `read_count/last_read_at/read_duration_sec`
 - 文档：`docs/13-功能需求.md`（R2/R4/R5 → ✅、R3 → 地基层完成 + 待续清单）、`docs/08-实现现状.md`（schema v8 / MCP 42 工具 / HTTP 60 端点 / 13 组件 / 26 测试脚本）、`apps/mcp/SKILL.md`（工具数 36 → **42**，补 R4/R5 工具表）
 
@@ -548,7 +548,7 @@ R6 分两子任务完成：
 | `scripts/verify-r61-api.mjs` | **125/125**（app.inject：双路径/参数校验/卷 CRUD/重挂/with_total/录入建卷） |
 | `scripts/verify-r61-live.mjs` | **38/38**（打真实端口，证明 tsx watch 重载 + schema 迁移生效） |
 | `scripts/verify-r61-ui.mjs` | **30/30**（真实 Chrome：详情页只显示 3 条 / 跳转预设范围 / 范围切换 / 两个 Tab / 排序 / 零 JS 错误） |
-| `scripts/run-r6-regression.mjs` | **25 套件全绿** |
+| `scripts/verify/run-r6-regression.mjs` | **25 套件全绿** |
 
 ### P3 录入建卷（`ingest/paper-plan.ts`）
 
@@ -701,7 +701,7 @@ R6 分两子任务完成：
 
 | 脚本 | 结果 |
 |---|---|
-| `scripts/run-r6-regression.mjs` | **26 套件全绿** |
+| `scripts/verify/run-r6-regression.mjs` | **26 套件全绿** |
 | `scripts/test-question-order.ts` | 47/47 |
 | `scripts/test-question-view.ts` | 102/102 |
 | `scripts/test-relink.ts` | 52/52 |
