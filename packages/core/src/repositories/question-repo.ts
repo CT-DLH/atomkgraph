@@ -33,6 +33,7 @@ import {
   applyItemRemove,
   FieldOpError,
   QUESTION_DEPTH_CTE_SQL,
+  QUESTION_OWNER_SUBQUERY_PARAM,
   type ItemAdapter,
   type ItemSearchReplace,
   type ItemRemove,
@@ -828,21 +829,19 @@ export class QuestionRepository {
    * R61：`JOIN knowledge` 显式过滤软删——此前只靠 CTE 的 `LEFT JOIN` 给了
    * `coalesce(depth.d, 0)`，死节点会以「深度 0」参与排序，仍可能被选中，
    * 于是 `recordAnswer` 写进一个查不到的节点、掌握度静默不动。
+   *
+   * 口径本体在 `QUESTION_OWNER_SUBQUERY_PARAM`（与视图的 `owner_knowledge_id` 同一段正文）：
+   * 这里曾经自己抄了一份，抄出来的那份和视图那份必须逐字一致才不会漂成
+   * 「视图说属于『数列极限』、答错把掌握度记到别处」。
    */
   deepestKnowledgeId(questionId: string): string | undefined {
     const row = this.db
       .prepare(
         `WITH RECURSIVE ${QUESTION_DEPTH_CTE_SQL}
-         SELECT qk.knowledge_id AS id
-           FROM question_knowledge qk
-           JOIN knowledge k ON k.knowledge_id = qk.knowledge_id AND k.deleted_at IS NULL
-           LEFT JOIN depth ON depth.id = qk.knowledge_id
-          WHERE qk.question_id = ?
-          ORDER BY coalesce(depth.d, 0) DESC, qk.create_time
-          LIMIT 1`,
+         SELECT ${QUESTION_OWNER_SUBQUERY_PARAM} AS id`,
       )
       .get(questionId) as { id: string } | undefined
-    return row?.id
+    return row?.id ?? undefined
   }
 
   /**
@@ -880,6 +879,23 @@ export class QuestionRepository {
       )
       .all(knowledgeId) as QuestionRow[]
     return rows.map((r) => this.hydrate(rowToQuestion(r)))
+  }
+
+  /**
+   * 统计挂在某知识点上的**存活题目**数。
+   *
+   * 删除知识点前的守卫用：节点挂题时不允许删除，必须先把题目移到别的节点。
+   * 只数 `deleted_at IS NULL` 的题——软删的题不算挂载。
+   */
+  countByKnowledgeId(knowledgeId: string): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM question q
+         JOIN question_knowledge qk ON qk.question_id = q.question_id
+         WHERE qk.knowledge_id = ? AND q.deleted_at IS NULL`,
+      )
+      .get(knowledgeId) as { c: number }
+    return row.c
   }
 
   /**
@@ -1129,6 +1145,14 @@ export class QuestionRepository {
       pitfall: snap.pitfall,
       source: snap.source,
       source_detail: snap.source_detail,
+      // v24（R61）：卷归属同样**条件式**展开。v24 之前的历史快照没有这四列，
+      // 无条件展开会写 undefined → applyUpdate 落库成 ''（order 归 0），
+      // 等于「回滚一次内容编辑就把题踢出卷」。R29 的 sub_questions、R41 的
+      // full_score 都在这个位置栽过，同一处教训。
+      ...(snap.paper_id !== undefined ? { paper_id: snap.paper_id } : {}),
+      ...(snap.paper_part_id !== undefined ? { paper_part_id: snap.paper_part_id } : {}),
+      ...(snap.paper_no !== undefined ? { paper_no: snap.paper_no } : {}),
+      ...(snap.paper_order !== undefined ? { paper_order: snap.paper_order } : {}),
     })
   }
 }

@@ -35,6 +35,7 @@ import {
 } from '@atomkgraph/shared'
 import type { DB } from '../db/connection.js'
 import { KnowledgeRepository, type UpdateKnowledgeInput } from '../repositories/knowledge-repo.js'
+import { QuestionRepository } from '../repositories/question-repo.js'
 import { TagRepository } from '../repositories/tag-repo.js'
 import {
   RelationRepository,
@@ -752,16 +753,82 @@ export interface RemoveResult {
   affected_relations: Relation[]
   /** R26：`dry_run` 预检时为 true——影响面已算出，但**什么都没删**。 */
   dry_run?: boolean
+  /**
+   * 删除被阻止时，挂在该节点上的存活题目数。
+   *
+   * 规则：节点只要还挂着题目就不允许删除，必须先把题目移到别的知识点。
+   * 真实删除时若该值 > 0，`ok=false` 且 `error` 给出提示；dry-run 时不影响
+   * `ok`，只回填本字段供调用方预检。
+   */
+  blocked_by_questions?: number
+  /** 删除被阻止时的原因（人类可读）。 */
+  error?: string
+}
+
+/**
+ * 一次分裂请求里的一段：从某个分割点起、到下一个分割点前的内容。
+ *
+ * `title` 必填——分裂出来的子节点必须有自己的名字，否则会得到一堆
+ * 「原节点名（2）」，在树里根本认不出是讲什么的。
+ */
+export interface SplitSegmentInput {
+  /** 新子节点的标题（必填，会去空白） */
+  title: string
+  /**
+   * 这一段的内容。省略时按 `split_at` 从原文自动切（见 `KnowledgeService.split`）。
+   * 显式给 content 时以它为准——调用方自己切好了更精确的边界。
+   */
+  content?: string
+  /**
+   * 分割位置：从原文第几个字符开始算这一段（0 起）。
+   *
+   * 与 `marker` 二选一，都省略时按 `titles` 顺序均分不行——没有可靠依据，
+   * 宁可报错让调用方给准。`marker` 优先。
+   */
+  split_at?: number
+  /**
+   * 分割标记：原文里某一行的开头（如 `## 三、展开三个分量`）。
+   * 命中第一处作为本段起点，命中不到则报错（不静默落到别的分割点）。
+   */
+  marker?: string
+  /** 本段子节点的知识形态，省略则继承原节点 */
+  knowledge_type?: KnowledgeType
+}
+
+/**
+ * `split()` 的结果。
+ *
+ * 分裂是「一步多写」的操作（改原节点 + 建 N 个子节点），中途失败必须能看清
+ * 已经落了哪些，否则重试会重复建节点。
+ */
+export interface SplitResult {
+  ok: boolean
+  /** 原节点（已变成空壳：正文清空、标题保留）。失败时为 undefined。 */
+  parent?: Knowledge
+  /** 新建出来的子节点（按内容顺序）。 */
+  children?: Knowledge[]
+  /** 原节点正文被搬走了多少字符（= 切给子节点的总量）。 */
+  moved_chars?: number
+  /** 原节点剩余正文的字符数（正常分裂应为 0）。 */
+  leftover_chars?: number
+  /** 各子节点的渲染体检，便于一眼看出公式/表格有没有在切分处被切断。 */
+  md_check?: Array<{ knowledge_id: string; title: string; md_check: unknown }>
+  /** 失败原因（人类可读）。 */
+  error?: string
+  /** 失败分类：参数不合法 / 节点不存在 / 分割点非法。 */
+  code?: 'NOT_FOUND' | 'NO_SEGMENTS' | 'INVALID_MARKER' | 'EMPTY_SEGMENT' | 'WRITE_FAILED'
 }
 
 export class KnowledgeService {
   private repo: KnowledgeRepository
+  private questions: QuestionRepository
   private tags: TagRepository
   private relations: RelationRepository
   private revisions: RevisionRepository
 
   constructor(db: DB) {
     this.repo = new KnowledgeRepository(db)
+    this.questions = new QuestionRepository(db)
     this.tags = new TagRepository(db)
     this.relations = new RelationRepository(db)
     this.revisions = new RevisionRepository(db)
@@ -1904,12 +1971,30 @@ export class KnowledgeService {
     // 关系快照必须在改动**之前**取，否则子节点上提后关系归属就变了
     const affectedRelations = this.relations.findByKnowledge(id)
     const children = this.repo.findChildren(id)
+
+    // 守卫：节点只要还挂着存活题目就不允许删除，必须先把题目移到别的知识点。
+    // 只数 question.deleted_at IS NULL 的题（软删的题不算挂载）。
+    // dry-run 也回填 blocked_by_questions 供调用方预检，但不拦截预检本身。
+    const linkedQuestions = this.questions.countByKnowledgeId(id)
     if (opts.dryRun) {
       return {
         ok: true,
         dry_run: true,
         reparented_children: children.map((c) => c.knowledge_id),
         affected_relations: affectedRelations,
+        blocked_by_questions: linkedQuestions,
+        ...(linkedQuestions > 0
+          ? { error: `该知识点挂载了 ${linkedQuestions} 道题目，需先移动题目后才能删除` }
+          : {}),
+      }
+    }
+    if (linkedQuestions > 0) {
+      return {
+        ok: false,
+        reparented_children: [],
+        affected_relations: affectedRelations,
+        blocked_by_questions: linkedQuestions,
+        error: `该知识点挂载了 ${linkedQuestions} 道题目，需先移动题目后才能删除`,
       }
     }
     // 子节点上提：挂到被删节点的父节点（顶层节点删除则子节点变顶层）
@@ -1919,8 +2004,226 @@ export class KnowledgeService {
       ok,
       reparented_children: children.map((c) => c.knowledge_id),
       affected_relations: affectedRelations,
+      blocked_by_questions: 0,
     }
   }
+
+  /**
+   * **分裂**：把一个正文过长的节点按分割点切开，各段变成它的子节点，
+   * 原节点自身退化成**空壳容器**（标题保留、正文清空）。
+   *
+   * 为什么需要它：正文一长，一个节点里塞十几个 `##` 小节，既检索不准
+   * （整块 embed 语义被平均化），也没法分别复习。此前的做法是「新建 N 个子节点
+   * → 把内容一段段贴过去 → 再回来删掉原节点里的那些段落」——三步手工操作，
+   * 极易漏段、也很容易把原节点删掉导致复习进度归零。这里一次做完。
+   *
+   * 语义（与用户确认过的口径一致）：
+   * - **可多刀**：`segments` 给几段就切几刀，全部挂成原节点的子节点。
+   * - 每段**必须给标题**——分裂出来的节点要有自己的名字，否则树里认不出讲什么。
+   * - 内容的取法三选一，优先级 `content` > `marker` > `split_at`：
+   *   1. 显式 `content`（调用方自己切好了，最精确）
+   *   2. `marker`：原文中某一行以它开头 → 该行起、到下一段起点前
+   *   3. `split_at`：字符偏移
+   * - 切完后原节点正文**清空**（`content=''`）。剩余内容不会留在原节点里——
+   *   分裂的前提是「整块都要下移」，留一截在原节点的语义会和「新增子节点」混淆。
+   * - 原节点标题、标签、复习进度、已挂题目、关系**全部原地保留**
+   *   （这正是相比「建新的再删旧的」的核心优势）。
+   *
+   * 失败即中止：分割点非法时**一个节点都不建**，避免留下半成品让人手工收拾。
+   */
+  split(id: string, segments: SplitSegmentInput[]): SplitResult {
+    const node = this.repo.findById(id)
+    if (!node) {
+      return { ok: false, error: `知识点不存在: ${id}`, code: 'NOT_FOUND' }
+    }
+    if (!Array.isArray(segments) || segments.length === 0) {
+      return {
+        ok: false,
+        error: '至少要给一段（segments 不能为空）',
+        code: 'NO_SEGMENTS',
+      }
+    }
+
+    const source = node.content ?? ''
+
+    // ---- 1. 先把每一段的正文和标题全部算出来，全过了才动库 ----
+    // 任意一段失败就整体中止：分裂是批量写，半途失败会留下半成品树。
+    type Planned = { title: string; content: string; knowledge_type?: KnowledgeType }
+    const planned: Planned[] = []
+    const usedTitles = new Set<string>()
+
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i]!
+      const title = (seg.title ?? '').trim()
+      if (!title) {
+        return {
+          ok: false,
+          error: `第 ${i + 1} 段缺少标题（title 必填，分裂出的子节点需要名字）`,
+          code: 'NO_SEGMENTS',
+        }
+      }
+      // 同一次分裂里出现同名子节点 → 树里两个「同名的兄弟」，几乎肯定是笔误
+      if (usedTitles.has(title)) {
+        return {
+          ok: false,
+          error: `第 ${i + 1} 段标题与前面的段重复：「${title}」`,
+          code: 'EMPTY_SEGMENT',
+        }
+      }
+      usedTitles.add(title)
+
+      let content: string
+      if (typeof seg.content === 'string') {
+        // 显式给了正文：以它为准（调用方自己切好了）
+        content = seg.content
+      } else if (seg.marker) {
+        // 按标记行定位：该行起，到「下一段的起点」为止
+        const start = findMarkerOffset(source, seg.marker)
+        if (start < 0) {
+          return {
+            ok: false,
+            error: `第 ${i + 1} 段的分割标记在原文里找不到：「${seg.marker}」`,
+            code: 'INVALID_MARKER',
+          }
+        }
+        content = source.slice(start, this.nextSegmentBoundary(source, segments, i))
+      } else if (typeof seg.split_at === 'number') {
+        if (seg.split_at < 0 || seg.split_at > source.length) {
+          return {
+            ok: false,
+            error: `第 ${i + 1} 段的 split_at 越界（${seg.split_at}，原文共 ${source.length} 字符）`,
+            code: 'INVALID_MARKER',
+          }
+        }
+        content = source.slice(seg.split_at, this.nextSegmentBoundary(source, segments, i))
+      } else {
+        return {
+          ok: false,
+          error:
+            `第 ${i + 1} 段没有给内容来源：需要 content / marker / split_at 三者之一。` +
+            '推荐用 marker（如 "## 三、展开三个分量"）——比字符偏移稳，正文改几个字也不会错位',
+          code: 'NO_SEGMENTS',
+        }
+      }
+
+      content = content.trim()
+      if (!content) {
+        return {
+          ok: false,
+          error: `第 ${i + 1} 段（${title}）切出来是空的——分割点可能重合了`,
+          code: 'EMPTY_SEGMENT',
+        }
+      }
+      planned.push({
+        title,
+        content,
+        ...(seg.knowledge_type ? { knowledge_type: seg.knowledge_type } : {}),
+      })
+    }
+
+    // ---- 2. 落库：建子节点（继承标签/类型，复习进度不继承——新节点是新的学习单元）----
+    const created: Knowledge[] = []
+    try {
+      for (const p of planned) {
+        const r = this.create({
+          title: p.title,
+          content: p.content,
+          parent_id: id,
+          // 标签与形态跟着原节点走：分裂只是拆分粒度，不该改变它的归类
+          tag_ids: node.tag_ids,
+          knowledge_type: p.knowledge_type ?? node.knowledge_type,
+          difficulty: node.difficulty,
+          source: 'import',
+        })
+        created.push(r)
+      }
+    } catch (e) {
+      // 已经建出来的子节点保留（回滚会连它们的正文一起丢），但如实报告失败，
+      // 调用方可用返回的 children 接着处理，不会重复建。
+      return {
+        ok: false,
+        children: created,
+        error: `建子节点时失败（已建 ${created.length}/${planned.length} 个）：${(e as Error).message}`,
+        code: 'WRITE_FAILED',
+      }
+    }
+
+    // ---- 3. 原节点退化为空壳：正文清空，其余（标题/标签/进度/题目/关系）不动 ----
+    const beforeLen = source.length
+    let emptied: Knowledge | null
+    try {
+      emptied = this.update(id, { content: '' })
+    } catch (e) {
+      return {
+        ok: false,
+        children: created,
+        error:
+          `子节点已建好（${created.length} 个），但清空原节点正文失败：${(e as Error).message}。` +
+          '原节点正文仍在，可能导致内容重复，请手工清空',
+        code: 'WRITE_FAILED',
+      }
+    }
+    if (!emptied) {
+      return {
+        ok: false,
+        children: created,
+        error: '子节点已建好，但原节点回读失败',
+        code: 'WRITE_FAILED',
+      }
+    }
+
+    return {
+      ok: true,
+      parent: emptied,
+      children: created,
+      moved_chars: beforeLen - (emptied.content?.length ?? 0),
+      leftover_chars: emptied.content?.length ?? 0,
+      md_check: created.map((c) => ({
+        knowledge_id: c.knowledge_id,
+        title: c.title,
+        md_check: checkContentMarkdown(c.content),
+      })),
+    }
+  }
+
+  /**
+   * 第 `i` 段的右边界：取「后面所有段里最靠前的那个分割起点」。
+   *
+   * 为什么不是「下一段的起点」：调用方可能乱序给 marker，也可能只给部分段
+   * 的 marker（其余用 content 显式给）。取后面所有已知起点的最小值，能保证
+   * 切出来的各段**不重叠**，也不会因为顺序问题切出一段空内容。
+   * 后面都没有起点时切到文末。
+   */
+  private nextSegmentBoundary(source: string, segments: SplitSegmentInput[], i: number): number {
+    let boundary = source.length
+    for (let j = i + 1; j < segments.length; j++) {
+      const s = segments[j]!
+      let at = -1
+      if (s.marker) at = findMarkerOffset(source, s.marker)
+      else if (typeof s.split_at === 'number') at = s.split_at
+      if (at >= 0 && at < boundary) boundary = at
+    }
+    return boundary
+  }
+}
+
+/**
+ * 在原文里找「以某行开头」的位置，返回该行首的字符偏移；找不到返回 -1。
+ *
+ * 用行首匹配而不是 `indexOf`：`## 三、要点` 这种标题在正文里可能被
+ * 引用/举例提到，裸 `indexOf` 会切在错误的位置（甚至切在解释文字中间）。
+ * 行首匹配能避开绝大多数这类误命中。
+ */
+function findMarkerOffset(source: string, marker: string): number {
+  const m = (marker ?? '').trim()
+  if (!m) return -1
+  const lines = source.split('\n')
+  let offset = 0
+  for (const line of lines) {
+    if (line.trimStart().startsWith(m)) return offset + (line.length - line.trimStart().length)
+    offset += line.length + 1 // +1 为换行符
+  }
+  return -1
 }
 
 /**

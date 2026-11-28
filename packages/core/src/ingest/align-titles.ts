@@ -13,6 +13,7 @@
 
 import { chatDetailed, loadConfig, LLMError, type LLMConfig } from '../llm/client.js'
 import { repairJsonText } from '../llm/json-repair.js'
+import { indexedItems, pickIndex, pickString } from './indexed-json.js'
 import { mergeKey } from './knowledge-merge.js'
 import type { ChatFn } from './extract.js'
 import type { MergeInputNode } from './knowledge-merge.js'
@@ -71,7 +72,10 @@ export const ALIGN_SYSTEM_PROMPT = `你在校对「同一份教材的新旧两�
 - 一个库里标题最多用一次。
 - **拿不准就不要输出**。漏对齐只是多一条记录；错对齐会让两个知识点互相覆盖。
 
-输出 JSON：{"renames":[{"index":12,"title":"库里那个标题的原样文字"}]}`
+输出 JSON（**以编号为键**，编号就是上面 # 后面的整数）：
+{"renames":{"12":"库里那个标题的原样文字"}}
+也可以输出数组：{"renames":[{"index":12,"title":"库里那个标题的原样文字"}]}
+但**每一条都必须带编号**——没有编号的条目会被整条丢弃。`
 
 /** 全树前序编号。模型只认编号，不认路径——路径里一个空格不同就指错人。 */
 export function flattenForAlign(nodes: MergeInputNode[]): {
@@ -155,34 +159,64 @@ export async function alignTitles(
     warnings.push(`标题对齐返回的不是合法 JSON（前 120 字：${raw.slice(0, 120)}），本次不对齐`)
     return { renames: [], warnings }
   }
-  const list = (parsed as { renames?: unknown })?.renames
-  if (!Array.isArray(list)) {
-    warnings.push('标题对齐结果里没有 renames 数组，本次不对齐')
+  // `valueKey='title'`：模型常把 renames 写成「编号 → 库里原标题」的映射
+  const items = indexedItems(parsed, ['renames', 'items', 'results', 'data'], 'title')
+  if (items.length === 0) {
+    warnings.push(
+      `标题对齐结果里没有可解析的 renames（原始前 120 字：${JSON.stringify(parsed).slice(0, 120)}），本次不对齐`,
+    )
     return { renames: [], warnings }
   }
 
-  // 逐条校验：编号必须存在、标题必须**逐字**来自旧清单、不能重复用同一个旧标题
+  // 逐条校验：编号必须存在、标题必须来自旧清单、不能重复用同一个旧标题。
+  //
+  // 标题的比对放宽成 `mergeKey`（剥掉英文括注与标点）：模型经常把
+  // `CSMA/CD 协议（CSMA/CD Protocol）` 抄成 `CSMA/CD协议`，逐字比对会判「模型自己造的名字」；
+  // 但落库时**一律写回库里的原标题**（`target.title`），不会把模型的措辞带进库。
   const byTitle = new Map(existing.map((e) => [e.title, e]))
+  const byKey = new Map<string, ExistingNode>()
+  for (const e of existing) {
+    const k = mergeKey(e.title)
+    if (!byKey.has(k)) byKey.set(k, e)
+  }
   const used = new Set<string>()
   const renames: AlignRename[] = []
-  for (const item of list) {
-    const idx = Number((item as AlignRename)?.index)
-    const title = String((item as AlignRename)?.title ?? '').trim()
+  for (const it of items) {
+    const idx = pickIndex(it)
+    if (idx === undefined) continue
     const node = index.get(idx)
     if (!node) {
       warnings.push(`对齐结果里的编号 #${idx} 不存在，已忽略`)
       continue
     }
-    const target = byTitle.get(title)
+    const rawTitle = pickString(it, [
+      'title',
+      'new_title',
+      'old_title',
+      'library_title',
+      'target_title',
+      'rename_to',
+      'to',
+      'name',
+      'value',
+      '库里标题',
+      '库标题',
+      '标题',
+    ])
+    if (!rawTitle) {
+      warnings.push(`对齐结果 #${idx} 没给标题，已忽略`)
+      continue
+    }
+    const target = byTitle.get(rawTitle) ?? byKey.get(mergeKey(rawTitle))
     if (!target) {
-      warnings.push(`对齐结果里的标题「${title}」不在库清单里（模型自己造的名字），已忽略`)
+      warnings.push(`对齐结果里的标题「${rawTitle}」不在库清单里（模型自己造的名字），已忽略`)
       continue
     }
-    if (used.has(title)) {
-      warnings.push(`标题「${title}」被指认了两次，只保留第一次`)
+    if (used.has(target.title)) {
+      warnings.push(`标题「${target.title}」被指认了两次，只保留第一次`)
       continue
     }
-    if (mergeKey(node.title) === mergeKey(title)) {
+    if (mergeKey(node.title) === mergeKey(target.title)) {
       // 标题本来就一样（只差括注），改不改都不影响匹配，白改还可能丢信息
       continue
     }
@@ -197,13 +231,14 @@ export async function alignTitles(
       )
       continue
     }
-    used.add(title)
-    renames.push({ index: idx, title })
+    used.add(target.title)
+    // 用**库里原标题**，不是模型抄回来的那个：模型可能漏了括注或改了空格
+    renames.push({ index: idx, title: target.title })
   }
 
   // 真改了却一个都没匹配上的，说明对齐方向可能整体错了——报出来
-  if (list.length > 0 && renames.length === 0) {
-    warnings.push(`对齐结果 ${list.length} 条全部没通过校验（详见上面的逐条说明）`)
+  if (items.length > 0 && renames.length === 0) {
+    warnings.push(`对齐结果 ${items.length} 条全部没通过校验（详见上面的逐条说明）`)
   }
   void text
   return { renames, warnings }

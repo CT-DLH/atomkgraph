@@ -52,6 +52,12 @@ export interface FigureOptions {
   minArea?: number
   pages?: number[]
   force?: boolean
+  /**
+   * 整页位图页（教材常见「整页 JPX 图 + 可读 OCR 文本层」）启用位图子图检测：
+   * 涂白文字 → 非白连通域 → 合并相邻子框。默认关，因为矢量竞赛卷用不到，
+   * 而且开启后每页多一次整页栅格化。
+   */
+  rasterRegions?: boolean
   timeoutMs?: number
 }
 
@@ -81,6 +87,27 @@ function pickPython(explicit?: string): string {
   return 'python'
 }
 
+/**
+ * 把侧车的「静默页」诊断变成人能看懂的 problems。
+ *
+ * 抽成纯函数是为了能钉测试：过去这类页产出 0 张图却什么也不报，
+ * 流水线一路绿灯，用户以为「这份教材没有图」。
+ */
+export function figureDiagnosticsProblems(
+  diag: { silent_pages?: number[] } | undefined,
+  rasterRegions: boolean,
+): string[] {
+  const silent = diag?.silent_pages ?? []
+  if (!silent.length) return []
+  const list = silent.slice(0, 12).join(', ') + (silent.length > 12 ? '…' : '')
+  return [
+    rasterRegions
+      ? `第 ${list} 页是整页位图，位图子图检测也没找到图（这些页可能本来就没有插图）`
+      : `第 ${list} 页是整页位图（矢量聚簇不适用），本次产出 0 张图；` +
+        '若要从位图里裁插图，请开启 rasterRegions（CLI: --raster-figures）',
+  ]
+}
+
 /** 区域提取：调 python 侧车（PyMuPDF 画矢量图，比例尺与页面无关）。 */
 export async function extractFigures(pdfPath: string, opts: FigureOptions = {}): Promise<FigureResult> {
   const problems: string[] = []
@@ -95,6 +122,7 @@ export async function extractFigures(pdfPath: string, opts: FigureOptions = {}):
   if (opts.minArea !== undefined) args.push('--min-area', String(opts.minArea))
   if (opts.pages?.length) args.push('--pages', opts.pages.join(','))
   if (opts.force) args.push('--force')
+  if (opts.rasterRegions) args.push('--raster-regions')
 
   const r = await runProcess(pickPython(opts.python), args, { timeoutMs: opts.timeoutMs ?? 180_000 })
   if (!r.stdout.trim()) {
@@ -103,6 +131,12 @@ export async function extractFigures(pdfPath: string, opts: FigureOptions = {}):
   let parsed: {
     error?: string
     pages?: Array<{ page: number; width?: number; height?: number; regions: Array<Record<string, unknown>> }>
+    diagnostics?: {
+      raster_regions_enabled?: boolean
+      fullpage_raster_pages?: number
+      silent_pages?: number[]
+      regions_total?: number
+    }
     ms?: number
   }
   try {
@@ -111,6 +145,10 @@ export async function extractFigures(pdfPath: string, opts: FigureOptions = {}):
     return { regions: [], problems: [`配图侧车输出不是 JSON：${r.stdout.slice(0, 200)}`], ms: 0 }
   }
   if (parsed.error) return { regions: [], problems: [parsed.error], ms: parsed.ms ?? 0 }
+
+  // 整页位图 + 无矢量绘图 + 0 区域：过去是**完全静默**的（王道教材 p14–18 产出 0 张图，
+  // 流水线照常报成功）。现在至少要说清「为什么没有图」以及「怎么才能拿到」。
+  problems.push(...figureDiagnosticsProblems(parsed.diagnostics, !!opts.rasterRegions))
 
   const regions: FigureRegion[] = []
   for (const p of parsed.pages ?? []) {

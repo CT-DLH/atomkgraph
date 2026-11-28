@@ -15,8 +15,9 @@
 // （`一、单项选择题` + `01.` + 同号答案）。竞赛卷是「题和答案各一个文件、题号是
 // `一、二、` 和 `(1)(2)`」，确定性规则吃不下，得先知道哪两份该配成一组。
 
-import { readdirSync, statSync } from 'node:fs'
-import { extname, join, relative } from 'node:path'
+import { readFileSync, readdirSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { extname, join, relative, resolve } from 'node:path'
 
 import { chat, loadConfig, LLMError } from '../llm/client.js'
 import { repairJsonText } from '../llm/json-repair.js'
@@ -38,6 +39,12 @@ export interface CorpusFile {
   hints: FileHints
   /** 正文开头一小段：乱码文件在这里就会露馅，比 verdict 更直观 */
   head: string
+  /** 文件字节 hash（parse 层算的）：用来认出「同一份内容换了个文件名」 */
+  content_hash?: string
+  /** 与哪一份内容重复；同 hash 时先出现的那份保留，后面这份标重复 */
+  duplicate_of?: string
+  /** 原始载体：pptx/docx 是转写后的文本，讲解材料与试卷要走不同链路 */
+  source_kind?: 'pdf' | 'docx' | 'pptx' | 'text'
   error?: string
 }
 
@@ -94,19 +101,86 @@ export interface CorpusPlan {
 
 const HEAD_CHARS = 160
 const MAX_FILES = 400
+const SOURCE_EXTS = new Set(['.pdf', '.md', '.markdown', '.txt'])
 
-/** 递归列出 PDF。 */
-function listPdfs(dir: string): string[] {
-  const out: string[] = []
-  const walk = (d: string): void => {
-    for (const e of readdirSync(d)) {
-      const p = join(d, e)
-      if (statSync(p).isDirectory()) walk(p)
-      else if (extname(p).toLowerCase() === '.pdf') out.push(p)
+/**
+ * 递归时**不进入**的目录名。这些不是语料，混进来会把 `MAX_FILES=400` 的名额吃光：
+ * 实测一次 `--text-dir` 传空导致把项目根目录当语料目录，编目收了
+ * `node_modules` 里 400 个 README，真正的清洗产物一份都没进清单。
+ *
+ * 只按目录名判断（不含路径），所以用户真把一个叫 `dist` 的文件夹当语料根目录时
+ * 仍然能扫——被跳过的是它的子目录，不是它自己。
+ */
+const SKIP_WALK_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.cache',
+  '.workbuddy',
+  '.venv',
+  'venv',
+  '__pycache__',
+  'dist',
+  'build',
+  '.next',
+  '.turbo',
+  'coverage',
+])
+
+/**
+ * 解析 CLI 的 `--text-dir`（逗号分隔，可多个目录）。
+ *
+ * **必须先滤空串再 `resolve`**：`resolve('')` 等于当前工作目录，早期写法是
+ * `(raw ?? '').split(',').map(s => resolve(s.trim())).filter(Boolean)`，
+ * 于是「没传这个参数」变成「把整个项目根目录当转写目录」——filter 滤不掉
+ * 一个已经变成绝对路径的非空字符串。抽成函数是为了让这条钉在测试里（3-12）。
+ */
+export function parseTextDirs(raw: string | undefined): string[] {
+  return (raw ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => resolve(s))
+}
+
+/**
+ * 递归列出**可解析的源文件**：PDF，以及 Office 转写出来的 Markdown / 纯文本。
+ *
+ * 只认 PDF 的代价实测过：15 份初中资料里 2 份 docx + 2 份 pptx 在编目阶段被静默丢掉，
+ * 模型做全局规划时压根不知道它们存在。「读取时先把材料都转成文字」说的就是这个。
+ * `extraRoots` 用来挂转写产物目录；转写件的前缀会写进 rel，便于模型区分来源。
+ */
+function listSources(roots: string[], skipPdf = false): Array<{ path: string; rel: string }> {
+  const out: Array<{ path: string; rel: string }> = []
+  const seen = new Set<string>()
+  for (let i = 0; i < roots.length; i++) {
+    const root = roots[i]!
+    const prefix = i === 0 ? '' : 'office/'
+    const walk = (d: string): void => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const p = join(d, e.name)
+        // 跳过构建产物/依赖缓存目录：它们不是语料，还会把 MAX_FILES 名额吃光
+        if (e.isDirectory() && SKIP_WALK_DIRS.has(e.name)) continue
+        if (e.isDirectory()) walk(p)
+        else {
+          const ext = extname(p).toLowerCase()
+          if (SOURCE_EXTS.has(ext) && !(skipPdf && ext === '.pdf') && !seen.has(p)) {
+            seen.add(p)
+            out.push({ path: p, rel: join(prefix, relative(root, p)) })
+          }
+        }
+      }
     }
+    walk(root)
   }
-  walk(dir)
-  return out.sort()
+  return out.sort((a, b) => a.rel.localeCompare(b.rel, 'zh-CN'))
+}
+
+/** 从转写产物名（xxx.pptx.md）认出原始载体；认不出就当纯文本。导出给测试用。 */
+export function sourceKindOf(rel: string, ext: string): CorpusFile['source_kind'] {
+  if (ext === '.pdf') return 'pdf'
+  const m = rel.match(/\.(docx|pptx)\.md$/i)
+  if (m) return (m[1]!.toLowerCase() as 'docx' | 'pptx')
+  return 'text'
 }
 
 const CN_NUM = '一二三四五六七八九十百'
@@ -129,7 +203,8 @@ export function readHints(basename: string): FileHints {
 
   if (/试题及答案|试题及参考答案|试题及答案解析|试题及解答/.test(basename)) hints.role = 'combined'
   else if (/答案解析|参考答案|答案/.test(basename)) hints.role = 'answers'
-  else if (/试题|试卷/.test(basename)) hints.role = 'questions'
+  // 「题干 / 练习 / 压轴题」是教辅里的题目卷，认不出会让整份卷子在清单里显示为「没有线索」
+  else if (/试题|试卷|题干|练习|压轴题|作业/.test(basename)) hints.role = 'questions'
   return hints
 }
 
@@ -150,19 +225,35 @@ function digest(markdown: string): string {
  */
 export async function catalogCorpus(
   root: string,
-  opts: { maxFiles?: number; onFile?: (f: CorpusFile, i: number, total: number) => void } = {},
+  opts: {
+    maxFiles?: number
+    /** Office 转写产物目录（可多个）：与 root 一起构成全局视图 */
+    extraDirs?: string[]
+    /**
+     * 只收 Markdown / 纯文本，跳过 PDF。
+     *
+     * 视觉清洗链路（R59）产出 `.clean.md` 后，下游**只该认这份 md**；
+     * 若还把同目录的原 PDF 一起编目，就会重新读到脏文本层（甚至整本被判成扫描件）。
+     */
+    skipPdf?: boolean
+    onFile?: (f: CorpusFile, i: number, total: number) => void
+  } = {},
 ): Promise<CorpusFile[]> {
-  const all = listPdfs(root)
-  const paths = all.slice(0, opts.maxFiles ?? MAX_FILES)
+  const items = listSources([root, ...(opts.extraDirs ?? [])], opts.skipPdf ?? false).slice(0, opts.maxFiles ?? MAX_FILES)
   const files: CorpusFile[] = []
-  for (let i = 0; i < paths.length; i++) {
-    const path = paths[i]!
+  // 同一份内容换个文件名（实测这批资料里就有硬链接副本）：必须让模型看见「这两份是重复的」，
+  // 否则它会把两份都当成独立材料规划进去，后面抽题就是整批重复。
+  const hashOwner = new Map<string, string>()
+  for (let i = 0; i < items.length; i++) {
+    const { path, rel } = items[i]!
     const id = `f${i + 1}`
-    const rel = relative(root, path)
     const hints = readHints(rel.replace(/\\/g, '/').split('/').pop() ?? rel)
+    const source_kind = sourceKindOf(rel, extname(path).toLowerCase())
     let entry: CorpusFile
     try {
       const doc = await parseFile(path, { ocr: 'off', useCache: true })
+      const owner = hashOwner.get(doc.content_hash)
+      if (!owner) hashOwner.set(doc.content_hash, id)
       entry = {
         id,
         path,
@@ -172,11 +263,17 @@ export async function catalogCorpus(
         layer: doc.text_layer?.verdict ?? 'usable',
         hints,
         head: digest(doc.markdown),
+        content_hash: doc.content_hash,
+        source_kind,
+        ...(owner ? { duplicate_of: owner } : {}),
       }
     } catch (e) {
       // 无文本层不是「读失败」，而是「这份文件需要视觉」——两者要分开记，
       // 否则规划阶段会把纯扫描件当成坏文件跳过。
       const emptyDoc = e instanceof ParseError && e.code === 'EMPTY_DOCUMENT'
+      const hash = createHash('sha256').update(readFileSync(path)).digest('hex')
+      const owner = hashOwner.get(hash)
+      if (!owner) hashOwner.set(hash, id)
       entry = {
         id,
         path,
@@ -188,11 +285,14 @@ export async function catalogCorpus(
         // 这里必须写明「是扫描件、不是空文件」：清单里只写「0页0字」时，模型会把真卷子
         // 判成「残缺件，跳过」（实测 14 届第二次补赛 A/B 两份就是这么被判死的）
         head: emptyDoc ? '（整份无文本层：扫描件，需要视觉 OCR，不是空文件）' : '',
+        content_hash: hash,
+        source_kind,
+        ...(owner ? { duplicate_of: owner } : {}),
         ...(emptyDoc ? {} : { error: (e as Error).message.slice(0, 120) }),
       }
     }
     files.push(entry)
-    opts.onFile?.(entry, i + 1, paths.length)
+    opts.onFile?.(entry, i + 1, items.length)
   }
   return files
 }
@@ -204,11 +304,18 @@ export async function catalogCorpus(
 export const CORPUS_PLAN_SYSTEM_PROMPT = `你是语料编目员。给你一批试卷文件的清单（文件名、页数、字数、文本层状态、正文开头），
 你的任务**只是把它们分成「卷组」**，不做别的：不抽题、不总结题目内容、不猜测题目数量。
 
-一个「卷组」= 一场考试的全部材料。判断依据按可靠性排序：
-1. 文件名里的届次（第一届全国大学生数学竞赛、第十二届…）——**不同届绝不合并**；
+一个「卷组」= 一套互相配套的材料（一场考试的全部材料，或一次课/一次作业的题干与答案）。判断依据按可靠性排序：
+1. 文件名里能唯一标识同一批材料的编号：**届次**（第一届全国大学生数学竞赛、第十二届…）、**讲次**（第 2 讲、第四讲）、**日期或批次**（10.27 作业）——**编号不同的绝不合并**；
 2. 轮次：初赛 / 补赛 / 第二次补赛 是**不同场次**，必须分开；
-3. 类别：数学A类、数学B类、非数学A类、非数学B类、数学专业类、非数学专业类 —— 题目不同，**必须分开**；
-4. 文件名里的卷别后缀：「试题」「答案解析」「试题及参考答案」。
+3. 类别：数学A类、数学B类、非数学A类、非数学B类、数学专业类、非数学专业类、A+ / 人教版 等 —— 题目不同，**必须分开**；
+4. 文件名里的卷别后缀：「试题」「题干」「练习」「作业」「答案解析」「参考答案」「试题及参考答案」。
+
+【清单里不只有试卷】
+讲义、课堂笔记、知识点梳理、课件（pptx 转写）、作业范文、随堂精析这类**讲解材料不是题库输入**：
+把它们放进 action="skip" 的组，reason 写清「讲解材料，应走知识点链路，不应抽成题目」。
+它们通常页数多、正文以叙述为主、几乎没有题号；正文开头会给出线索。
+只有「题目 + 可选答案册」才进 pair / single 组。
+上面「届次/轮次/类别」规则只在清单里确实出现这些线索时适用，没有就按讲次、材料类型、题干/答案配对来分，别硬套。
 
 每份文件的 role 四选一：
 - "questions"：只有题目，没有答案；
@@ -238,7 +345,17 @@ function buildPlanUserPrompt(files: CorpusFile[]): string {
     const tag = [h.edition, h.track, h.round, h.role].filter(Boolean).join(' / ') || '（文件名没有线索）'
     const layer =
       f.layer === 'usable' ? '可读' : f.layer === 'mojibake' ? '乱码' : f.layer === 'empty' ? '无文本层' : '近扫描'
-    return `${f.id} | ${tag} | ${layer} ${f.pages}页 ${f.chars}字 | ${f.rel.replace(/\\/g, '/')}`
+    // 全局视图不能只有文件名：重复标记、载体、正文开头都是模型判断「这份到底是什么」的依据。
+    // 实测只给「0页0字 + 文件名」时，扫描卷被判成残缺件、讲义被判成试卷。
+    const flags = [
+      f.duplicate_of ? `与 ${f.duplicate_of} 内容完全相同` : '',
+      f.source_kind && f.source_kind !== 'pdf' ? `由 ${f.source_kind} 转写的文本` : '',
+    ].filter(Boolean).join('；')
+    const head = f.head ? ` | 开头：${f.head.replace(/\s+/g, ' ').slice(0, 70)}` : ''
+    return (
+      `${f.id} | ${tag} | ${layer} ${f.pages}页 ${f.chars}字` +
+      `${flags ? ` | ${flags}` : ''}${head} | ${f.rel.replace(/\\/g, '/')}`
+    )
   })
   return `共 ${files.length} 份文件：\n\n${lines.join('\n')}\n\n请按规则分组并输出 JSON。`
 }
@@ -255,6 +372,20 @@ interface RawPlan {
 
 const VALID_ROLES: FileRole[] = ['questions', 'answers', 'combined', 'duplicate']
 const VALID_ACTIONS: GroupAction[] = ['pair', 'single', 'skip']
+
+/**
+ * 讲解材料（讲义 / 课堂笔记 / 课件 / 范文 / 精析）不是题库输入。
+ *
+ * 实测（15 份初中资料）：救援规则原本把「文本层不可读 + 被模型 skip」的文件一律改判成
+ * 视觉试卷，结果两份「课堂笔记」被强行塞进题库，覆盖了模型「讲解材料应跳过」的正确判断。
+ * 那条规则是在「整批都是竞赛卷」的前提下写的，语料一杂就不再成立。
+ * 判据保守：只认转写件（pptx/docx）和文件名里明确的讲解词，普通「第 N 讲」不动。
+ */
+const EXPLANATORY_NAME = /笔记|讲义|课件|精析|范文|小灶|课堂|知识点梳理|教材/
+function isExplanatory(f: CorpusFile): boolean {
+  if (f.source_kind === 'pptx' || f.source_kind === 'docx') return true
+  return EXPLANATORY_NAME.test(f.rel.replace(/\\/g, '/'))
+}
 
 /** 去掉模型偶尔加的 ```json 围栏。 */
 function stripFence(s: string): string {
@@ -274,7 +405,7 @@ export async function planCorpus(
   files: CorpusFile[],
   opts: { maxTokens?: number; onRetry?: (info: { attempt: number; kind: string; delayMs: number }) => void } = {},
 ): Promise<CorpusPlan> {
-  if (files.length === 0) throw new Error('语料目录里没有 PDF')
+  if (files.length === 0) throw new Error('语料目录里没有可解析的源文件')
 
   const conf = loadConfig('SPLIT')
   const raw = await withTransientRetry(
@@ -384,7 +515,11 @@ export function normalizePlan(root: string, files: CorpusFile[], raw: RawPlan): 
     const lift: PlannedFile[] = []
     for (const p of g.files) {
       const f = byId.get(p.file_id)
-      if (f && f.layer !== 'usable') lift.push(p)
+      if (f && isExplanatory(f) && f.layer !== 'usable') {
+        // 讲解材料不是试卷：模型判 skip 是对的，不覆盖它，但要留痕说明该走哪条链路
+        keep.push(p)
+        warnings.push(`${g.title}：${p.file_id} 是讲解材料且文本层不可读，保留「跳过」（应走知识点链路）`)
+      } else if (f && f.layer !== 'usable') lift.push(p)
       else keep.push(p)
     }
     if (!lift.length) continue

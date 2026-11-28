@@ -42,7 +42,15 @@ const CHAPTER_RE = /^\s*第\s*([0-9]{1,3}|[一二三四五六七八九十]+)\s*�
 /** `1.1标题` / `1.1.1标题`；至少一个点号组 */
 const SECTION_RE = /^\s*(\d{1,2}(?:\.\d{1,2}){1,2})\s*([^\d\s.·].*)$/
 const EXERCISE_RE = /习题|练习|考题|真题/
-const ANSWER_RE = /答案|解析/
+/**
+ * 答案节标题。
+ *
+ * 以前是裸 `/答案|解析/`，于是「4.2.5 地址**解析**协议（ARP）」这种正文章节被当成答案节：
+ * 4.2 的 87 道题全部去配 ARP 那 2 段正文，真正的「4.2.9 答案与解析」反成孤儿，
+ * 85 道题静默标 answer_missing（实测第4章）。判据必须收窄到「整节是答案」的形态：
+ * 要么紧跟习题出现（同父节下有 exercise 兄弟），要么标题就是「答案」/「答案与解析」这种词。
+ */
+const ANSWER_RE = /^\s*(?:参考)?答案(?:\s*(?:与|和|及)\s*解析)?\s*$|答案与解析|参考答案|答案解析/
 const SUMMARY_RE = /小结|疑难点|本章回顾/
 
 function kindOf(title: string): SectionKind {
@@ -108,12 +116,14 @@ function isAncestorLabel(anc: string, desc: string): boolean {
 }
 
 function findBodyStart(lines: string[]): number {
+  const arr = lines
   const isHeadingish = (s: string): boolean => SECTION_RE.test(s) || CHAPTER_RE.test(s)
-  for (let i = 0; i < lines.length; i++) {
-    if (!isHeadingish(lines[i] ?? '')) continue
+  let found = 0
+  for (let i = 0; i < arr.length; i++) {
+    if (!isHeadingish(arr[i] ?? '')) continue
     let k = i + 1
-    while (k < lines.length && !(lines[k] ?? '').trim()) k++
-    const next = (lines[k] ?? '').trim()
+    while (k < arr.length && !(arr[k] ?? '').trim()) k++
+    const next = (arr[k] ?? '').trim()
     if (next.length >= 25 && !isHeadingish(next)) {
       // 正文第一行常常是**小节标题**（`1.1计算机网络概述` 的下一行就是 `1.1.1…`），
       // 而真正挨着正文的是 `1.1.1`。只回看一行会把 1.1 整层切掉，
@@ -133,11 +143,49 @@ function findBodyStart(lines: string[]): number {
         start = back
         top = lab
       }
-      return start
+      found = start
+      break
     }
   }
-  return 0
+  return extendToOpeningChapter(lines, found, isHeadingish)
 }
+
+/**
+ * 把起点往前补到「文档开头的那个章标题」。
+ *
+ * 场景：按章切出来的清洗产物（`vision-clean --pages 63-139`）第一页只有 `# 第3章 数据链路层`，
+ * 紧跟其后是「考纲内容」这类**短条目**，不是 ≥25 字的正文。上面那条判据会一路滑到第一个
+ * 正文小节（`3.1`），把章标题一起切掉 —— `--chapter 第3章` 便报「没匹配到任何章」，
+ * 而列出的「可选」全是被当成章的 3.1 / 3.2…（实测）。
+ *
+ * 两条限制，缺一条就会把目录当正文：
+ *   1. 章标题必须在**开头 3 个非空行**内（整本书的封面/前言不会以章标题打头）；
+ *   2. 章标题与起点之间**不能夹目录条目**（`1.1.1计算机网络的概念..3` 这种带页号的标题形行）。
+ *      只看条件 1 会栽在「章标题 + 目录块」的开头（测试 1-7 就是这么红的）。
+ */
+function extendToOpeningChapter(lines: string[], start: number, isHeadingish: (s: string) => boolean): number {
+  if (start <= 0) return start
+  let head = -1
+  let seen = 0
+  for (let i = 0; i < start && seen < 3; i++) {
+    const s = (lines[i] ?? '').trim()
+    if (!s || PAGE_MARK_RE.test(s) || s.startsWith('<!--')) continue
+    seen++
+    if (CHAPTER_RE.test(s)) {
+      head = i
+      break
+    }
+  }
+  if (head < 0) return start
+  for (let i = head + 1; i < start; i++) {
+    const s = (lines[i] ?? '').trim()
+    if (s && isHeadingish(s) && TOC_TAIL_RE.test(s)) return start
+  }
+  return head
+}
+
+/** 目录条目尾巴：`..3` / `·5` / `……28`（点导引 + 页码）。 */
+const TOC_TAIL_RE = /(?:[.·…]\s*){1,}\d{1,3}\s*$/
 
 /** 章节行 → { level, label, title }；不像标题返回 null。 */
 function asSection(

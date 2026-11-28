@@ -9,16 +9,70 @@
 // 这样「知识点粒度」与手动导入保持同源，不会出现两套标准。
 
 import type { KnowledgeType } from '@atomkgraph/shared'
+import { createHash } from 'node:crypto'
 import { chat, chatDetailed, loadConfig, LLMError, type LLMConfig } from '../llm/client.js'
 import { SPLIT_SYSTEM_PROMPT } from '../llm/split-prompt.js'
 import { withSpecRules } from '../llm/ingest-spec-prompt.js'
 import { parseSplitJson, type SplitNode } from '../services/import-service.js'
 import { titleKey, type FlatSection } from './outline.js'
 import { shapeSectionTree } from './shape-tree.js'
+import { repairKnowledgeFigures } from './knowledge-figures.js'
 import type { ChatFn } from './extract.js'
 
 /** 单次抽取的输入上限：超过就按段落切开分别抽（教材一节常 2000~5000 字）。 */
 const MAX_SECTION_CHARS = 2600
+
+/**
+ * 提示词/规范版本。**改了下面的 system prompt、拆解规则或导读要求就 +1。**
+ *
+ * 抽取检查点（`extract-checkpoint.ts`）按它作废历史结果。不 bump 的话，改完 prompt
+ * 重跑会命中旧结果——表现是「代码明明改了，输出一个字没变」，而且不报任何错。
+ * 这个数字是检查点唯一的正确性依赖，改 prompt 时不要忘。
+ */
+export const EXTRACT_PROMPT_VERSION = 3
+
+function sha1(text: string): string {
+  return createHash('sha1').update(text).digest('hex')
+}
+
+/**
+ * 一节抽取结果的缓存 key。
+ *
+ * 必须包含**所有会改变结果的输入**：正文、标题（标题进了 system prompt）、整形开关、
+ * 切块上限、maxTokens、提示词版本。少一项的表现是「改了参数却拿到旧结果」——
+ * 而且不报错，比直接失败更难查。
+ *
+ * 放在这里而不是检查点模块：默认值（2600 字 / 8192 tokens）就在本文件，
+ * 两处各写一份迟早会漂。
+ */
+export function sectionCacheKey(
+  sec: FlatSection,
+  opts: { shape?: boolean; maxSectionChars?: number; maxTokens?: number } = {},
+): string {
+  return sha1(
+    [
+      `v${EXTRACT_PROMPT_VERSION}`,
+      sec.path,
+      sec.title,
+      String(opts.shape !== false),
+      String(opts.maxSectionChars ?? MAX_SECTION_CHARS),
+      String(opts.maxTokens ?? 8192),
+      sha1(sec.body),
+    ].join('|'),
+  )
+}
+
+/**
+ * 导读结果的缓存 key。
+ *
+ * 必须与 `extractSectionGuide` 拼 payload 的方式一致（正文前 8000 字，或子节点清单
+ * 「标题 + 各自前 90 字」）：两边算的不是同一段文本，就会出现「正文改了但 key 没变」，
+ * 即拿旧导读覆盖新内容。
+ */
+export function guideCacheKey(sec: FlatSection): string {
+  // 直接用真正发给模型的那段文本：拼法只有一处，key 不可能与 payload 漂
+  return sha1([`g${EXTRACT_PROMPT_VERSION}`, sec.path, sha1(guideInput(sec).payload)].join('|'))
+}
 
 export interface ExtractKnowledgeOptions {
   cfg?: LLMConfig
@@ -66,7 +120,11 @@ export function sectionSystemPrompt(sec: FlatSection): string {
 4. 这一节若只有一个知识主题，就只输出一个节点，不要为凑数拆分。
 5. 本节末尾若是「习题精选」「答案与解析」，那是题库的料，**不要抽成知识点**。
 6. 不要在整节内容外面再包一层与本节标题同义的空壳（「××概述」「××维度」「××基本概念」
-   「××的分类方式」）：那是把目录当成层级，读者要点两次才够到具体知识。直接给出并列的具体知识点。`)
+   「××的分类方式」）：那是把目录当成层级，读者要点两次才够到具体知识。直接给出并列的具体知识点。
+7. **配图必须保留**：正文里以 \`![\` 开头、指向 \`/api/assets/\` 的图片引用是教材原图，不是 OCR 噪音。
+   重述时把它**原样**留在该图的知识点 content 里——img 链接整条照抄，一个字符都不要改、不要重写成文字描述、
+   不要删、更不要自己编造链接地址。讲哪张图的知识点就带上哪张图；一节多张图时按图号分别放进对应知识点，
+   不要全堆在一个节点里。（注意：正文里出现的链接就是真实地址，直接照抄那一整行即可。）`)
 }
 
 /**
@@ -85,6 +143,26 @@ const GUIDE_SYSTEM_PROMPT = `你是计算机网络教材的助教，为知识点
 4. 只输出导读正文，不要标题、不要 markdown 标题符号。`
 
 /**
+ * 拼导读的输入。抽出来是为了让**缓存 key 与实际 payload 用同一段文本**——
+ * 各写一份迟早会漂，漂了的表现是「正文改了却复用旧导读」，不报错。
+ */
+function guideInput(sec: FlatSection): { body: string; childBrief: string; payload: string } {
+  const body = sec.body.trim()
+  const childBrief = (sec.children ?? [])
+    .map((c) => {
+      const head = c.body.replace(/\s+/g, ' ').trim().slice(0, 90)
+      return `- ${c.title}${head ? `：${head}` : ''}`
+    })
+    .join('\n')
+  // 导读要看全节，但章首/长节可能上万字：截断到 8000 字（够判断主题与结论）
+  const text = body.length > 8000 ? `${body.slice(0, 8000)}\n……（后略）` : body
+  const payload = body
+    ? `【标题】${sec.title}\n【正文】\n${text}`
+    : `【标题】${sec.title}\n【子节点清单】\n${childBrief}`
+  return { body, childBrief, payload }
+}
+
+/**
  * 生成一节/章的导读。
  *
  * 容器节（`1.1`、`1.2`）的 `body` 是空的——正文都在子节里。这时不能直接放弃，
@@ -98,27 +176,21 @@ export async function extractSectionGuide(
   sec: FlatSection,
   opts: ExtractKnowledgeOptions = {},
 ): Promise<string> {
-  const body = sec.body.trim()
-  const childBrief = (sec.children ?? [])
-    .map((c) => {
-      const head = c.body.replace(/\s+/g, ' ').trim().slice(0, 90)
-      return `- ${c.title}${head ? `：${head}` : ''}`
-    })
-    .join('\n')
+  const { body, childBrief, payload } = guideInput(sec)
   // 空正文且无子节点先判：不依赖 LLM 配置（否则没配 key 时报 NO_LLM_KEY，掩盖真正的输入问题）
   if (!body && !childBrief) {
     throw new LLMError('GUIDE_NO_INPUT', `「${sec.path}」既没有正文也没有子节点，生成不了导读。`, {})
   }
   const conf = opts.cfg ?? loadConfig('SPLIT')
-  // 导读要看全节，但章首/长节可能上万字：截断到 8000 字（够判断主题与结论）
-  const text = body.length > 8000 ? `${body.slice(0, 8000)}\n……（后略）` : body
-  const payload = body
-    ? `【标题】${sec.title}\n【正文】\n${text}`
-    : `【标题】${sec.title}\n【子节点清单】\n${childBrief}`
-  const out = await chat(conf, [
-    { role: 'system', content: GUIDE_SYSTEM_PROMPT },
-    { role: 'user', content: payload },
-  ])
+  const out = await chat(
+    conf,
+    [
+      { role: 'system', content: GUIDE_SYSTEM_PROMPT },
+      { role: 'user', content: payload },
+    ],
+    {},
+    opts.chat,
+  )
   const trimmed = out.trim()
   if (!trimmed) {
     throw new LLMError('LLM_EMPTY', `「${sec.path}」的导读返回为空。`, { provider: conf.provider, model: conf.model })
@@ -182,10 +254,12 @@ export async function extractSectionKnowledge(
       { role: 'system', content: sectionSystemPrompt(sec) },
       { role: 'user', content: userPrompt(sec, pieces[i] ?? '', i + 1, pieces.length) },
     ]
-    // 注入替身同时接管「拆解」与「整形」两次调用：只替整形的话，
-    // 「这一节抽取失败会怎样」就只能真打模型（结果随网络抖动，断言不稳）。
+    // 两个分支的参数必须一致：注入的 chat（模型轮换）也是 chatDetailed 同签名，
+    // 少传 `json:true` 就不会发 response_format、少传 maxTokens 就从 8192 掉到默认 4096。
+    // 实测后果：全章 25 节里大量「编号重复 / 坏 JSON / 缺 index」，长节必然截断——
+    // 看起来像 4B 模型能力不行，其实是接线丢了参数。
     const r = opts.chat
-      ? await opts.chat(conf, msgs)
+      ? await opts.chat(conf, msgs, { json: true, maxTokens })
       : await chatDetailed(conf, msgs, { json: true, maxTokens })
     if (!r.content.trim()) {
       throw new LLMError(
@@ -232,6 +306,15 @@ export async function extractSectionKnowledge(
       warnings.push(`结构整形失败（保留原层级）：${(e as Error).message.slice(0, 200)}`)
     }
   }
+
+  // 配图补回（放在结构整形之后）：模型即使忘了照抄 prompt 第 7 条、把 ![]() 当噪音删掉，
+  // 这里也按原文图号/图注把引用补回节点正文。整形可能重组节点，所以必须在它之后补。
+  // 纯本地计算、不额外调用 LLM；找不到归属的记 warning 让人复核。
+  const figRepair = repairKnowledgeFigures(shaped, sec.body)
+  if (figRepair.repaired > 0) {
+    warnings.push(`本节 ${figRepair.total} 张配图中 ${figRepair.repaired} 张在抽取时丢失，已按图号/图注补回节点正文`)
+  }
+  for (const p of figRepair.problems) warnings.push(p)
 
   return {
     section: sec,

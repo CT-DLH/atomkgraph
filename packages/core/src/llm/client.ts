@@ -55,7 +55,7 @@ export function messageText(content: string | ContentPart[]): string {
 }
 
 export interface LLMConfig {
-  provider: 'anthropic' | 'deepseek' | 'dashscope' | 'openai' | 'nvidia' | 'mock'
+  provider: 'anthropic' | 'deepseek' | 'dashscope' | 'openai' | 'nvidia' | 'zhipu' | 'mock'
   model: string
   apiKey: string
   baseUrl?: string
@@ -67,6 +67,7 @@ const DEFAULT_BASE: Record<string, string> = {
   openai: 'https://api.openai.com/v1',
   anthropic: 'https://api.anthropic.com/v1',
   nvidia: 'https://integrate.api.nvidia.com/v1',
+  zhipu: 'https://open.bigmodel.cn/api/paas/v4',
 }
 
 const KEY_MAP: Record<string, string> = {
@@ -75,6 +76,7 @@ const KEY_MAP: Record<string, string> = {
   dashscope: 'DASHSCOPE_API_KEY',
   openai: 'OPENAI_API_KEY',
   nvidia: 'NVIDIA_API_KEY',
+  zhipu: 'ZHIPU_API_KEY',
   mock: '',
 }
 
@@ -120,12 +122,36 @@ export function loadVisualizeConfig(): LLMConfig {
  * 视觉要的是「能看图」的模型（本 key 下只有 `z-ai/glm-5.3-flash` 实测可看图）。
  * 两者混用会出现「抽题正常、视觉全 404」的排查地狱。
  */
+/**
+ * 收集某 provider 可用的全部 key。
+ *
+ * 为什么需要多 key：智谱的并发额度**按 key 计**，每个 key 实测只能同时处理 1 个请求
+ * （第 2 个 1 秒内返回 429/1302）。所以「N 个 key = N 并发」是唯一有效的加速手段，
+ * 调 concurrency 参数没用——服务端按 key 卡。
+ *
+ * 命名约定：`ZHIPU_API_KEY`、`ZHIPU_API_KEY2`、`ZHIPU_API_KEY3`…（第 1 个不带后缀）。
+ * 也接受用逗号分隔塞在第一个变量里的写法，方便部署时只配一个变量。
+ */
+export function collectProviderKeys(provider: string): string[] {
+  const base = KEY_MAP[provider]
+  if (!base) return []
+  const out: string[] = []
+  const first = process.env[base] ?? ''
+  for (const k of first.split(/[,;\s]+/)) if (k.trim()) out.push(k.trim())
+  for (let i = 2; i <= 16; i++) {
+    const v = process.env[`${base}${i}`] ?? ''
+    if (v.trim()) out.push(v.trim())
+  }
+  return [...new Set(out)]
+}
+
 export function loadVisionConfig(): LLMConfig {
   const provider = (process.env.LLM_VISION_PROVIDER ??
     process.env.LLM_SPLIT_PROVIDER ??
     'mock') as LLMConfig['provider']
   const model = process.env.LLM_VISION_MODEL ?? 'z-ai/glm-5.3-flash'
-  const apiKey = process.env[KEY_MAP[provider] ?? ''] ?? ''
+  const keys = collectProviderKeys(provider)
+  const apiKey = keys[0] ?? process.env[KEY_MAP[provider] ?? ''] ?? ''
   return { provider, model, apiKey, baseUrl: DEFAULT_BASE[provider] }
 }
 
@@ -265,7 +291,82 @@ async function proxyRuntimeOf(): Promise<ProxyRuntime | null> {
   return proxyRuntime
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, overrideMs?: number): Promise<Response> {
+/**
+ * 统一的网络出口：有代理走 ProxyAgent，本地地址直连。
+ *
+ * 单独抽出来是因为**流式请求不能复用 `fetchWithTimeout`**：后者用 `AbortSignal.timeout`
+ * 一次性设死总时限，而流式需要「总时限 + 首包 + 空闲」三个独立计时器共用一个 controller。
+ */
+async function rawFetch(url: string, init: RequestInit): Promise<Response> {
+  const rt = await proxyRuntimeOf()
+  if (rt) return (await rt.fetch(url, init as unknown as Record<string, unknown>)) as Response
+  // 有 undici dispatcher 时用它自己的 fetch 发（headersTimeout 才受我们控制，见 longLivedDispatcher）；
+  // 没有则退回全局 fetch，此时仍受 undici 默认 300s 约束。
+  const u = await undiciModule()
+  if (u) {
+    return (await u.fetch(url, { ...(init as object), dispatcher: await longLivedDispatcher() } as never)) as unknown as Response
+  }
+  return fetch(url, init)
+}
+
+/**
+ * 惰性创建、全程复用的大超时 undici Agent（单例）。
+ *
+ * ## 为什么需要它
+ *
+ * Node 内置 fetch 底层是 undici，它有自己的 `headersTimeout`（默认 300s），
+ * **独立于 AbortSignal 生效，先到者胜**。所以只把 AbortSignal 拉到 600s 是没用的：
+ * 请求跨过 300s 时 undici 先抛 `fetch failed（UND_ERR_HEADERS_TIMEOUT）`，
+ * 看起来像网络故障，其实是我们自己的哨兵没机会响。
+ *
+ * 2026-11-05 曾试过给**全局 fetch** 传 `dispatcher`，那个版本直接回 `UND_ERR_INVALID_ARG`，
+ * 于是当时记下「300s 是天花板」。这个结论的依据后来变了：`undici` 现在是
+ * `packages/core` 的正式依赖，用**它自己的 fetch** 配 `Agent` 完全可行（已实测：
+ * `new Agent({ headersTimeout: 900_000 })` 构造成功，配置被采纳，带 dispatcher 的请求正常返回）。
+ *
+ * 因此这里改为：能拿到 undici 就用大超时 Agent，拿不到就退回全局 fetch 并保留 290s 上限。
+ * 两条路都能跑，只是能等的时长不同——**降级而不是失败**。
+ */
+let dispatcherPromise: Promise<import('undici').Agent | null> | undefined
+let modulePromise: Promise<typeof import('undici') | null> | undefined
+
+/** 惰性加载一次 undici；环境里没有它就返回 null，调用方退回全局 fetch */
+function undiciModule(): Promise<typeof import('undici') | null> {
+  modulePromise ??= import('undici').catch(() => null)
+  return modulePromise
+}
+
+function longLivedDispatcher(): Promise<import('undici').Agent | null> {
+  dispatcherPromise ??= (async () => {
+    const u = await undiciModule()
+    if (!u) return null
+    try {
+      return new u.Agent({
+        // 视觉整页转录是最慢的一类请求，给足余量；AbortSignal 仍是真正的总闸。
+        headersTimeout: 900_000,
+        bodyTimeout: 900_000,
+        connectTimeout: 60_000,
+      })
+    } catch {
+      return null
+    }
+  })()
+  return dispatcherPromise
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  overrideMs?: number,
+  /**
+   * 本类请求的硬上限。
+   *
+   * 有 undici dispatcher 时不设限（AbortSignal 自己会响）；
+   * 没有 dispatcher 时必须压在 300s 之下，让我们的哨兵先响，
+   * 否则只会拿到一个看不懂的 `fetch failed`。
+   */
+  capMs?: number,
+): Promise<Response> {
   // 单次调用可以覆盖全局超时：**视觉单页就是比文本慢一个量级**。
   // 全局 180s 是按「抽题/挂知识点」这类文本调用定的，拿它卡视觉页等于逼着把
   // 「内容多的页」全部判成超时——而那恰恰是最需要视觉的页（正文 + 整节习题 + 图）。
@@ -277,25 +378,22 @@ async function fetchWithTimeout(url: string, init: RequestInit, overrideMs?: num
         : 180_000
   try {
     /**
-     * **上限必须压在 undici 的 300s 之下**（2026-11-05 实测教训）。
+     * 上限只在**没有 undici dispatcher**时才生效。
      *
-     * Node 内置 fetch（undici）有**自己的** `headersTimeout`，默认 **300s**，
-     * 它**独立于** AbortSignal 生效——先到者胜。所以把这里的 `ms` 设成 600s 是没用的：
-     * 请求跨过 300s 时 undici 先抛 `fetch failed（UND_ERR_HEADERS_TIMEOUT）`，
-     * 看起来像网络坏了，实际是我们的哨兵根本没机会响。
+     * Node 内置 fetch 底层是 undici，它有独立的 `headersTimeout`（默认 300s），
+     * 与 AbortSignal 先到者胜。此时把 ms 设成 600s 毫无意义：跨过 300s 先抛
+     * `fetch failed（UND_ERR_HEADERS_TIMEOUT）`，看着像断网。
+     * 2026-11-05 因此记下「300s 是天花板」——但那条结论的前提已变：
+     * `undici` 现在是本包依赖，用**它自己的 fetch** 配 `Agent` 可以把 headersTimeout 抬到 900s
+     * （已实测）。有 dispatcher 时就该让 AbortSignal 当唯一的总闸，不必再自我设限。
      *
-     * 试过传 `dispatcher` 给全局 fetch 来调大它——这个 Node 版本直接回
-     * `UND_ERR_INVALID_ARG`（`undici` 也不是本项目依赖，不能 setGlobalDispatcher）。
-     * 所以改为**接受 300s 这个天花板**，把请求预算压到它下面，让我们自己的超时先响：
-     * 报出来的就是「请求超过 Nms 没有响应」这种能看懂、也能重试的话，
+     * 没有 dispatcher（undici 不可用）时退回 290s，让我们自己的哨兵先响：
+     * 报出来是「请求超过 Nms 没有响应」这种能看懂、能重试的话，
      * 而不是一个只写着 `fetch failed` 的库内异常。
      */
-    const capped = Math.min(ms, 290_000)
-    const rt = await proxyRuntimeOf()
-    if (rt) {
-      return await rt.fetch(url, { ...(init as unknown as Record<string, unknown>), signal: AbortSignal.timeout(capped) })
-    }
-    return await fetch(url, { ...init, signal: AbortSignal.timeout(capped) })
+    const d = await longLivedDispatcher()
+    const budget = d ? ms : Math.min(ms, capMs ?? 290_000)
+    return await rawFetch(url, { ...init, signal: AbortSignal.timeout(budget) })
   } catch (e) {
     const err = e as Error
     const name = err.name ?? ''
@@ -304,15 +402,17 @@ async function fetchWithTimeout(url: string, init: RequestInit, overrideMs?: num
     /**
      * `UND_ERR_HEADERS_TIMEOUT` 也要翻译成「超时」而不是「请求失败」。
      *
-     * 它本来就是超时（只是由 undici 的 300s 默认值触发，而不是我们的 AbortSignal），
+     * 它本来就是超时（只是由 undici 的 headersTimeout 触发，而不是我们的 AbortSignal），
      * 但原样透出 `fetch failed（UND_ERR_HEADERS_TIMEOUT）` 会让人以为网络/代理坏了，
      * 去查 DNS、查代理、查防火墙——方向全错。实测就是这么被误导过一次。
      */
     if (name === 'TimeoutError' || name === 'AbortError' || why === 'UND_ERR_HEADERS_TIMEOUT') {
       throw new LLMError(
         'LLM_TIMEOUT',
-        `请求超过 ${Math.min(ms, 290_000)}ms 没有响应（LLM_TIMEOUT_MS 可调；` +
-          'Node 内置 fetch 另有 300s 的 headersTimeout，长生成请分次）',
+        `请求超过 ${ms}ms 没有响应（LLM_TIMEOUT_MS 可调）` +
+          (why === 'UND_ERR_HEADERS_TIMEOUT'
+            ? '；本次由 undici 的 headersTimeout 触发（说明走的是全局 fetch，未启用大超时 dispatcher）'
+            : ''),
         { provider: url, ...(why ? { reason: why } : {}) },
       )
     }
@@ -330,6 +430,17 @@ export interface ChatResult {
   usage?: { prompt_tokens?: number; completion_tokens?: number }
   /** true = 正文被截断，content 是残片 */
   truncated: boolean
+}
+
+/**
+ * 流式增量片段（只在本 chunk 新增，不是累计全文）。
+ *
+ * `content` 与 `reasoning` 分开给：推理模型的思维链不该混进正文，
+ * 但「增量落库」和「交互式打字机」都只关心正文，诊断时才看 reasoning。
+ */
+export interface StreamDelta {
+  content?: string
+  reasoning?: string
 }
 
 /** 归一各家对「输出被截断」的叫法：anthropic 是 max_tokens，OpenAI 系是 length。 */
@@ -362,13 +473,233 @@ function toAnthropicContent(content: string | ContentPart[]): unknown {
 }
 
 /**
+ * 流式的三道时间闸（都可在运行时用 env 覆盖，读在调用时而不是模块加载时，方便测试）。
+ *
+ * 为什么必须三个而不是一个：
+ *  - **total**：整场墙钟硬上限。流式下 undici 的 `bodyTimeout` 按 chunk 重置、不会再来截断
+ *    （它管的是「相邻两个 chunk 的间隔」，不是 body 总时长），所以这里能放心放到 300s 以上。
+ *    它兜的是「一直有零碎心跳、但永远不结束」。
+ *  - **first_byte**：从发出请求到第一块数据。推理模型可能思考很久，但再久也不该超过它。
+ *  - **idle**：**已开始吐字之后**两块数据之间的间隔，专治「吐两个 token 就装死」。
+ *
+ * 关键：idle **只在首块之后武装**。推理模型在几百秒里一个 token 都不吐属于「思考」，
+ * 用 idle 从请求一开始就卡它会把好模型误杀；那一段交给 first_byte / total。
+ */
+function streamLimits(): { totalMs: number; idleMs: number; firstByteMs: number } {
+  const num = (v: string | undefined, d: number): number => {
+    const n = Number(v)
+    return Number.isFinite(n) && n > 0 ? n : d
+  }
+  return {
+    totalMs: num(process.env.LLM_STREAM_MAX_MS, 900_000),
+    idleMs: num(process.env.LLM_STREAM_IDLE_MS, 90_000),
+    firstByteMs: num(process.env.LLM_STREAM_FIRST_BYTE_MS, 300_000),
+  }
+}
+
+type StreamAbortReason = 'total' | 'idle' | 'first_byte'
+
+/**
+ * OpenAI 兼容端点的 SSE 流式请求：读完整个流、累积成与 `chatDetailed` **完全相同**的
+ * `ChatResult` 返回。调用方（`chat()` / 模型轮换 / 增量落库）不需要知道底下是流式。
+ *
+ * 为什么流式能放开 300s：`headersTimeout` 只约束「收到响应头」，流式一开始吐 token 头就到了；
+ * `bodyTimeout` 约束的是「相邻 chunk 间隔」，只要还在吐字就不断重置。
+ * 所以真正需要我们自己的计时器来兜底，而不是靠 undici 的默认值。
+ */
+async function chatStreamOpenAi(
+  cfg: LLMConfig,
+  body: Record<string, unknown>,
+  opts: { onDelta?: (d: StreamDelta) => void; timeoutMs?: number } = {},
+): Promise<ChatResult> {
+  const lim = streamLimits()
+  // 调用方显式给的 timeoutMs 仍然有效，但不能突破流式总上限（防止误传一个巨大的值把进程挂死）
+  const totalCap = Math.min(opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : lim.totalMs, lim.totalMs)
+  const firstByteMs = Math.min(lim.firstByteMs, totalCap)
+
+  const ctrl = new AbortController()
+  let reason: StreamAbortReason | null = null
+  const abortWith = (r: StreamAbortReason): void => {
+    if (ctrl.signal.aborted) return
+    reason = r
+    ctrl.abort()
+  }
+  let totalTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => abortWith('total'), totalCap)
+  let firstTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => abortWith('first_byte'), firstByteMs)
+  let idleTimer: ReturnType<typeof setTimeout> | null = null
+  const armIdle = (): void => {
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => abortWith('idle'), lim.idleMs)
+  }
+  const clearTimers = (): void => {
+    if (totalTimer) clearTimeout(totalTimer)
+    if (firstTimer) clearTimeout(firstTimer)
+    if (idleTimer) clearTimeout(idleTimer)
+    totalTimer = firstTimer = idleTimer = null
+  }
+
+  try {
+    const res = await rawFetch(`${cfg.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${cfg.apiKey}`,
+      },
+      body: JSON.stringify({ ...body, stream: true }),
+      signal: ctrl.signal,
+    })
+    if (!res.ok) {
+      const raw = await res.text()
+      throw new LLMError('LLM_REQUEST_FAILED', `${cfg.provider} ${res.status}`, {
+        ...baseDetail(cfg),
+        status: res.status,
+        raw: raw.slice(0, 500),
+      })
+    }
+    if (!res.body) throw new LLMError('LLM_REQUEST_FAILED', '流式响应没有 body', baseDetail(cfg))
+
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let content = ''
+    let reasoning = ''
+    let finish: string | null = null
+    let usage: ChatResult['usage']
+    let sawFirst = false
+
+    /** 处理一行 SSE；返回 true 表示遇到 [DONE]（可以提前收流）。 */
+    const handleLine = (line: string): boolean => {
+      const t = line.replace(/\r$/, '').trim()
+      // 空行是 SSE 的事件分隔符；以 `:` 开头的是注释/心跳（很多网关会发 `: ping`）
+      if (!t || t.startsWith(':') || !t.startsWith('data:')) return false
+      const payload = t.slice(5).trim()
+      if (payload === '[DONE]') return true
+      let evt: {
+        choices?: Array<{
+          delta?: { content?: string | null; reasoning_content?: string | null }
+          finish_reason?: string | null
+        }>
+        usage?: { prompt_tokens?: number; completion_tokens?: number }
+      }
+      try {
+        evt = JSON.parse(payload)
+      } catch {
+        // 非 JSON 的 data 行是网关心跳，跳过即可；不能因为一行坏数据废掉整场生成
+        return false
+      }
+      const ch = evt.choices?.[0]
+      const d = ch?.delta
+      if (d?.content) {
+        content += d.content
+        opts.onDelta?.({ content: d.content })
+      }
+      if (d?.reasoning_content) {
+        reasoning += d.reasoning_content
+        opts.onDelta?.({ reasoning: d.reasoning_content })
+      }
+      if (ch?.finish_reason) finish = normalizeFinish(ch.finish_reason)
+      if (evt.usage) {
+        usage = { prompt_tokens: evt.usage.prompt_tokens, completion_tokens: evt.usage.completion_tokens }
+      }
+      return false
+    }
+
+    let done = false
+    while (!done) {
+      const { done: streamDone, value } = await reader.read()
+      if (streamDone) break
+      if (!sawFirst) {
+        sawFirst = true
+        if (firstTimer) {
+          clearTimeout(firstTimer)
+          firstTimer = null
+        }
+      }
+      // 每收到一块就重置空闲计时；首个 chunk 只是取消首包闸、随后开始算间隔
+      armIdle()
+      buffer += decoder.decode(value, { stream: true })
+      let nl = buffer.indexOf('\n')
+      while (nl >= 0) {
+        const line = buffer.slice(0, nl)
+        buffer = buffer.slice(nl + 1)
+        if (handleLine(line)) {
+          done = true
+          break
+        }
+        nl = buffer.indexOf('\n')
+      }
+    }
+    // 收尾：最后一行可能没有换行符（有些网关直接关连接、不补 \n）
+    buffer += decoder.decode()
+    if (!done && buffer.trim()) handleLine(buffer)
+    // 收到 [DONE] 就主动取消读，别把 keep-alive 连接挂在那里等 GC
+    if (done) {
+      try {
+        await reader.cancel()
+      } catch {
+        /* 连接已关，忽略 */
+      }
+    }
+
+    return {
+      content,
+      finish_reason: finish,
+      ...(reasoning ? { reasoning } : {}),
+      usage,
+      truncated: finish === 'length',
+    }
+  } catch (e) {
+    if (ctrl.signal.aborted) {
+      const msg =
+        reason === 'idle'
+          ? `流式输出中断：连续 ${lim.idleMs}ms 没有收到新内容（LLM_STREAM_IDLE_MS 可调）`
+          : reason === 'first_byte'
+            ? `流式输出无首包：${firstByteMs}ms 内没有收到任何数据（LLM_STREAM_FIRST_BYTE_MS 可调）`
+            : `流式请求超过 ${totalCap}ms 仍未结束（LLM_STREAM_MAX_MS 可调）`
+      throw new LLMError('LLM_TIMEOUT', msg, { ...baseDetail(cfg), raw: reason ?? undefined })
+    }
+    if (e instanceof LLMError) throw e
+    const err = e as Error
+    const cause = (err as { cause?: { code?: string; message?: string } }).cause
+    const why = cause?.code ?? cause?.message
+    throw new LLMError('LLM_REQUEST_FAILED', `流式请求失败：${err.message}${why ? `（${why}）` : ''}`, baseDetail(cfg))
+  } finally {
+    clearTimers()
+  }
+}
+
+/**
  * 结构化对话：只做传输，不替调用方「吃失败」。
  * 需要自己处理截断（如拆解的「按最后完整节点闭合」）时用这个；其余用 chat()。
  */
 export async function chatDetailed(
   cfg: LLMConfig,
   messages: ChatMessage[],
-  opts: { json?: boolean; maxTokens?: number; temperature?: number; timeoutMs?: number } = {},
+  opts: {
+    json?: boolean
+    maxTokens?: number
+    temperature?: number
+    timeoutMs?: number
+    /**
+     * 原样合并进请求体（OpenAI 兼容字段之外的上游私有开关）。
+     *
+     * 为什么需要这个口子：视觉链路里「画一张图 / 读一页书」的推理链长度不可控，
+     * 实测 `glm-5.3-flash` 会把 9000 tokens 全花在 reasoning 上、正文 0 字（230s），
+     * 而单个请求的硬上限是 290s（undici headersTimeout）。关掉思维链的上游参数
+     * 各家不同（`chat_template_kwargs.enable_thinking` / `thinking.type=disabled` /
+     * `reasoning_effort`），写死在 client 里等于跟着上游改名跑，所以留一个透传位。
+     */
+    extraBody?: Record<string, unknown>
+    /**
+     * 走 SSE 流式（默认 false，默认路径一个字节都不变）。
+     *
+     * 只有 OpenAI 兼容 provider 支持；anthropic 会忽略此开关走非流式。
+     * 流式不会改变返回值形态——仍是完整累积后的 `ChatResult`，所以 `chat()` / 轮换层零改动。
+     */
+    stream?: boolean
+    /** 每个增量片段回调（增量落库 / 交互式打字机从这里接） */
+    onDelta?: (d: StreamDelta) => void
+  } = {},
 ): Promise<ChatResult> {
   if (cfg.provider === 'mock' || !cfg.apiKey) {
     return { content: mockResponse(messages), finish_reason: 'stop', truncated: false }
@@ -411,22 +742,28 @@ export async function chatDetailed(
     }
   }
 
+  const body: Record<string, unknown> = {
+    model: cfg.model,
+    messages,
+    max_tokens: opts.maxTokens ?? 4096,
+    ...(opts.json ? { response_format: { type: 'json_object' } } : {}),
+    // 只有显式给了才发：推理模型（deepseek-r1 一类）对 temperature 会报 400。
+    // 录入链路一律给 0——同一份卷子两次抽取必须给出同一批题，否则题干指纹与
+    // 「这份文件导过没有」的判断全部失效（R37 实测：两次跑出 11 题与 12 题）。
+    ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+    ...(opts.extraBody ?? {}),
+  }
+  // 流式只在显式开启时走；默认路径仍是一次性 JSON，行为与之前完全一致
+  if (opts.stream) {
+    return chatStreamOpenAi(cfg, body, { onDelta: opts.onDelta, timeoutMs: opts.timeoutMs })
+  }
   const res = await fetchWithTimeout(`${cfg.baseUrl}/chat/completions`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
       authorization: `Bearer ${cfg.apiKey}`,
     },
-    body: JSON.stringify({
-      model: cfg.model,
-      messages,
-      max_tokens: opts.maxTokens ?? 4096,
-      ...(opts.json ? { response_format: { type: 'json_object' } } : {}),
-      // 只有显式给了才发：推理模型（deepseek-r1 一类）对 temperature 会报 400。
-      // 录入链路一律给 0——同一份卷子两次抽取必须给出同一批题，否则题干指纹与
-      // 「这份文件导过没有」的判断全部失效（R37 实测：两次跑出 11 题与 12 题）。
-      ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-    }),
+    body: JSON.stringify(body),
   }, opts.timeoutMs)
   if (!res.ok) {
     const raw = await res.text()
@@ -463,9 +800,17 @@ export async function chatDetailed(
 export async function chat(
   cfg: LLMConfig,
   messages: ChatMessage[],
-  opts: { json?: boolean; maxTokens?: number; timeoutMs?: number } = {},
+  opts: {
+    json?: boolean
+    maxTokens?: number
+    timeoutMs?: number
+    stream?: boolean
+    onDelta?: (d: StreamDelta) => void
+  } = {},
+  /** 注入底层调用：录入链路的模型轮换会从这里接管，否则仍是原样的 chatDetailed */
+  invoke: typeof chatDetailed = chatDetailed,
 ): Promise<string> {
-  const r = await chatDetailed(cfg, messages, opts)
+  const r = await invoke(cfg, messages, opts)
   const reasoningChars = r.reasoning?.length ?? 0
 
   if (r.truncated && r.content.trim()) {
@@ -519,7 +864,7 @@ export async function chatWithTools(
   cfg: LLMConfig,
   messages: ChatMessage[],
   tools: ToolSpec[],
-  opts: { maxTokens?: number; temperature?: number; timeoutMs?: number } = {},
+  opts: { maxTokens?: number; temperature?: number; timeoutMs?: number; extraBody?: Record<string, unknown> } = {},
 ): Promise<AssistantToolResult> {
   if (cfg.provider === 'mock' || !cfg.apiKey) {
     return { content: mockResponse(messages), tool_calls: [], finish_reason: 'stop' }
@@ -557,6 +902,7 @@ export async function chatWithTools(
           }
         : {}),
       ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+      ...(opts.extraBody ?? {}),
     }),
   }, opts.timeoutMs)
   if (!res.ok) {

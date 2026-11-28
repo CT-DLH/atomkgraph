@@ -1,7 +1,7 @@
 // 评论 Repository（R4）：comment 表的增删查改。
 // 只做持久化，不含 AI 逻辑（模拟学生的生成在 CommentService）。
 
-import type { Comment, CommentTargetType, CommentStatus } from '@atomkgraph/shared'
+import type { Comment, CommentTargetType, CommentStatus, CommentAuthor } from '@atomkgraph/shared'
 import type { DB } from '../db/connection.js'
 import { newId, nowIso } from '../db/util.js'
 
@@ -17,6 +17,8 @@ interface CommentRow {
   source: string
   model: string
   create_time: string
+  parent_id: string | null
+  author: string
 }
 
 function rowToComment(r: CommentRow): Comment {
@@ -32,6 +34,8 @@ function rowToComment(r: CommentRow): Comment {
     source: r.source === 'manual' ? 'manual' : 'ai',
     model: r.model,
     create_time: r.create_time,
+    parent_id: r.parent_id ?? null,
+    author: r.author === 'user' ? 'user' : 'ai',
   }
 }
 
@@ -44,6 +48,10 @@ export interface CreateCommentInput {
   suggestion?: string
   source?: 'ai' | 'manual'
   model?: string
+  /** 父评论 ID；省略/null = 顶层帖子。 */
+  parent_id?: string | null
+  /** 作者身份；省略默认 'ai'（存量语义不变，CommentService.generate 无需改动）。 */
+  author?: CommentAuthor
 }
 
 export type UpdateCommentInput = Partial<Pick<Comment, 'content' | 'suggestion' | 'status'>>
@@ -65,13 +73,15 @@ export class CommentRepository {
       source: input.source ?? 'ai',
       model: input.model ?? '',
       create_time: now,
+      parent_id: input.parent_id ?? null,
+      author: input.author ?? 'ai',
     }
     this.db
       .prepare(
         `INSERT INTO comment (
-          comment_id, target_type, target_id, role, persona, content, suggestion, status, source, model, create_time
+          comment_id, target_type, target_id, role, persona, content, suggestion, status, source, model, create_time, parent_id, author
         ) VALUES (
-          @comment_id, @target_type, @target_id, @role, @persona, @content, @suggestion, @status, @source, @model, @create_time
+          @comment_id, @target_type, @target_id, @role, @persona, @content, @suggestion, @status, @source, @model, @create_time, @parent_id, @author
         )`,
       )
       .run(entity)
@@ -85,21 +95,36 @@ export class CommentRepository {
     return row ? rowToComment(row) : null
   }
 
-  /** 按目标列出评论（最近优先）。status 省略返回全部。 */
+  /**
+   * 按目标列出**顶层帖子**（最近优先）。status 省略返回全部。
+   *
+   * 回复不混进主列表：它们挂在各自父帖下，由 findReplies 单独取
+   * （parent_id IS NULL 过滤；存量行迁移后 parent_id 为 NULL，行为与改造前一致）。
+   */
   findByTarget(targetType: CommentTargetType, targetId: string, status?: CommentStatus): Comment[] {
     const rows = (
       status
         ? this.db
             .prepare(
-              'SELECT * FROM comment WHERE target_type = ? AND target_id = ? AND status = ? ORDER BY create_time DESC, rowid DESC',
+              'SELECT * FROM comment WHERE target_type = ? AND target_id = ? AND status = ? AND parent_id IS NULL ORDER BY create_time DESC, rowid DESC',
             )
             .all(targetType, targetId, status)
         : this.db
             .prepare(
-              'SELECT * FROM comment WHERE target_type = ? AND target_id = ? ORDER BY create_time DESC, rowid DESC',
+              'SELECT * FROM comment WHERE target_type = ? AND target_id = ? AND parent_id IS NULL ORDER BY create_time DESC, rowid DESC',
             )
             .all(targetType, targetId)
     ) as CommentRow[]
+    return rows.map(rowToComment)
+  }
+
+  /** 查某条评论下的回复（按时间正序，先发的在前）。 */
+  findReplies(parentId: string): Comment[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM comment WHERE parent_id = ? ORDER BY create_time ASC, rowid ASC',
+      )
+      .all(parentId) as CommentRow[]
     return rows.map(rowToComment)
   }
 

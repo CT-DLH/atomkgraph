@@ -367,6 +367,57 @@ export function applyShapePlan(
     }
   }
 
+  /**
+   * 摊平「连续单链嵌套」。
+   *
+   * 模型常把**并列**的功能点写成层层包含，产生很深的单链：
+   * ```
+   * 支撑功能
+   *   └ 时钟管理
+   *       └ 中断机制      ← 教材里是并列的「2）中断机制」
+   *           └ 原语        ← 教材里是并列的「3）原语」
+   * ```
+   *
+   * ## 判据刻意保守
+   *
+   * 只在**父节点正文几乎为空**（<30 字）时才摊平——那说明这一层只是模型的包装，
+   * 本身没讲任何内容。实测第 1 章那条 9 层链每一层都有 200~600 字正文，
+   * 属于「模型把并列关系改写成了包含关系」，是**语义错误**，
+   * 结构变换改不动它：把有正文的父节点摊掉，等于打乱真实的内容归属。
+   *
+   * 这种错误要靠抽取 prompt 或人工修订，不能在这里硬掰。
+   * 之前尝试用「单子节点链」直接摊平，结果把 `中断机制` 的子节点整个弄丢过
+   * （替换父节点时用了 `{...only}`，覆盖掉了它原有的 children），所以收紧到这个判据。
+   *
+   * 摊平时把父节点正文并入子节点，**不丢字**。
+   */
+  let flattenGuard = 0
+  const flattenChain = (nodes: SplitNode[]): SplitNode[] =>
+    nodes.map((n) => {
+      if (!n.children?.length) return n
+      let cur: SplitNode = { ...n, children: flattenChain(n.children) }
+      while (
+        flattenGuard++ < 500 &&
+        cur.children?.length === 1 &&
+        (cur.content ?? '').trim().length < 30
+      ) {
+        const only = cur.children[0]!
+        // 唯一子节点必须自己有内容或有下级，否则摊平会把它变成空壳
+        if (!(only.content ?? '').trim() && !only.children?.length) break
+        warnings.push(`「${cur.title}」是无正文的包装层，已摊平`)
+        collapsed.push(cur.title)
+        cur = {
+          ...only,
+          // children 必须保留 only 自己的（展开写，别被 ...only 后的覆盖顺序坑到）
+          children: only.children ?? [],
+          content: [cur.content, only.content].filter((s) => (s ?? '').trim()).join('\n\n').trim(),
+        }
+      }
+      return cur
+    })
+
+  out = flattenChain(out)
+
   if (out.length === 0) {
     return {
       nodes,

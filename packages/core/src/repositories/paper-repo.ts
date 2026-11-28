@@ -13,6 +13,7 @@ import type { Paper, PaperKind, PaperPart, PaperWithStats } from '@atomkgraph/sh
 import { PAPER_KINDS, QUESTION_LIVE_CTE_SQL } from '@atomkgraph/shared'
 import type { DB } from '../db/connection.js'
 import { newId, nowIso } from '../db/util.js'
+import { QuestionRepository } from './question-repo.js'
 
 interface PaperRow {
   paper_id: string
@@ -121,7 +122,12 @@ export interface CreatePaperPartInput {
 }
 
 export class PaperRepository {
-  constructor(private db: DB) {}
+  constructor(
+    private db: DB,
+    // 默认自建：attachQuestions 必须经 QuestionRepository.update 写，内部会留 revision
+    // 快照；内联 UPDATE 会绕过版本历史 → 挂卷不可追溯、也回滚不回来。
+    private questions: QuestionRepository = new QuestionRepository(db),
+  ) {}
 
   create(input: CreatePaperInput): Paper {
     const now = nowIso()
@@ -366,6 +372,52 @@ export class PaperRepository {
       .prepare('SELECT MAX(paper_order) AS m FROM question WHERE paper_id = ?')
       .get(paperId) as { m: number | null }
     return r.m ?? 0
+  }
+
+  /**
+   * 批量挂卷 / 退卷。
+   *
+   * **必须经 `questions.update()` 写**：只有那条路径会存 revision 快照，`GET
+   * /api/questions/:id/revisions` 与 `rollback` 才看得见「把题挂到这张卷」这一步。
+   * 内联 UPDATE 能写成功，但挂卷变成不可追溯、也回滚不回来的操作。
+   *
+   * `paper_order` 是**全卷**连续递增的排序键（不按大题分段）：按 part 查最大值会让
+   * 两个大题都从 1 开始，卷面顺序错乱。顺序取**入参顺序**（不排序）——卷面顺序就是
+   * 调用方给的顺序。
+   *
+   * `missing` 里是库里查不到的 id，不能因为它们中断整批（调用方要知道哪几道没挂上）。
+   */
+  attachQuestions(
+    paperId: string,
+    partId: string,
+    ids: string[],
+    opts: { detach?: boolean } = {},
+  ): { attached: number; missing: string[] } {
+    const missing: string[] = []
+    let attached = 0
+    let order = opts.detach ? 0 : this.maxPaperOrder(paperId)
+    const run = this.db.transaction(() => {
+      for (const qid of ids) {
+        if (!this.questions.findById(qid)) {
+          missing.push(qid)
+          continue
+        }
+        if (opts.detach) {
+          this.questions.update(qid, { paper_id: '', paper_part_id: '', paper_no: '', paper_order: 0 })
+        } else {
+          order++
+          this.questions.update(qid, {
+            paper_id: paperId,
+            paper_part_id: partId,
+            paper_no: String(order),
+            paper_order: order,
+          })
+        }
+        attached++
+      }
+    })
+    run()
+    return { attached, missing }
   }
 
   /** 库里是否已有卷（用于「录入时是否要自动建卷」的判断与前端空态）。 */

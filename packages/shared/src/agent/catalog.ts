@@ -12,7 +12,7 @@ import { extname, isAbsolute } from 'node:path'
 import type { Api } from './api.js'
 import type { ToolDef } from './types.js'
 
-/** 工具目录：legacy = 原始 63 个（规格自检用），tools = 对外 12 个 action 派发工具。 */
+/** 工具目录：legacy = 原始 64 个（规格自检用），tools = 对外 12 个 action 派发工具。 */
 export interface ToolCatalog {
   legacy: ToolDef[]
   tools: ToolDef[]
@@ -1024,7 +1024,10 @@ export function createToolCatalog(api: Api): ToolCatalog {
         '可用 akg_migrate_relations 接管，或直接带 migrate_relations_to 一次做完「迁关系 + 删旧」。\n' +
         '**删除是不可逆的结构性操作**：不确定会波及什么时，先带 `dry_run: true` 预检——' +
         '返回一模一样的影响面（哪几个子节点会被上提、哪几条关系会失效），但数据库一个字节都不动。' +
-        '看清代价后去掉 dry_run 重发才是真删。dry_run 与 migrate_relations_to 互斥。',
+        '看清代价后去掉 dry_run 重发才是真删。dry_run 与 migrate_relations_to 互斥。\n' +
+        '**挂载题目的节点不可删除**：节点只要还关联着存活题目，删除会被拒绝（返回 ok=false 与 ' +
+        'blocked_by_questions），必须先把题目挪到别的知识点（改题目的 relate_knowledge_ids），再重发删除。' +
+        'dry_run 不拦截预检，但会回填 blocked_by_questions 让你提前看到这个限制。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1044,6 +1047,87 @@ export function createToolCatalog(api: Api): ToolCatalog {
           a.migrate_relations_to as string | undefined,
           a.dry_run === true,
         ),
+    },
+    {
+      name: 'akg_split_knowledge',
+      description:
+        '**把一个正文过长的知识点分裂成多个子节点**（原节点退化为空壳容器）。\n' +
+        '典型场景：一个节点里塞了十几个 `##` 小节、正文几千字——既检索不准（整块 embed 语义被平均化），' +
+        '也没法分别复习。\n' +
+        '**一次可切多刀**：segments 给几段就建几个子节点，全部挂在原节点下，按给定顺序排列。\n' +
+        '**每段必须给 title**——分裂出的子节点要有自己的名字（如「一、面积元的两个面孔」），' +
+        '否则树里一堆「原节点名(2)」，根本认不出讲什么。\n' +
+        '**内容来源三选一**（优先级 content > marker > split_at）：\n' +
+        '· marker：原文里某一行的开头，如 `"## 三、展开三个分量"`。**推荐这个**——正文改几个字不会错位；' +
+        '命中不到会直接报错，不会静默切错。该段从这一行起、到下一段起点前。\n' +
+        '· split_at：字符偏移（0 起）。精确但脆弱，正文一改就偏。\n' +
+        '· content：直接给这一段正文，完全由调用方决定切在哪。\n' +
+        '**切完后原节点正文清空、变空壳**（标题/标签/知识形态/复习进度/已挂题目/关系全部保留）——' +
+        '这正是相比「新建子节点再删旧节点」的核心优势：复习进度不会归零。\n' +
+        '**失败即中止**：分割点非法时一个节点都不建。若失败发生在「已建部分子节点」之后，' +
+        '返回里会带已建的 children，照着它接着处理，别重复建。\n' +
+        '返回 `md_check`（每个子节点一份渲染体检）：切分处可能把公式或代码块拦腰截断，一眼能看出来。\n' +
+        '典型用法：先用 akg_knowledge_detail 取正文，数清有哪些 `##` 小节，再据此给 segments。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          knowledge_id: str('要分裂的知识点 ID（分裂后它变成空壳容器）'),
+          segments: {
+            type: 'array',
+            description:
+              '各段（按显示顺序，每段 = 一个新子节点）。每项 {title, marker?, split_at?, content?, knowledge_type?}。' +
+              'title 必填；marker / split_at / content 三选一给内容来源。',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string', description: '新子节点标题（必填）' },
+                marker: {
+                  type: 'string',
+                  description:
+                    '内容起点：原文里某一行的开头（如 "## 三、展开三个分量"）。推荐用这个，正文微调不会错位',
+                },
+                split_at: {
+                  type: 'number',
+                  description: '内容起点：字符偏移（0 起）。精确但脆弱，正文一改就偏',
+                },
+                content: {
+                  type: 'string',
+                  description: '直接给这一段正文（最精确，完全由你决定边界）',
+                },
+                knowledge_type: {
+                  type: 'string',
+                  enum: ['mechanism', 'derivation', 'fact', 'argument', 'skill'],
+                  description: '本段子节点的知识形态；省略则继承原节点',
+                },
+              },
+              required: ['title'],
+            },
+          },
+          response_mode: {
+            type: 'string',
+            enum: ['full', 'minimal'],
+            description:
+              '默认 full（回完整对象，含各子节点 md_check）；' +
+              'minimal 只回 {ok, parent_id, children:[{knowledge_id,title}], moved_chars}（子节点多时省上下文）',
+          },
+        },
+        required: ['knowledge_id', 'segments'],
+      },
+      handler: async (a) => {
+        const { response_mode, knowledge_id, segments } = a
+        const r = await api.splitKnowledge(knowledge_id as string, {
+          segments: segments as never,
+        })
+        if (response_mode !== 'minimal') return r
+        const children = (r.children as Array<Record<string, unknown>> | undefined) ?? []
+        return {
+          ok: r.ok,
+          parent_id: (r.parent as Record<string, unknown> | undefined)?.knowledge_id ?? knowledge_id,
+          children: children.map((c) => ({ knowledge_id: c.knowledge_id, title: c.title })),
+          moved_chars: r.moved_chars,
+          leftover_chars: r.leftover_chars,
+        }
+      },
     },
     {
       name: 'akg_batch',
@@ -2255,6 +2339,9 @@ export function createToolCatalog(api: Api): ToolCatalog {
         '· update：PATCH 语义，只改传入字段（content 传空串=清空正文）。字段级操作：tag_ids+tag_mode(replace/add/remove)、content_append、content_search_replace{old,new,all}、before_id/after_id 排序。动了正文回 md_check。**注意：update 不接受 parent_id——要换父节点请用 move 或 reparent**（实测模型会拿 update 传 parent_id，结果「没有可更新的字段」而白跑一轮）。',
         '· move：移动节点（整棵子树跟随）。parent_id 省略=只调排序、不动父节点；null=移到顶层；给 id=挂过去。成环/父节点不存在会被拒。',
         '· reparent：子树整体改挂；mode=children_only 表示把直接子节点拍平到新父节点、自身不动。',
+        '· split：**把正文过长的节点切成多个子节点**，原节点变空壳容器（标题/标签/复习进度/挂载题目/关系保留，正文清空）。' +
+          'segments 共用一个数组、每段 {title, marker?, split_at?, content?}——title 必填，内容来源三选一，marker 最稳。' +
+          '一次可切多刀；分割点非法时一个节点都不建。详见 akg_split_knowledge。',
         '· delete：软删除（直接子节点上提到祖父）。dry_run:true 只预检不删；migrate_relations_to 先迁关系再删。',
         '· batch：批量执行多个 op 并逐项返回（支持 $ref 引用前序新建出的 id；题目 op 用 question_ 前缀）。',
         '· import：把 Markdown/文本交给 AI 拆解为原子知识树并入库。',
@@ -2265,6 +2352,7 @@ export function createToolCatalog(api: Api): ToolCatalog {
         update: 'akg_update_knowledge',
         move: 'akg_move_knowledge',
         reparent: 'akg_reparent_subtree',
+        split: 'akg_split_knowledge',
         delete: 'akg_delete_knowledge',
         batch: 'akg_batch',
         import: 'akg_import_knowledge',

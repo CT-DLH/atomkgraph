@@ -26,6 +26,16 @@ const VEC_TABLE = 'knowledge_vec'
 const MAP_TABLE = 'vec_map'
 const STATE_TABLE = 'vec_index_state'
 const META_DIM = 'embedding_dim'
+/**
+ * 索引指纹：记录「当前这批向量是哪个 embedding 模型建的」。
+ *
+ * 为什么需要一个独立的指纹，而不是靠 `META_DIM`：
+ * 换模型**维度不变**是最常见的情形（如 nemotron-3-embed-1b → 3.5-embed-1b 都是 2048）。
+ * 此时 `ensureTable` 认为「表没变」而保留旧向量，`staleReport` 也认为 content_hash 没变
+ * 而报「全是新鲜的」——两处检查都过，检索却是新旧向量混在一个空间里的纯噪声，且不报错。
+ * 只有模型身份能识别这种漂移。
+ */
+const META_EMBEDDER = 'embedding_fingerprint'
 
 /** 一条「索引过期」的记录：未索引（从没建过）或已过期（建完之后正文改过）。 */
 export interface StaleNode {
@@ -255,6 +265,39 @@ export class SearchService {
       .run(META_DIM, String(d))
   }
 
+  /** 读索引指纹（建这批向量用的模型标识）；从未记录过返回 null。 */
+  getFingerprint(): string | null {
+    const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(META_EMBEDDER) as
+      | { value: string }
+      | undefined
+    return row ? row.value : null
+  }
+
+  /**
+   * 当前 embedding 后端是否需要全量重建：指纹不一致就说明向量来自别的模型。
+   *
+   * 索引还没建过（vec_map 为空）时返回 false —— 那是「没索引」而不是「索引过期」，
+   * 交给 `staleReport` / `reindexStale` 增量补，不必全量重算。
+   */
+  needsFullRebuild(current: string): boolean {
+    if (!this.hasTable(MAP_TABLE)) return false
+    const n = this.db.prepare(`SELECT COUNT(*) AS n FROM ${MAP_TABLE}`).get() as { n: number }
+    if (n.n === 0) return false
+    const prev = this.getFingerprint()
+    // 老库升级上来没有指纹，但确有向量：无从判断，按「需要重建」处理最安全
+    if (prev === null) return true
+    return prev !== current
+  }
+
+  /** 重建成功后写入指纹。 */
+  setFingerprint(fp: string): void {
+    this.db
+      .prepare(
+        'INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      )
+      .run(META_EMBEDDER, fp)
+  }
+
   private ensureTable(dim: number): boolean {
     if (!vecAvailable) return false
     const cur = this.getDim()
@@ -417,6 +460,9 @@ export class SearchService {
     this.db.exec(`DELETE FROM ${MAP_TABLE}`)
     const n = this.writeVectors(vectors, 1)
     this.rebuildState()
+    // 记下「这批向量是哪个模型建的」：下次启动若模型变了，靠它触发自动重建。
+    // 调用方（routes / 启动重建）随后调 setFingerprint 补上模型名；
+    // 这里只保证「重建过 = 指纹不再是旧的」，避免继续被误判为过期。
     return n
   }
 

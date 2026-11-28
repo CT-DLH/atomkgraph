@@ -13,7 +13,14 @@
 //   3. **页眉要剥**：`102027年计算机网络考研复习指导` / `第 1章  计算机网络体系结构11`
 //      落在正文中间，不剥就会混进题干（且随页码变化，查重永远对不上）。
 
-import { normalizeOption, normalizeProse, normalizeStem, stripMarkdownMarks } from './text-clean.js'
+import {
+  isPageNumberLine,
+  isRunningHeaderLine,
+  normalizeOption,
+  normalizeProse,
+  normalizeStem,
+  stripMarkdownMarks,
+} from './text-clean.js'
 
 export type SheetQuestionKind = 'choice' | 'multiple' | 'judge' | 'blank' | 'short'
 
@@ -59,13 +66,13 @@ const GROUP_KEYWORDS = /选择|判断|填空|简答|应用|计算|分析|证明|
  * 页眉判据：页码+书名，或 `第N章 章名+页码`。
  * 两条都只匹配「整行就是页眉」的形态，不会吃掉正文句子。
  */
-const RUNNING_HEADER_RES: RegExp[] = [
-  /^\s*\d{0,3}\s*20\d{2}\s*年\s*计算机网络.*$/,
-  /^\s*第\s*\d{1,3}\s*章\s*[^\n]{0,20}\d{0,3}\s*$/,
-]
-
+/**
+ * 页眉判据共用 `text-clean.ts` 的 `RUNNING_HEADER_RES`（原来这里把「计算机网络」
+ * 写死在正则里，换一本教材就整条失效；且和清洗层各有一套规则，剥得不齐）。
+ * 习题册的行流里独立 1–3 位数字行基本只可能是页码——题号都带 `.`/`、`，选项带 `A.`。
+ */
 function isRunningHeader(line: string): boolean {
-  return RUNNING_HEADER_RES.some((re) => re.test(line))
+  return isRunningHeaderLine(line) || isPageNumberLine(line)
 }
 
 /** 分组标题 → 题型。认不出就按 `choice`（有选项）还是 `short` 由调用方按内容再判。 */
@@ -133,9 +140,14 @@ export function parseSheet(text: string, opts: { maxSkip?: number } = {}): Parse
     const qm = raw.match(QUESTION_NO_RE)
     if (qm) {
       const no = Number(qm[1])
-      // 题号递增才认：续行（`1.776s…`）在这里被挡下
-      if (no >= expected && no <= expected + maxSkip) {
-        if (no > expected) warnings.push(`题号从 ${expected} 跳到 ${no}`)
+      const isFirst = !curItem && (cur?.questions.length ?? 0) === 0
+      const matchesSeq = isFirst || (no >= expected && no <= expected + maxSkip)
+      // 每组第一道题（还没切出任何题）无条件作为基准，不管它从几号开始：
+      // 答案册常跨节连续编号（本节答案从 22 起）、或按题面题号回填（从 07 起），
+      // 硬要求「从 1 开始」会把整节切成 0 题——然后 87 道题全标答案缺失。
+      // 基准定下后仍按递增 + maxSkip 判定后续题号，续行（`1.776s…`）照旧挡得住。
+      if (isFirst || (no >= expected && no <= expected + maxSkip)) {
+        if (!isFirst && no > expected) warnings.push(`题号从 ${expected} 跳到 ${no}`)
         if (!cur) {
           // 没有分组标题的答案册：隐式开一个组
           cur = { title: '', kind: 'short', questions: [] }
@@ -168,46 +180,94 @@ function pairKey(kind: SheetQuestionKind, no: string): string {
   return `${kind === 'blank' ? 'short' : kind}#${Number(no)}`
 }
 
+/** 顺序键：题型 + 该题型内的出现序（1 起）。题目与答案两侧按同一规则各自编号。 */
+function seqKey(kind: SheetQuestionKind, ordinal: number): string {
+  return `${kind === 'blank' ? 'short' : kind}#${ordinal}`
+}
+
 export interface AnswerBinding {
   /** `题型#题号` → 答案原文 */
   byKey: Map<string, string>
+  /** `题型#出现序` → 答案原文。题号丢了/跳号了，只要顺序还在就能配上 */
+  bySeq: Map<string, string>
   /** 习题有、答案没有的题号 */
   missing: string[]
   /** 答案有、习题没有的题号（多半是切分漏了题） */
   extra: string[]
   matched: number
+  /** 其中靠「顺序」而不是「题号」配上的题数 */
+  matchedBySeq: number
 }
 
 /**
- * 把答案册按「题型 + 题号」对到习题上。
+ * 把答案册对到习题上。
  *
- * 这一层是本题库过去最大的质量缺口：抽题模型看不到答案册，只能把 `answer` 留空并标
- * `answer_missing`（实测 70 份里 354 次）。答案其实**就在旁边那一节里**，且有确定编号。
+ * **题号是首选，顺序是兜底**：教材答案册的编号经常和题面不一致——OCR 丢一行、
+ * 一题多空被拆成两行、答案册自己从 1 重新编号，都会让「题型 + 题号」整批对不上，
+ * 而内容其实一份没少。以前只认题号，对不上就整节静默标 `answer_missing`
+ * （实测第 4 章 4.2 节 87 道题只配上 2 道，85 道误报缺失）。
+ *
+ * 现在先按题号配；配不上的题，若同题型下答案数量与题目数量一致，就按出现顺序配。
+ * 靠顺序配上的题在 `buildQuestions` 里标 `answer_by_order` 进复核队列——
+ * 顺序对齐时它是可靠的，但哪天切分错了会把答案配错题，所以不静默当成确定答案。
  */
 export function bindAnswers(sheet: ParsedSheet, answers: ParsedSheet): AnswerBinding {
   const byKey = new Map<string, string>()
+  const bySeq = new Map<string, string>()
+  // 顺序位 → 该位答案的题号键。题号配不上、退回顺序配时用它精确扣 extra
+  const bySeqKey = new Map<string, string>()
+  const counters = new Map<string, number>()
+  const bump = (kind: SheetQuestionKind): number => {
+    const k = kind === 'blank' ? 'short' : kind
+    const n = (counters.get(k) ?? 0) + 1
+    counters.set(k, n)
+    return n
+  }
   for (const g of answers.groups) {
     for (const q of g.questions) {
       const k = pairKey(g.kind, q.no)
       // 同键重复（答案册被切了两遍）：保留第一份，别让后一份覆盖
       if (!byKey.has(k)) byKey.set(k, q.text)
+      const s = seqKey(g.kind, bump(g.kind))
+      if (!bySeq.has(s)) {
+        bySeq.set(s, q.text)
+        // 记住这个顺序位对应的是哪个题号键，兜底消费时才能精确扣掉
+        bySeqKey.set(s, k)
+      }
     }
   }
   const missing: string[] = []
   const extra = new Set(byKey.keys())
+  const consumed = new Set<string>()
+  const seenSeq = new Map<string, number>()
   let matched = 0
+  let matchedBySeq = 0
   for (const g of sheet.groups) {
     for (const q of g.questions) {
       const k = pairKey(g.kind, q.no)
+      const seqN = (seenSeq.get(g.kind === 'blank' ? 'short' : g.kind) ?? 0) + 1
+      seenSeq.set(g.kind === 'blank' ? 'short' : g.kind, seqN)
       if (byKey.has(k)) {
         matched++
+        consumed.add(k)
         extra.delete(k)
+      } else if (bySeq.has(seqKey(g.kind, seqN))) {
+        matched++
+        matchedBySeq++
+        // 顺序兜底用掉的那个答案同样是「已消费」，不能还留在 extra 里。
+        // 少了这句，凡是走兜底的题都会在报告里冒出一个假的多余答案
+        //（实测第4章：86/87 走题号、1 道走顺序，却报 choice#8/#10/#18 三条多余）。
+        const ak = bySeqKey.get(seqKey(g.kind, seqN))
+        if (ak !== undefined && !consumed.has(ak)) {
+          consumed.add(ak)
+          extra.delete(ak)
+        }
       } else {
         missing.push(k)
       }
     }
   }
-  return { byKey, missing, extra: [...extra], matched }
+  return { byKey, bySeq, missing, extra: [...extra], matched, matchedBySeq }
 }
 
 // ---------------------------------------------------------------------------
@@ -251,8 +311,25 @@ function collectMarkers(text: string): Marker[] {
   const out: Marker[] = []
   const re = /([A-H])\s*[.．、。]\s*/g
   let m: RegExpExecArray | null
-  while ((m = re.exec(text))) out.push({ letter: m[1] ?? '', start: m.index, end: re.lastIndex })
+  while ((m = re.exec(text))) {
+    // `、`/`。` 这两个分隔符**只在行首或宽间距之后才算选项标记**。
+    // 中文教材里 `A、B、C 三站`「4 个字符 A、B、ESC、FLAG」「节点 A、B 之间」遍地都是，
+    // 一律当标记会让 `collectRuns` 多出一组假选项：单选题被判成 `multi_blank`（选项清空、
+    // 题型降级 short，实测 4 道 CDMA/以太网题），或把后半截选项粘进前一个选项
+    // （实测 3.4 的第 17 题、3.7 的第 09 题只剩 2/3 个选项）。
+    // 真选项的 `A、` 一定挨着行首或 `A、xxx　　B、yyy` 这种宽间距，裸字母枚举不会。
+    const sep = text.slice(m.index, re.lastIndex)
+    if (/[、。]/.test(sep) && !atLineOrWideGap(text, m.index)) continue
+    out.push({ letter: m[1] ?? '', start: m.index, end: re.lastIndex })
+  }
   return out
+}
+
+/** 这个位置是不是「行首 / 宽间距之后」（判 `、` `。` 分隔符用）。 */
+function atLineOrWideGap(text: string, index: number): boolean {
+  if (index === 0) return true
+  const before = text.slice(Math.max(0, index - 4), index)
+  return /(?:^|[\n\u3000])[ \t]*$/.test(before) || /[ \t]{2,}$/.test(before)
 }
 
 /**
@@ -296,13 +373,31 @@ export function splitOptions(text: string): { stem: string; options: string[]; r
   if (runs.length > 1) return { stem: text.trim(), options: [], runs: runs.length }
 
   const run = runs[0]!
-  const stem = text.slice(0, run[0]!.start).trim()
+  const stemRaw = text.slice(0, run[0]!.start).trim()
+  // 图排在选项**后面**时（教材常见：「题干 → A/B/C/D → 图」），最后一个选项会一路吞到图注和
+  // 图片行（实测 3.6 第 41 题的 D 选项 = "512m ⟦图：网络拓扑…⟧ ![网络拓扑…](…)"）。
+  // 图属于题干不是选项：把这块切出来接到题干末尾。
+  const figAt = figureBlockStart(text, run[run.length - 1]!.end)
+  const tailEnd = figAt >= 0 ? figAt : text.length
   const options = run.map((m, i) => {
-    const end = i + 1 < run.length ? run[i + 1]!.start : text.length
+    const end = i + 1 < run.length ? run[i + 1]!.start : tailEnd
     // 选项内部换行按空格收拢：`A. 80ms\nB. ...` 里换行是排版不是语义
     return text.slice(m.end, end).replace(/\s+/g, ' ').trim()
   })
+  const stem = figAt >= 0 ? `${stemRaw}\n\n${text.slice(figAt).trim()}`.trim() : stemRaw
   return { stem, options, runs: 1 }
+}
+
+/**
+ * 从 `from` 之后第一个「配图行」的位置（`⟦图…⟧` / `![…](…)` / `<!-- fig:… -->`）。
+ *
+ * 只认**行首**：题干正文里出现「图 3.1 所示」不算，必须是独立一行的图注/图片。
+ */
+function figureBlockStart(text: string, from: number): number {
+  const re = /^(?:⟦\s*图[^\n]*⟧|!\[[^\n]*\]\([^)]*\)|<!--\s*fig:[^>]*-->)[ \t]*$/gm
+  re.lastIndex = from
+  const m = re.exec(text)
+  return m ? m.index : -1
 }
 
 /** 答案行的「字母部分」与「解析部分」。`B\n计算机网络是…` → letters=B, rest=解析。 */
@@ -368,10 +463,21 @@ function typeOfKind(kind: SheetQuestionKind): SheetQuestionType {
  */
 export function buildQuestions(sheet: ParsedSheet, binding: AnswerBinding, meta: BuildMeta): BuiltQuestion[] {
   const out: BuiltQuestion[] = []
+  // 每题型一个出现序游标，和 bindAnswers 里 bySeq 的口径必须一致
+  const ordinals = new Map<string, number>()
   for (const g of sheet.groups) {
     for (const item of g.questions) {
       const issues: string[] = []
-      const raw = binding.byKey.get(pairKey(g.kind, item.no))
+      const kindKey = g.kind === 'blank' ? 'short' : g.kind
+      const ordinal = (ordinals.get(kindKey) ?? 0) + 1
+      ordinals.set(kindKey, ordinal)
+      let raw = binding.byKey.get(pairKey(g.kind, item.no))
+      if (raw === undefined) {
+        // 题号对不上：退回「同题型第 N 道题」的答案。顺序对齐时它才是对的，
+        // 所以标 answer_by_order 让人能筛出来复核。
+        raw = binding.bySeq.get(seqKey(g.kind, ordinal))
+        if (raw !== undefined) issues.push('answer_by_order')
+      }
       const { stem, options, runs } = splitOptions(item.text)
       const multiBlank = runs > 1
       let type = typeOfKind(g.kind)

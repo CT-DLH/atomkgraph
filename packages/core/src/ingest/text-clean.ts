@@ -115,6 +115,36 @@ export function joinHardWraps(input: string): string {
  * 为什么敢删：被吞掉的选择项会以 `A.` 开头，第 3 条同时排除「以选项标记开头的行」——
  * `…是（）。\nA. 电路交换` 这种绝不会被当成图注。
  */
+/**
+ * 去掉「与紧随其后的图片重复」的图注行。
+ *
+ * 视觉清洗产物里同一张图会出现两行：
+ *   `⟦图3.1：主机H1—局域网1—…⟧`
+ *   ![图3.1 主机H1—局域网1—…](/api/assets/fig-77ae38b71993.png)
+ * 第一行是给下游做图注识别用的，第二行才是能显示的图。两行都留在题干里，
+ * 用户看到的就是一句括号形状的说明 + 一张图（`⟦…⟧` 不渲染，成了正文垃圾）。
+ * 只有「紧跟着同名图片」的图注才删——没配到图的 `⟦图⟧` 必须留着，
+ * 那是「这里本来有张图」的唯一线索。
+ */
+export function dropCaptionBeforeImage(input: string): string {
+  if (!input.includes('⟦')) return input
+  const lines = input.split(/\r?\n/)
+  const out: string[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const cur = (lines[i] ?? '').trim()
+    if (/^⟦\s*图/.test(cur)) {
+      let k = i + 1
+      while (k < lines.length && !(lines[k] ?? '').trim()) k++
+      const img = /^!\[([^\]]*)\]\(/.exec((lines[k] ?? '').trim())
+      // 只有 alt 真的带描述才删图注行。`![图 1](…)` 这种占位 alt 说明裁图时没拿到图注，
+      // 此时 `⟦…⟧` 那行是这张图的**唯一说明**——删了用户就只看到一张没有上下文的图。
+      if (img && (img[1] ?? '').replace(/\s/g, '').length >= 6) continue
+    }
+    out.push(lines[i] ?? '')
+  }
+  return out.join('\n')
+}
+
 export function stripFigureTail(input: string): string {
   const lines = input.split('\n')
   if (lines.length < 2) return input
@@ -180,10 +210,44 @@ const CHROME_MIN_TITLE = 4
 /** 切完至少剩这么长才算「正文粘了尾巴」，否则整行保留 */
 const CHROME_MIN_KEEP = 6
 
+/**
+ * 「无竖线」书眉：2027 王道《操作系统》这类教材每页首行是
+ * 「第1章 计算机系统概述」，次行是独立页码「5」。旧判据只认 `10 | 书名`，
+ * 这两行全留下，`joinHardWraps` 还把页码粘成「…概述5」。
+ *
+ * **不硬编码书名**：靠「第N章 + 短标题」与「20xx年 + 考研/复习指导/教材」两种形态认。
+ * `exercise-sheet.ts` 原来把「计算机网络」写死在正则里，换一本教材整条就失效；
+ * 现在两处共用这份判据，不会再出现「清洗层剥了、切分层没剥」的错位。
+ */
+export const RUNNING_HEADER_RES: RegExp[] = [
+  /^\s*第\s*[0-9一二三四五六七八九十百]{1,4}\s*章[^\n]{0,24}\s*$/,
+  /^\s*\d{0,3}\s*20\d{2}\s*年[^\n]{0,30}(?:考研|复习指导|教材|讲义|教程|习题|指南)[^\n]{0,12}\s*$/,
+]
+
+export function isRunningHeaderLine(line: string): boolean {
+  return RUNNING_HEADER_RES.some((re) => re.test(line))
+}
+
+/** 独立成行的页码。它在正文里也可能是数据，故只在书眉行相邻位置删。 */
+export function isPageNumberLine(line: string): boolean {
+  return /^\s*\d{1,3}\s*$/.test(line)
+}
+
 export function stripPageChrome(input: string): string {
-  return input
-    .split(/\r?\n/)
-    .filter((line) => {
+  const lines = input.split(/\r?\n/)
+  // 书眉行全删；它前/后紧邻的独立页码行也删（王道是「书眉 → 页码」，也有反过来的）。
+  // 不按「开头三行」删：正文中间的独立数字行得留着，而书眉可能出现在任意位置（跨页拼接）。
+  const drop = new Set<number>()
+  lines.forEach((line, i) => {
+    if (!isRunningHeaderLine(line)) return
+    drop.add(i)
+    for (const j of [i - 1, i + 1]) {
+      if (j >= 0 && j < lines.length && isPageNumberLine(lines[j]!)) drop.add(j)
+    }
+  })
+  return lines
+    .filter((line, i) => {
+      if (drop.has(i)) return false
       const m = line.trim().match(CHROME_LINE)
       if (!m) return true
       return (m[1] ?? '').trim().length < CHROME_MIN_TITLE
@@ -218,7 +282,7 @@ export function stripMarkdownMarks(input: string): string {
  * 就变成一行普通文本，再也认不出是插图标注了（实测就这么漏过一次）。
  */
 export function normalizeStem(input: string): string {
-  const tidy = stripPageChrome(tidySpaces(input))
+  const tidy = stripPageChrome(tidySpaces(dropCaptionBeforeImage(input)))
   return fixBrackets(joinHardWraps(stripFigureTail(tidy))).trim()
 }
 

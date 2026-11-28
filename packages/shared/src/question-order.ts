@@ -219,6 +219,67 @@ export const QUESTION_DEPTH_CTE_SQL = `depth(id, d) AS (
 )`
 
 /**
+ * 「归属节点」子查询的**唯一**生成器——正文只写一遍。
+ *
+ * 两个形态：**相关形态**（`'q.question_id'`，用在列表/分组的 SELECT 里，靠外层 `q` 关联）
+ * 与**参数形态**（`'?'`，用在对单题的查询里）。之所以做成一个函数而不是两个常量：
+ * 这段正文此前被抄了三份，其中两份已经漂移出「漏了软删过滤」的真 bug——症状是
+ * 「题库视图的面包屑带出已删祖先、知识点视图不带」。`deleted_at IS NULL` 只允许存在一次。
+ *
+ * ⚠️ 依赖查询里已有 `QUESTION_DEPTH_CTE_SQL`（别名 `depth`）。
+ */
+function ownerSubquery(questionIdExpr: string): string {
+  return `(SELECT qk_o.knowledge_id FROM question_knowledge qk_o
+   JOIN knowledge k_o ON k_o.knowledge_id = qk_o.knowledge_id AND k_o.deleted_at IS NULL
+   LEFT JOIN depth ON depth.id = qk_o.knowledge_id
+  WHERE qk_o.question_id = ${questionIdExpr}
+  ORDER BY COALESCE(depth.d, 0) DESC, qk_o.create_time LIMIT 1)`
+}
+
+/**
+ * 「归属节点」子查询（**相关形态**）：该题**深度最大**的活关联（标量，取一行）。
+ *
+ * ⚠️ 依赖查询里已有 `QUESTION_DEPTH_CTE_SQL`（别名 `depth`）。
+ *
+ * 之所以必须是**同一个字符串**而不是「各写一份」：这段口径同时喂给
+ * 主查询的 `owner_knowledge_id`（前端按它分桶）与 `groupsByKnowledge` 的 `owner_id`
+ * （后端分组键）。各写一份的表现是「按 owner 分桶时出现后端分组里没有的 id」，
+ * 而分桶失败的 UI 只会显示 `(加载中…)`——不报错、不抛异常，最难查。
+ */
+export const QUESTION_OWNER_SUBQUERY = ownerSubquery('q.question_id')
+
+/**
+ * 「归属节点」子查询（**参数形态**）：绑定一个 `?` = 题目 id。
+ *
+ * 只能配 `QUESTION_DEPTH_CTE_SQL` 一起用（依赖别名 `depth`）。供
+ * `QuestionRepository.deepestKnowledgeId`（逐题查归属）这类拿不到 `q` 别名的调用点，
+ * 与相关形态共用同一段正文——答题记掌握度的落点必须和视图显示的分组是同一个节点。
+ */
+export const QUESTION_OWNER_SUBQUERY_PARAM = ownerSubquery('?')
+
+/**
+ * 「知识点 → 根」的标题链 CTE（别名 `up`），锚点与递归**都**过滤软删。
+ *
+ * 软删过滤不能漏（漏过一次）：漏了会让题库视图的面包屑带出已删祖先的标题，
+ * 而知识点视图走 `findById`（有过滤）不带——同一个节点在两条路径上给出两套层级。
+ *
+ * `+k.deleted_at` 的一元 `+` 抑制索引，理由同 `QUESTION_DEPTH_CTE_SQL`（不等值会让
+ * `idx_knowledge_deleted` 勾走 join 顺序）。
+ *
+ * 注意本常量的别名 `up` 与 `KNOWLEDGE_ROOT_CTE_SQL` 相同，但两者语义不同
+ * （一个往上取标题链，一个往上取顶级根），且**不同时出现**在一个 `WITH` 里。
+ * `WITH RECURSIVE` 前缀由调用方拼（约定同 `KNOWLEDGE_ROOT_CTE_SQL`）。
+ */
+export const KNOWLEDGE_ANCESTOR_CTE_SQL = `up(id, title, parent_id, depth) AS (
+  SELECT knowledge_id, title, parent_id, 0 FROM knowledge
+   WHERE knowledge_id = ? AND deleted_at IS NULL
+  UNION ALL
+  SELECT k.knowledge_id, k.title, k.parent_id, up.depth + 1
+    FROM knowledge k JOIN up ON k.knowledge_id = up.parent_id
+   WHERE +k.deleted_at IS NULL
+)`
+
+/**
  * 「从某个节点往下展开子树」的递归 CTE（别名默认 `sub`，单列 `id`）。
  *
  * 三个调用点只差**锚点**（给定 id / 参数占位 / 全部 is_orphan 暂存根），递归体完全一样，

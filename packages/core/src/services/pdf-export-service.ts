@@ -541,7 +541,8 @@ export class PdfExportService {
       if (rows.length) toc = `<nav class="toc"><h2>目录</h2><ol>${rows.join('')}</ol></nav>`
     }
 
-    const today = new Date().toISOString().slice(0, 10)
+    const now = new Date()
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
     const html = `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <title>${esc(title)}</title>

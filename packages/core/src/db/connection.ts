@@ -138,6 +138,16 @@ function migrate(db: DB): void {
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_question_paper ON question(paper_id, paper_part_id, paper_order)',
   )
+  // v25：评论区支持「用户发帖 + AI 回复」。parent_id 顶层为 NULL；
+  // author 存量数据默认 'ai'（现有评论全部由 AI 挑刺生成，默认值即正确，无需数据搬运）。
+  //
+  // 两列都**纯新增**：parent_id 走可空列（NULL = 顶层帖子，不写默认值），
+  // author 走 NOT NULL DEFAULT 'ai'——老库补列时 SQLite 会为已有行填上该默认值，
+  // 于是存量评论自动就是 'ai'，与它们的真实来源一致（与 v9 的 is_orphan 同一个套路）。
+  // 不额外建索引：comment 表按 target 已有 idx_comment_target，单帖回复量极小，
+  // 按 parent_id 过滤走主表扫描即可（避免把「加两列」扩成改索引）。
+  addColumn('comment', 'parent_id', 'TEXT')
+  addColumn('comment', 'author', "TEXT NOT NULL DEFAULT 'ai'")
 }
 
 /**

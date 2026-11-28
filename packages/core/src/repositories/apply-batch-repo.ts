@@ -46,7 +46,9 @@ function parseJson(raw: string): Record<string, unknown> {
  */
 function asAction(v: string): DraftNodeAction {
   if (v === 'update' || v === 'link' || v === 'skip') return v
-  if (v === 'merge' || v === 'rename' || v === 'reparent') return v
+  // collapse / rewrite 必须在这里登记：漏了会被默认成 'create'，回滚时读回来的动作就跟
+  // 写下去的不是一回事（本文件上方 `rowToBatch` 依赖它）。after.kind 才是回滚分派依据。
+  if (v === 'merge' || v === 'rename' || v === 'reparent' || v === 'collapse' || v === 'rewrite') return v
   return 'create'
 }
 

@@ -184,6 +184,25 @@ export function createApi(transport: ApiTransport) {
       body,
     ),
   /**
+   * **分裂**：把正文过长的节点按分割点切成多段，各段变成它的子节点，
+   * 原节点退化为空壳容器（标题/标签/复习进度/题目/关系全部保留，正文清空）。
+   *
+   * 一段 = 一个新子节点，`title` 必填。内容来源优先级：
+   * `content`（显式给） > `marker`（原文某行开头，推荐） > `split_at`（字符偏移）。
+   */
+  splitKnowledge: (
+    id: string,
+    body: {
+      segments: Array<{
+        title: string
+        content?: string
+        split_at?: number
+        marker?: string
+        knowledge_type?: string
+      }>
+    },
+  ) => request<Record<string, unknown>>('POST', `/api/knowledge/${encodeURIComponent(id)}/split`, body),
+  /**
    * 批量操作（**逐项返回结果**）。支持 `$ref` 引用前序步骤新建出的 id，
    * 于是「建 9 个节点 + 连 7 条关系」一个请求写完。
    */

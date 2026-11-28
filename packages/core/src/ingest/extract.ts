@@ -83,6 +83,8 @@ export interface ExtractResult {
     duplicates_removed: number
     /** 瞬时故障（网络/超时/5xx）重试次数：平时 0，抖动时能在统计行里看见 */
     retries: number
+    /** 重试后仍失败的块数：>0 表示这批题不完整，调用方必须能看见 */
+    failed_blocks: number
   }
 }
 
@@ -104,6 +106,14 @@ export interface ExtractOptions {
   batchSize?: number
   /** 采样温度，默认 0（同一份卷子重复导入必须给出同一批题，否则查重全线失效） */
   temperature?: number
+  /**
+   * 单次抽题调用超时，默认 300s。
+   *
+   * 客户端全局默认 180s，而这个端点的抽题调用稳定在 110–300s（跟输入长度几乎无关）。
+   * 实测导入初中资料时第 4 块连撞两次 180s → 整个进程抛错退出，前 3 块全白跑。
+   * layout / answer-bind / dedupe / link 都已显式给 300s，这里不能留默认。
+   */
+  timeoutMs?: number
   /**
    * 测试注入：替换真实的 chatDetailed。
    * 「题干被改写 → 标 needs_review」这条逻辑只能靠假模型验证——
@@ -332,6 +342,7 @@ export async function extractQuestions(
   let llmCalls = 0
   let dropped = 0
   let retries = 0
+  let failedBlocks = 0
 
   for (let i = 0; i < segments.length; i += batchSize) {
     const batch = segments.slice(i, i + batchSize)
@@ -356,37 +367,50 @@ export async function extractQuestions(
 
     // 70 份卷子跑下来，抽题阶段会随机撞上 fetch failed / 超时。一次就放弃的代价是
     // 前面几分钟的视觉 OCR 白跑，所以瞬时故障重试、确定性错误（400/鉴权）立刻放弃。
-    const r = await withTransientRetry(
-      () =>
-        chat(
-          conf,
-          [
-            { role: 'system', content: opts.systemPrompt ?? QUESTION_EXTRACT_SYSTEM_PROMPT },
-            { role: 'user', content: buildQuestionExtractUserPrompt(text, hint) },
-          ],
-          { json: true, maxTokens, temperature: opts.temperature ?? 0 },
-        ),
-      {
-        onRetry: (info) => {
-          retries++
-          console.warn(
-            `    ↻ 第 ${i + 1}–${i + batch.length} 块第 ${info.attempt} 次调用${
-              info.kind === 'timeout' ? '超时' : '网络失败'
-            }，${info.delayMs}ms 后重试`,
-          )
+    let r: Awaited<ReturnType<ChatFn>>
+    try {
+      r = await withTransientRetry(
+        () =>
+          chat(
+            conf,
+            [
+              { role: 'system', content: opts.systemPrompt ?? QUESTION_EXTRACT_SYSTEM_PROMPT },
+              { role: 'user', content: buildQuestionExtractUserPrompt(text, hint) },
+            ],
+            { json: true, maxTokens, temperature: opts.temperature ?? 0, timeoutMs: opts.timeoutMs ?? 300_000 },
+          ),
+        {
+          onRetry: (info) => {
+            retries++
+            console.warn(
+              `    ↻ 第 ${i + 1}–${i + batch.length} 块第 ${info.attempt} 次调用${
+                info.kind === 'timeout' ? '超时' : '网络失败'
+              }，${info.delayMs}ms 后重试`,
+            )
+          },
         },
-      },
-    )
-    llmCalls++
-
-    if (!r.content.trim()) {
-      throw new LLMError(
-        'LLM_EMPTY',
-        (r.reasoning?.length ?? 0) > 0
-          ? `模型没有返回正文（reasoning 用了 ${r.reasoning!.length} 字，预算被思维链吃光）。请换非推理模型。`
-          : `模型没有返回任何正文（finish_reason=${r.finish_reason ?? 'null'}）。`,
-        { provider: conf.provider, model: conf.model, finish_reason: r.finish_reason, reasoning_chars: r.reasoning?.length ?? 0 },
       )
+      llmCalls++
+      if (!r.content.trim()) {
+        throw new LLMError(
+          'LLM_EMPTY',
+          (r.reasoning?.length ?? 0) > 0
+            ? `模型没有返回正文（reasoning 用了 ${r.reasoning!.length} 字，预算被思维链吃光）。请换非推理模型。`
+            : `模型没有返回任何正文（finish_reason=${r.finish_reason ?? 'null'}）。`,
+          { provider: conf.provider, model: conf.model, finish_reason: r.finish_reason, reasoning_chars: r.reasoning?.length ?? 0 },
+        )
+      }
+    } catch (e) {
+      // 单块失败不能让整组前功尽弃：实测第 4 块超时后直接 throw，前 3 块白跑、一题没写。
+      // 继续跑后面的块，但「这批不完整」必须显式记账，绝不假装成功。
+      failedBlocks++
+      issues.push({
+        index: -1,
+        kind: 'parse_failed',
+        detail: `第 ${i + 1}–${i + batch.length} 块抽题失败（重试后仍不可用）：${(e as Error).message.slice(0, 160)}`,
+      })
+      console.warn(`    ✗ 第 ${i + 1}–${i + batch.length} 块抽题失败，跳过该块：${(e as Error).message.slice(0, 120)}`)
+      continue
     }
 
     if (r.truncated) {
@@ -491,6 +515,7 @@ export async function extractQuestions(
       drifted,
       duplicates_removed: deduped.removed,
       retries,
+      failed_blocks: failedBlocks,
     },
   }
 }

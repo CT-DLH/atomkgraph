@@ -38,6 +38,8 @@ import {
   QUESTION_DOMAIN_CTE_SQL,
   KNOWLEDGE_ROOT_CTE_SQL,
   QUESTION_DEPTH_CTE_SQL,
+  QUESTION_OWNER_SUBQUERY,
+  KNOWLEDGE_ANCESTOR_CTE_SQL,
   knowledgeSubtreeCteSql,
 } from '@atomkgraph/shared'
 import type { DB } from '../db/connection.js'
@@ -435,13 +437,7 @@ export class QuestionQueryService {
       scopeId = q.scope.id
       const chain = this.db
         .prepare(
-          `WITH RECURSIVE up(id, title, parent_id, depth) AS (
-             SELECT knowledge_id, title, parent_id, 0 FROM knowledge WHERE knowledge_id = ?
-             UNION ALL
-             SELECT k.knowledge_id, k.title, k.parent_id, up.depth + 1
-               FROM knowledge k JOIN up ON k.knowledge_id = up.parent_id
-           )
-           SELECT title FROM up ORDER BY depth DESC`,
+          `WITH RECURSIVE ${KNOWLEDGE_ANCESTOR_CTE_SQL} SELECT title FROM up ORDER BY depth DESC`,
         )
         .all(q.scope.id) as Array<{ title: string }>
       if (chain.length) {
@@ -516,13 +512,10 @@ export class QuestionQueryService {
                    FROM question_knowledge qk_d
                    JOIN knowledge k_d ON k_d.knowledge_id = qk_d.knowledge_id AND k_d.deleted_at IS NULL
                   WHERE qk_d.question_id = q.question_id) AS domain_ids,
-                -- 归属节点（最深的活关联）——与 groupsByKnowledge 的分桶口径**同一个子查询**。
-                -- 两个口径不一致会让前端按 owner 分桶时出现后端分组里没有的 id。
-                (SELECT qk_o.knowledge_id FROM question_knowledge qk_o
-                   JOIN knowledge k_o ON k_o.knowledge_id = qk_o.knowledge_id AND k_o.deleted_at IS NULL
-                   LEFT JOIN depth ON depth.id = qk_o.knowledge_id
-                  WHERE qk_o.question_id = q.question_id
-                  ORDER BY COALESCE(depth.d, 0) DESC, qk_o.create_time LIMIT 1) AS owner_knowledge_id,
+                -- 归属节点：与 groupsByKnowledge 的 owner_id 用**同一个常量**
+                -- （QUESTION_OWNER_SUBQUERY）。口径各写一份会漂移成
+                -- 「前端按 owner 分桶时出现后端分组里没有的 id」。
+                ${QUESTION_OWNER_SUBQUERY} AS owner_knowledge_id,
                 p.title AS paper_title, p.kind AS paper_kind, p.year AS paper_year,
                 pp.title AS part_title, pp.sort_order AS part_sort,
                 ${keySelects}
@@ -650,15 +643,11 @@ export class QuestionQueryService {
       .prepare(
         `${withPrefix([scopeCond?.cte, QUESTION_LIVE_CTE_SQL, QUESTION_DEPTH_CTE_SQL])}
          SELECT (
-             -- 必须选 qk.knowledge_id（归属节点），不是 qk.question_id。
+             -- 归属节点必须选 qk.knowledge_id，不是 qk.question_id。
              -- 写成后者会让每个分组标题变成一个题目 id（q_00bf…），
              -- 而且所有组的 id 都是 q_ 开头 → infoOf 查不到 → 全部显示 id。
              -- 这个 bug 在隔离测试里没暴露（那里只断言分组数），是靠实机打印分组标题才发现的。
-             SELECT qk.knowledge_id FROM question_knowledge qk
-               JOIN knowledge k ON k.knowledge_id = qk.knowledge_id AND k.deleted_at IS NULL
-               LEFT JOIN depth ON depth.id = qk.knowledge_id
-              WHERE qk.question_id = q.question_id
-              ORDER BY COALESCE(depth.d, 0) DESC, qk.create_time LIMIT 1
+             ${QUESTION_OWNER_SUBQUERY}
            ) AS owner_id,
            CASE WHEN COALESCE(live.n,0) <= 0 THEN 'unlinked'
                 WHEN COALESCE(live.n,0) = 1 THEN 'basic' ELSE 'comprehensive' END AS tier,
@@ -673,12 +662,7 @@ export class QuestionQueryService {
     // 分组数上千时，逐次 prepare 的开销比查询本身还大。
     const titleCache = new Map<string, { title: string; path: string }>()
     const chainStmt = this.db.prepare(
-      `WITH RECURSIVE up(id, title, parent_id, depth) AS (
-         SELECT knowledge_id, title, parent_id, 0 FROM knowledge WHERE knowledge_id = ?
-         UNION ALL
-         SELECT k.knowledge_id, k.title, k.parent_id, up.depth + 1
-           FROM knowledge k JOIN up ON k.knowledge_id = up.parent_id
-       ) SELECT title FROM up ORDER BY depth DESC`,
+      `WITH RECURSIVE ${KNOWLEDGE_ANCESTOR_CTE_SQL} SELECT title FROM up ORDER BY depth DESC`,
     )
     const infoOf = (id: string): { title: string; path: string } => {
       const hit = titleCache.get(id)

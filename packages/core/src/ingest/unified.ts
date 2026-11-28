@@ -22,9 +22,11 @@ import {
   buildKnowledgeTree,
   type ExtractedSection,
   type MergeApplyResult,
+  type MergeInputNode,
   type MergePlan,
 } from './knowledge-merge.js'
-import { extractSectionKnowledge, extractSectionGuide } from './extract-knowledge.js'
+import { extractSectionKnowledge, extractSectionGuide, sectionCacheKey, guideCacheKey } from './extract-knowledge.js'
+import type { ExtractCheckpoint } from './extract-checkpoint.js'
 import {
   buildOutline,
   selectChapters,
@@ -37,11 +39,14 @@ import { applyQuestions } from './apply.js'
 import { QuestionRepository } from '../repositories/question-repo.js'
 import { KnowledgeRepository } from '../repositories/knowledge-repo.js'
 import { parseSheet, bindAnswers, buildQuestions, type BuiltQuestion } from './exercise-sheet.js'
+import { cutSheetWithLlm, type SheetCutResult } from './sheet-llm.js'
 import { PaperPlanner, type PaperContext } from './paper-plan.js'
 import type { PaperKind } from '@atomkgraph/shared'
 import { linkQuestions, applyLinks, type LinkInput } from './link.js'
 import { alignTitles, applyAlign, type ExistingNode } from './align-titles.js'
-import { mergeKey } from './knowledge-merge.js'
+import { semanticReconcile } from './semantic-match.js'
+import { reconcileUpdates } from './reconcile-update.js'
+import { mergeKey, type SemDecision } from './knowledge-merge.js'
 import type { ChatFn } from './extract.js'
 
 /**
@@ -50,7 +55,7 @@ import type { ChatFn } from './extract.js'
  * 带 `isContainer`：容器只能对容器——库里一个叶子（一段讲解）被新树的某个分组认领，
  * 合并时正文必然两边各有独有，只会得到一条 conflict，白折腾。
  */
-function collectExistingNodes(db: DB, parentId: string, topTitles: string[]): ExistingNode[] {
+export function collectExistingNodes(db: DB, parentId: string, topTitles: string[]): ExistingNode[] {
   const repo = new KnowledgeRepository(db)
   const parent = repo.findById(parentId)
   if (!parent) return []
@@ -71,11 +76,36 @@ function collectExistingNodes(db: DB, parentId: string, topTitles: string[]): Ex
   // 只取**本次真的要处理的那几章**。整本书的标题一起喂进去，模型会把别的章的
   // 同名概念当成本章的（实测 `信道容量与信噪比` 被从「本章小结」里拉出来对齐）。
   const wanted = new Set(topTitles.map((t) => mergeKey(t)))
+  /**
+   * 挂载点**本身就是本次那一章**：`--parent 数据链路层` + 材料根节点也叫「数据链路层」，
+   * 这时库里并不存在「数据链路层 / 数据链路层」这一层，`wanted` 一个都匹配不上 →
+   * 对照表是空的 → 对齐**静默空跑**（连模型都不调，日志里只有一句「本次没有模型调用」）。
+   * 对照组要换成它自己的子树，和「挂载点=计算机网络、章节点=数据链路层」等价。
+   */
+  if (wanted.has(mergeKey(parent.title))) walk(parentId, parent.title)
   for (const k of repo.findChildren(parentId)) {
     if (!wanted.has(mergeKey(k.title))) continue
+    if (mergeKey(k.title) === mergeKey(parent.title)) continue // 上面已经走过一遍
     walk(k.knowledge_id, `${parent.title} / ${k.title}`)
   }
   return out
+}
+
+/**
+ * 语义召回的范围：**本次要处理的那一章**，不是挂载点。
+ *
+ * 挂载点常是「计算机网络」这种书级容器（实测其子树 343 个节点、含 4 章）。
+ * 拿它当召回池会把本章节点和其他章的同名概念混在一起：既慢（多向量化 ~250 个节点），
+ * 又会把「本章确实新增」的节点判成「库里已有」而**跳过创建**——那种丢失不会报错。
+ * 新树顶层能唯一对上库里某个子容器时，就收在它下面。
+ */
+function semanticScopeId(db: DB, parentId: string, nodes: MergeInputNode[]): string {
+  if (nodes.length !== 1) return parentId
+  const title = mergeKey(nodes[0]!.title)
+  const hits = new KnowledgeRepository(db)
+    .findChildren(parentId)
+    .filter((k) => mergeKey(k.title) === title)
+  return hits.length === 1 ? hits[0]!.knowledge_id : parentId
 }
 
 export interface UnifiedOptions {
@@ -104,8 +134,20 @@ export interface UnifiedOptions {
   /** 只跑知识点 / 只跑题目 */
   skipKnowledge?: boolean
   skipQuestions?: boolean
+  /**
+   * 关掉「LLM 切分题目」主路径，只用正则。
+   *
+   * 正则要求题号被正确读出来，OCR 错一位就会整道题丢失且不报错
+   * （第4章 4.2 节把「10.」读成「30.」，丢了 3 道题）。只在调试或成本敏感时才关。
+   */
+  noSheetLlm?: boolean
   /** 容器节也生成导读（默认开；关掉后父节点会退化成「本节包含…」） */
   containerGuides?: boolean
+  /**
+   * 认领到的库节点跟随新材料的结构改挂（默认**关**）。
+   * 关着才叫「合并进现有树」：正文并进去，节点留在原来的位置。
+   */
+  reparent?: boolean
   /** 结构整形：折叠冗余包装层 + 给平铺过多的兄弟分组（默认开） */
   shape?: boolean
   /**
@@ -114,8 +156,35 @@ export interface UnifiedOptions {
    * 库里这棵子树是空的（首次录入）时自动跳过，不花这次调用。
    */
   align?: boolean
+  /**
+   * 语义对回（默认开）：库里已经有这棵子树时，用向量召回 + 模型判决补上
+   * 「同一个知识换了名字/换了粒度」「新材料是库里几个节点的上位分组」这两种情况。
+   * 结构匹配已经能对上的节点不受影响——语义层只在结构匹配落空时才发言。
+   * 首次录入（子树为空）自动跳过；embedding 不可用时降级为纯结构匹配。
+   */
+  semantic?: boolean
+  /**
+   * 增量比对认领（默认开）：语义对回判 same 后，合并器的「同名正主预留」会把
+   * 命中挡回去、落到新建——库里有历史重名节点（「字符计数法」与它的英文版）时必现。
+   * 这一层对 probe 判为 create 的节点再拿正文逐字比对一次，确认同义则放行认领。
+   * 不碰粒度护栏、不改挂、不改正文（仍走 unionContent）。`--no-reconcile` 关。
+   */
+  reconcile?: boolean
+  /**
+   * 全覆盖模式（默认开）：认领后正文整段重写导致低重合时，跳过并集门槛把新材料独有内容
+   * 追加进来，而不是判 conflict。增量流水线保证不遗漏；同义去重留给存量优化。`--no-full-coverage` 关。
+   */
+  fullCoverage?: boolean
   /** 习题节切不出题时，是否需要上层注意（这里只记录，不自动降级到模型） */
   onProgress?: (msg: string) => void
+  /**
+   * 抽取检查点：每节抽完立刻落盘，重跑时直接复用。
+   *
+   * 省的是**最贵也最脆**的那一段：全章 33 节串行约 20 分钟，中途一次超时/429/被 Ctrl-C
+   * 就会整章白跑。检查点让重跑只花失败那几节的 token。
+   * 省略 = 不复用也不落盘（测试默认走这条，行为与以前完全一致）。
+   */
+  checkpoint?: ExtractCheckpoint
 }
 
 export interface AttachedQuestion {
@@ -174,6 +243,8 @@ export interface UnifiedPlan {
     missing: string[]
     extra: string[]
     warnings: string[]
+    /** 这一节的题目是怎么切出来的：llm 主路径，还是降级回 regex */
+    via?: 'llm' | 'regex'
   }>
   counts: Record<SectionKind, number>
   warnings: string[]
@@ -193,6 +264,17 @@ export interface UnifiedPlan {
     sections_failed: number
     /** 标题对齐改回库里原标题的节点数 */
     aligned: number
+    /** 语义对回的命中数（同一知识换名字/换粒度、或新节点该吞并旧节点） */
+    semantic_matched: number
+    /** 增量正文比对认领数（放行同名正主预留、把本会新建的节点并回库里正主） */
+    reconcile_matched: number
+    /**
+     * 本次从检查点复用的节数（叶抽取）。
+     * 它同时是「重跑有多便宜」的度量：这些节一次模型调用都没花。
+     */
+    cached_sections: number
+    /** 本次从检查点复用的容器导读数 */
+    cached_guides: number
   }
 }
 
@@ -293,35 +375,78 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
   const extracted = new Map<string, ExtractedSection>()
   const failedSections: UnifiedPlan['failed_sections'] = []
   let knowledgeSections = 0
+  let cachedSections = 0
+  let cachedGuides = 0
 
   if (!opts.skipKnowledge) {
+    // 分批试跑时先定下要抽的叶子：**容器导读也必须跟着收窄**。
+    // 否则 `--limit 2` 只省下 2 次叶子调用，9 个容器的导读照跑——实测 10 分钟一行输出都没有，
+    // 看起来像卡死，实际在烧「章 + 每个节」的导读。
+    const leaves = entries.filter(
+      (e) => (e.sec.kind === 'content' || e.sec.kind === 'summary') && e.sec.children.length === 0 && e.sec.body.trim(),
+    )
+    const targets = opts.limitSections ? leaves.slice(0, opts.limitSections) : leaves
+    const keepContainers = new Set<string>()
+    if (opts.limitSections) {
+      for (const t of targets) {
+        const parts = t.path.split(' / ')
+        for (let i = 1; i < parts.length; i++) keepContainers.add(parts.slice(0, i).join(' / '))
+      }
+    }
+
     // 容器导读：正文为空但要有「为什么」，否则父节点是目录
     if (opts.containerGuides !== false) {
       for (const e of entries) {
         if (e.sec.kind === 'exercise' || e.sec.kind === 'answer') continue
         if (e.sec.children.length === 0) continue
+        if (opts.limitSections && !keepContainers.has(e.path)) continue
+        // 导读是**串行**的模型调用，一条要几十秒；不打印就完全看不出在跑还是在挂
+        const flat = toFlat(e)
+        const gKey = opts.checkpoint ? guideCacheKey(flat) : ''
+        const cachedGuide = gKey ? opts.checkpoint!.getGuide(gKey) : undefined
+        if (cachedGuide !== undefined) {
+          // 复用的导读照样进 `extracted`：容器正文的取材路径必须只有一条，
+          // 「有缓存时走另一条」迟早会分叉成两套内容。
+          extracted.set(e.path, { nodes: [], guide: cachedGuide })
+          cachedGuides++
+          opts.onProgress?.(`导读 ${e.path}（检查点复用）`)
+          continue
+        }
+        opts.onProgress?.(`导读 ${e.path}`)
         try {
-          const guide = await extractSectionGuide(toFlat(e), {
+          const guide = await extractSectionGuide(flat, {
             ...(opts.cfg ? { cfg: opts.cfg } : {}),
             ...(opts.chat ? { chat: opts.chat } : {}),
           })
           extracted.set(e.path, { nodes: [], guide })
+          if (gKey) opts.checkpoint!.putGuide(gKey, guide)
         } catch (err) {
           warnings.push(`导读失败 ${e.path}：${(err as Error).message.slice(0, 160)}`)
         }
       }
     }
 
-    const leaves = entries.filter(
-      (e) => (e.sec.kind === 'content' || e.sec.kind === 'summary') && e.sec.children.length === 0 && e.sec.body.trim(),
-    )
-    const targets = opts.limitSections ? leaves.slice(0, opts.limitSections) : leaves
     let done = 0
     for (const e of targets) {
       done++
+      const flat = toFlat(e)
+      // 检查点命中就跳过模型：这是「重跑只花失败那几节」的全部实现。
+      // key 里带正文与整形开关，所以正文改过的节不会误命中。
+      const key = opts.checkpoint ? sectionCacheKey(flat, { shape: opts.shape !== false }) : ''
+      const cached = key ? opts.checkpoint!.getSection(key) : undefined
+      if (cached) {
+        extracted.set(e.path, {
+          nodes: cached.nodes,
+          ...(cached.guide ? { guide: cached.guide } : {}),
+        })
+        knowledgeSections++
+        cachedSections++
+        opts.onProgress?.(`[${done}/${targets.length}] ${e.sec.label} ${e.sec.title}（检查点复用）`)
+        continue
+      }
       opts.onProgress?.(`[${done}/${targets.length}] ${e.sec.label} ${e.sec.title}`)
       try {
-        const r = await extractSectionKnowledge(toFlat(e), {
+        const r = await extractSectionKnowledge(flat, {
           ...(opts.cfg ? { cfg: opts.cfg } : {}),
           ...(opts.chat ? { chat: opts.chat } : {}),
           ...(opts.shape === false ? { shape: false } : {}),
@@ -331,6 +456,17 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
           nodes: r.nodes,
           ...(r.guide ? { guide: r.guide } : prev?.guide ? { guide: prev.guide } : {}),
         })
+        // 落检查点：放在 warnings 之前、成功之后。失败与半成品不进检查点——
+        // 「抽坏了也存下来」会让下一次重跑以为这节已经好了。
+        if (key) {
+          opts.checkpoint!.putSection(key, {
+            nodes: r.nodes,
+            ...(r.guide ? { guide: r.guide } : {}),
+            ms: r.ms,
+            warnings: r.warnings,
+            ...(r.shape ? { shape: r.shape } : {}),
+          })
+        }
         for (const w of r.warnings) warnings.push(`${e.sec.label} ${w}`)
         if (r.shape && (r.shape.collapsed.length || r.shape.groups.length)) {
           const bits: string[] = []
@@ -350,19 +486,80 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
   }
 
   // 题目侧：习题节切分 + 相邻答案节配对
+  //
+  // 主路径走 LLM（sheet-llm.ts）：模型只输出字符区间，正文从原文切。
+  // 这样题号只是展示标签，OCR 把「10.」读成「30.」也不会再把整道题弄丢
+  // （第4章 4.2 节就是这么丢了 3 道题）。正则路线留作对照与兜底：
+  // LLM 不可用 / 校验不通过时自动降级，降级原因进报告，不静默。
   const questions: AttachedQuestion[] = []
   const sheets: UnifiedPlan['sheets'] = []
   let answersMissing = 0
+  const cutCache = new Map<string, SheetCutResult>()
+  let sheetLlmUsed = 0
+  let sheetLlmFallback = 0
   if (!opts.skipQuestions) {
     for (const { exercise, answer } of pairSheets(entries)) {
-      const sheet = parseSheet(exercise.sec.body)
-      const answerSheet = answer ? parseSheet(answer.sec.body) : { groups: [], header_lines: 0, preamble: '', warnings: [] }
-      const binding = bindAnswers(sheet, answerSheet)
-      // 没答案节时 binding 全空，每题都会标 answer_missing —— 这是真话，不是缺陷
+      const regexSheet = parseSheet(exercise.sec.body)
+      const regexAnswer = answer
+        ? parseSheet(answer.sec.body)
+        : { groups: [], header_lines: 0, preamble: '', warnings: [] }
+      const regexBinding = bindAnswers(regexSheet, regexAnswer)
       const meta = {
         source_detail: `${opts.sourceName} · ${opts.chapter ?? ''}`.replace(/\s·\s$/, '') + ` / ${exercise.sec.label} ${exercise.sec.title}`,
       }
-      const built = buildQuestions(sheet, binding, meta)
+
+      let built = buildQuestions(regexSheet, regexBinding, meta)
+      let usedLlm = false
+      const sheetProblems: string[] = []
+
+      if (!opts.noSheetLlm && answer) {
+        try {
+          const cut = await cutSheetWithLlm(exercise.sec.body, answer.sec.body, {
+            // 优先用调用方注入的 chat（CLI 传入的是整条轮换链，失败会自动换模型），
+            // 其次才用 cfg 自建轮换。早期版本只传 cfg，而 CLI 从不传 cfg，
+            // 于是 LLM 主路径永远拿到 undefined → 全部静默降级回正则（第4章实测 7/7 降级）。
+            ...(opts.chat ? { chat: opts.chat } : {}),
+            ...(opts.cfg ? { cfg: opts.cfg } : {}),
+            cache: cutCache,
+            sourceDetail: meta.source_detail,
+            ...(opts.onProgress
+              ? { onProgress: (m: string) => opts.onProgress?.(`  ↳ ${exercise.sec.label} ${m}`) }
+              : {}),
+          })
+          if (cut) {
+            usedLlm = true
+            sheetLlmUsed++
+            built = cut.questions
+            // 有些 LLM 把多道题挤进单条 analysis 里（实测第5章 29-38 题嵌在 Q22-Q28 的解析中），
+            // 需要拆出来作为独立题目，否则永远丢失。
+            built = extractEmbeddedQuestions(built)
+            sheetProblems.push(...cut.problems)
+            if (cut.dropped > 0) {
+              // 锚点协议：模型抄的锚点在原文里搜不到才会丢。原因通常是原文该处 OCR 已损坏，
+              // 模型按语义「补」出了一句通顺的话——我们宁可丢，也不拿它顶替原文。
+              sheetProblems.push(
+                `${cut.dropped} 道题的锚点在原文中搜不到被丢弃（多为该段 OCR 已损坏，模型据语义补写，不能采信）`,
+              )
+            }
+            // 对照：把正则结果和 LLM 结果并排列进报告，差异靠人看
+            if (cut.questionCount !== regexBinding.matched + regexBinding.missing.length) {
+              sheetProblems.push(
+                `与正则对照：正则切出 ${regexSheet.groups.reduce((n, g) => n + g.questions.length, 0)} 题、配上 ${regexBinding.matched} 个答案；` +
+                  `LLM 切出 ${cut.questionCount} 题、配上 ${cut.answerCount} 个答案`,
+              )
+            }
+          } else {
+            sheetLlmFallback++
+            sheetProblems.push('LLM 切分未通过（调用失败或校验不过），本节已降级回正则切分')
+          }
+        } catch (err) {
+          sheetLlmFallback++
+          sheetProblems.push(`LLM 切分异常降级回正则：${(err as Error).message.slice(0, 160)}`)
+        }
+      } else if (!answer) {
+        sheetLlmFallback++
+      }
+
       answersMissing += built.filter((q) => q.answer_origin === 'missing').length
       for (const q of built) {
         questions.push({
@@ -374,15 +571,27 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
       sheets.push({
         path: exercise.path,
         questions: built.length,
-        matched: binding.matched,
-        missing: binding.missing,
-        extra: binding.extra,
-        warnings: [...sheet.warnings, ...answerSheet.warnings],
+        matched: usedLlm ? built.filter((q) => q.answer_origin !== 'missing').length : regexBinding.matched,
+        missing: regexBinding.missing,
+        extra: regexBinding.extra,
+        warnings: [...regexSheet.warnings, ...(answer ? [] : []), ...sheetProblems],
+        via: usedLlm ? 'llm' : 'regex',
       })
       if (built.length === 0) {
         warnings.push(`习题节「${exercise.path}」一题都没切出来（结构可能不是「题号 + 选项」）`)
       }
-      if (!answer) warnings.push(`习题节「${exercise.path}」没有相邻的答案解析节，全部标 answer_missing`)
+      for (const p of sheetProblems) warnings.push(`${exercise.path}：${p}`)
+      if (!answer) {
+        // 按「材料一定有答案」的前提，这里不是「这份材料没答案」，而是流水线没接上答案节：
+        // 要么章节分类没认出答案节，要么它和习题节没配成对。报成缺陷口吻，别当常态。
+        warnings.push(
+          `习题节「${exercise.path}」没有配套的答案节，${built.length} 道题全被标成 answer_missing —— ` +
+            `材料通常是有答案的，这属于流水线缺陷（答案节未被识别 / 未与习题节配对），请检查目录切分`,
+        )
+      }
+    }
+    if (sheetLlmUsed > 0 || sheetLlmFallback > 0) {
+      opts.onProgress?.(`  ↳ 题目切分：LLM ${sheetLlmUsed} 节，降级正则 ${sheetLlmFallback} 节`)
     }
   }
 
@@ -412,8 +621,87 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
     }
   }
 
+  // 语义对回：结构匹配（同父同名 / 子节点签名 / 本节同名）认不出的两类情况在这里补——
+  // ① 同一个知识换了名字或换粒度（库里一个合集 ↔ 新材料拆成几个单点）；
+  // ② 新材料的长节点其实是库里几个节点的上位分组（该把旧的挂过来，而不是并排建）。
+  // 只在结构匹配落空时发言，所以能对上的节点一条都不会被改判。
+  let semantic: Map<string, SemDecision> | undefined
+  let semanticMatched = 0
+  let reconcileMatched = 0
+  const wantSemantic = opts.semantic !== false && !opts.skipKnowledge
+  const wantReconcile = opts.reconcile !== false && !opts.skipKnowledge
+
+  // 一次 probe 同时服务语义对回与增量比对：两者都只关心「结构匹配没认出来的节点」。
+  // 整棵子树的 embedding 实测要三分钟（343 个节点、3 批），先探一眼再决定花不花。
+  let createUids = new Set<string>()
+  if ((wantSemantic || wantReconcile) && !opts.skipKnowledge) {
+    const probe = new KnowledgeMerger(opts.db).plan(opts.parentId, alignedNodes, {
+      reportMissing: false,
+      ...(opts.reparent ? { reparent: true } : {}),
+    })
+    // ops 里的 node 带稳定 uid；conflict 不在 ops，但它的 item 有 title——按标题回查补齐
+    for (const op of probe.ops ?? []) {
+      if (op.action === 'create' && op.node?.uid) createUids.add(op.node.uid)
+    }
+    if (probe.counts.create === 0) {
+      opts.onProgress?.('  ↳ 语义对回：本次没有新建候选，跳过（省一次全子树 embedding）')
+    } else {
+      // 召回池收窄到本章容器（找不到就退回挂载点）：跨章的「同名概念」不该参与本章判决
+      const scope = semanticScopeId(opts.db, opts.parentId, alignedNodes)
+      if (wantSemantic) {
+        try {
+          const sr = await semanticReconcile(opts.db, scope, alignedNodes, {
+            ...(opts.cfg ? { cfg: opts.cfg } : {}),
+            ...(opts.chat ? { chat: opts.chat } : {}),
+            ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
+          })
+          warnings.push(...sr.warnings)
+          if (sr.decisions.size > 0) semantic = new Map(sr.decisions)
+          semanticMatched = sr.decisions.size
+          if (sr.stats.recalled > 0) {
+            opts.onProgress?.(
+              `  ↳ 语义对回：召回 ${sr.stats.recalled} 个候选 / 命中 ${sr.decisions.size} / 判否 ${sr.rejected}`,
+            )
+          }
+        } catch (err) {
+          // 语义层是增强，失败不该让整章录不进去——留痕后按纯结构匹配继续
+          warnings.push(`语义对回失败（${(err as Error).message.slice(0, 160)}），本次只用结构匹配`)
+        }
+      }
+      // 增量比对认领：只对 probe 判 create 的节点做正文级比对，确认同义后放行同名正主预留。
+      // 决策覆盖 semantic 的同 uid 结果（force 版更可信：正文逐字比对过）。
+      if (wantReconcile && createUids.size > 0) {
+        try {
+          const rr = await reconcileUpdates(opts.db, scope, alignedNodes, createUids, {
+            ...(opts.cfg ? { cfg: opts.cfg } : {}),
+            ...(opts.chat ? { chat: opts.chat } : {}),
+            ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
+          })
+          warnings.push(...rr.warnings)
+          const merged = new Map(semantic ?? [])
+          for (const [uid, d] of rr.decisions) merged.set(uid, d)
+          if (merged.size > 0) semantic = merged
+          reconcileMatched = rr.stats.adopted
+          if (rr.stats.compared > 0) {
+            opts.onProgress?.(
+              `  ↳ 增量比对：${rr.stats.compared} 个新建候选正文比对，认领 ${rr.stats.adopted} / 保持新建 ${rr.rejected}`,
+            )
+          }
+        } catch (err) {
+          warnings.push(`增量比对失败（${(err as Error).message.slice(0, 160)}），本次不放行同名正主预留`)
+        }
+      }
+    }
+  }
+
   // reportMissing 关掉：这是按章分批的录入，库里其余章节本来就不在本批范围内
-  const knowledge = new KnowledgeMerger(opts.db).plan(opts.parentId, alignedNodes, { reportMissing: false })
+  const knowledge = new KnowledgeMerger(opts.db).plan(opts.parentId, alignedNodes, {
+    reportMissing: false,
+    ...(opts.reparent ? { reparent: true } : {}),
+    ...(semantic ? { semantic } : {}),
+    // 增量流水线：认领后只有追加/新建，不留 conflict。`--no-full-coverage` 才恢复冲突裁决
+    ...(opts.fullCoverage === false ? {} : { fullCoverage: true }),
+  })
 
   const knowledgeNodes = knowledge.items.filter((i) => i.action !== 'missing').length
   return {
@@ -432,6 +720,10 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
       needs_review: questions.filter((q) => q.question.needs_review).length,
       sections_failed: failedSections.length,
       aligned,
+      semantic_matched: semanticMatched,
+      reconcile_matched: reconcileMatched,
+      cached_sections: cachedSections,
+      cached_guides: cachedGuides,
     },
   }
 }
@@ -448,10 +740,17 @@ export function incompletePlanReason(plan: UnifiedPlan): string | null {
   const failed = plan.failed_sections ?? []
   if (failed.length === 0) return null
   const lines = failed.map((f) => `  · ${f.path}（${f.code}）`)
+  // 有检查点时，补跑是**便宜**的（成功的那几节不花 token），所以优先推荐「整条命令再跑一次」；
+  // 没有检查点（老计划 / --no-extract-cache）才退回到单节补跑。
+  const cached = plan.stats?.cached_sections ?? 0
+  const guidance =
+    cached > 0
+      ? `直接再跑一次同一命令：已抽好的 ${cached} 节走检查点，只会重试失败的那 ${failed.length} 节。`
+      : `先补跑（--section <标签>）再落库；确实要接受半成品就加 --allow-partial。`
   return (
     `计划不完整：${failed.length} 节抽取失败，落库后这些节会保留库里的旧结构。\n` +
     `${lines.join('\n')}\n` +
-    `先补跑（--section <标签>）再落库；确实要接受半成品就加 --allow-partial。`
+    guidance
   )
 }
 
@@ -538,7 +837,9 @@ export function applyUnifiedPlan(
     }
   } = {},
 ): UnifiedApplyResult {
-  const kr = new KnowledgeMerger(db).apply(plan.knowledge, { dryRun: false })
+  // 录入路径显式打开逐条容错：一个节点写失败（约束/类型/并发删除）不该把整章回滚成 0 节。
+  // 失败的节点连同其子树跳过，逐条进 `failed`，由调用方打印并决定是否退出码非零。
+  const kr = new KnowledgeMerger(db).apply(plan.knowledge, { dryRun: false, tolerateItemErrors: true })
 
   const parentTitle = new KnowledgeRepository(db).findById(plan.parent_id)?.title ?? ''
   const idByPath = new Map<string, string>()
@@ -725,4 +1026,73 @@ export async function linkIngestedQuestions(
     llm_calls: res.stats.llm_calls,
     judge_failed: res.stats.judge_failed,
   }
+}
+
+/**
+ * 把 LLM 把多道题挤进单条 `analysis` 里的情况拆开为独立题目。
+ *
+ * 现象：模型把原文中连续的若干道题（如第5章的 29-38 题）全部塞进某一道题的
+ * `analysis` 字段里，格式如：
+ *   ...解析正文...\n\n29. C  \nTCP提供的是可靠的字节流传输服务...\n\n30. C  \n...
+ *
+ * 算法：扫描每条 BuiltQuestion 的 `analysis`，找到 `\n\n{num}. {letter}\n\n` 这样的
+ * 题号+答案标记，把标记前后的内容切分成多条题目。新建题目沿用父题的 group/type/difficulty/source_detail，
+ * 但 content/options/answer/analysis 从原文片段重新解析。
+ *
+ * 注意：options 字段在 LLM 输出里通常已经是数组，嵌入文本里没有选项，所以新题的 options 为空，
+ * type 设为 'single'（单选，最常见），answer 从标记后的字母提取。
+ */
+function extractEmbeddedQuestions(built: BuiltQuestion[]): BuiltQuestion[] {
+  const OUT: BuiltQuestion[] = []
+  const EMBED_Q_RE = /\n\s*(\d{1,2})\.\s*([ABCD])\s*\n/g // \n 29. C \n (全局，供 matchAll 使用)
+
+  for (const q of built) {
+    const analysis = q.analysis ?? ''
+    const matches = [...analysis.matchAll(EMBED_Q_RE)]
+    let embeddedCount = 0
+
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i]
+      if (!m) continue
+      const qNo = m[1]
+      const qAns = m[2]
+
+      // 下一个标记或字符串结束作为边界
+      const nextMatch = matches[i + 1]
+      const postEnd = nextMatch ? nextMatch.index : analysis.length
+      const postText = analysis.slice((m.index ?? 0) + m[0].length, postEnd).trim()
+
+      // 嵌入题的题干在标记之后的文本中
+      const stem = postText
+
+      if (stem.length >= 6 && qNo && qAns) {
+        // 构造嵌入题
+        const embedded: BuiltQuestion = {
+          no: qNo.padStart(2, '0'),
+          group: q.group,
+          content: stem,
+          options: [],
+          type: 'single',
+          answer: qAns,
+          answer_origin: 'original',
+          analysis: '',
+          difficulty: q.difficulty,
+          source_detail: q.source_detail,
+          needs_review: true, // 标记需要人工复核，因为是从解析里拆出来的
+          issues: [...q.issues, '从父题解析字段拆分（LLM 打包）'],
+        }
+        OUT.push(embedded)
+        embeddedCount++
+      }
+    }
+
+    // 保留父题（其 analysis 中嵌入部分已被拆出，但保留原文以便对照）
+    OUT.push(q)
+
+    if (embeddedCount > 0) {
+      console.error(`[extractEmbeddedQuestions] 父题 ${q.no} 的 analysis 中拆出 ${embeddedCount} 道嵌入题`)
+    }
+  }
+
+  return OUT
 }

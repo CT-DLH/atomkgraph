@@ -31,14 +31,46 @@ export type MergeContentPolicy =
   | 'longest'
   /** 两边都留，源节点正文追加到 keeper 后面（怕丢内容时的保守选项） */
   | 'union'
+  /**
+   * 用 `replacementContent` 整体替换 keeper 正文（模型把两版改写成通顺的一版）。
+   *
+   * 与 union 的区别不是「拼得好看不好看」，而是**正文由谁负责**：
+   * union 的产物是两份原文的机械拼接，逐字可追溯；rewrite 的产物是模型新写的，
+   * 一旦模型漏了事实，库里就真的没有了。所以：rewrite 永远进不了 auto，
+   * 且必须过长度下限（防截断）才允许落库。
+   */
+  | 'rewrite'
 
-export type RepairKind = 'merge' | 'rename' | 'reparent'
+export type RepairKind = 'merge' | 'rename' | 'reparent' | 'collapse' | 'rewrite'
+
+/** 改写正文的硬下限：再短就只能是从原文里掉了一大段，不是「写得更精炼」。 */
+export const REWRITE_MIN_CHARS = 20
+/** 改写稿字数 ÷ 原文最长一版字数 的硬下限（低于它视为模型输出被截断）。 */
+export const REWRITE_MIN_RATIO = 0.35
+export const REWRITE_MAX_CHARS = 200_000
+
+/**
+ * 容器正文并进子节点时放哪。
+ *
+ * - `keep`    容器正文丢弃。**只允许空壳容器**，非空会被拒（丢内容是不可回滚的语义错误）。
+ * - `prepend` 作为一段前言放在子节点开头。容器通常是上位主题的导读（「本主题讨论…」），
+ *             放开头读起来才顺；但要人先改写成承接句，所以默认 tier 是 review。
+ * - `append`  追加到子节点末尾。
+ */
+export type CollapseContentPolicy = 'keep' | 'prepend' | 'append'
 
 export interface MergeProposal {
   kind: 'merge'
   keepId: string
   absorbIds: string[]
   contentPolicy?: MergeContentPolicy
+  /**
+   * `contentPolicy='rewrite'` 时的替换正文。
+   *
+   * 必填非空：说了「改写」却拿不出改写稿，只能拒 ——
+   * 悄悄退回 longest 等于把模型的判断丢掉，而调用方以为执行的是改写稿。
+   */
+  replacementContent?: string
 }
 
 export interface RenameProposal {
@@ -55,7 +87,54 @@ export interface ReparentProposal {
   toParentId: string | null
 }
 
-export type RepairProposal = MergeProposal | RenameProposal | ReparentProposal
+/**
+ * 容器塌缩进它唯一的子节点。
+ *
+ * 为什么不复用 merge：merge 的 keeper 是「存活的吸收方」，源节点并进来；
+ * 这里被吸收的是**祖先**，keeper 是它的后代 —— `isAncestor` 护栏会直接拒掉，
+ * 因为「把源的孩子提给 keeper」那条路径在祖先被吸收时不成立（keeper 会挂到自己原来的位置上）。
+ * 真正的动作是：子节点顶替容器的位置，容器连同正文一起消失。
+ */
+export interface CollapseProposal {
+  kind: 'collapse'
+  /** 被塌缩掉的容器，处理后软删 */
+  containerId: string
+  /** 容器的唯一子节点，提升到容器原来的位置 */
+  childId: string
+  contentPolicy?: CollapseContentPolicy
+}
+
+/**
+ * 原地改写一个节点的正文（第 3 步「优化节点内容」）。
+ *
+ * 为什么不复用 merge：merge 必须吸收另一个节点，而这里只动**一个**节点的正文
+ * （比如内容还是半成品、缺步骤/表格/易错点，但没有可合并的对象）。
+ * 为什么不复用 rename：rename 只改标题，正文改动要按自己的口径记账 ——
+ * 回滚时要还原 content / title / edit_count / content_hash 四项，
+ * 借用 rename 的 item 会只还原标题，正文改了却看不出来。
+ */
+export interface RewriteProposal {
+  kind: 'rewrite'
+  id: string
+  /** 新正文（必填、非空） */
+  content: string
+  /** 可选：正文重写后原标题不再贴切时一并改 */
+  title?: string | null
+  /**
+   * 可选乐观锁：与库里当前 content_hash 不一致就拒。
+   *
+   * 全库 graphFingerprint 已经挡「拿旧提案改新库」，但它的粒度是整棵树；
+   * 这里再挡一层，是为了让错误信息具体到「这个节点的正文在提案生成后被改过」。
+   */
+  expectContentHash?: string
+}
+
+export type RepairProposal =
+  | MergeProposal
+  | RenameProposal
+  | ReparentProposal
+  | CollapseProposal
+  | RewriteProposal
 
 export interface RepairPlanMeta {
   /** 从哪类体检结论来的：actionable / nested / suspicious / near-dup / broken */
@@ -67,6 +146,8 @@ export type RepairPlanItem =
   | (MergeProposal & RepairPlanMeta)
   | (RenameProposal & RepairPlanMeta)
   | (ReparentProposal & RepairPlanMeta)
+  | (CollapseProposal & RepairPlanMeta)
+  | (RewriteProposal & RepairPlanMeta)
 
 export interface RepairItemResult {
   ok: boolean
@@ -137,11 +218,22 @@ export function combineContent(
   const a = (keeperText ?? '').trim()
   const b = (srcText ?? '').trim()
   if (policy === 'keep') return a
+  if (policy === 'rewrite') {
+    // 改写稿必须由调用方显式给（MergeProposal.replacementContent）。
+    // 这里抛错而不是返回 a：静默退回「保留原文」会让 apply 报告成功、
+    // 库里却还是旧正文，事后没人查得出来。
+    throw new Error('rewrite 策略要显式传入改写稿，combineContent 不负责生成正文')
+  }
   if (policy === 'longest') return b.length > a.length ? b : a
   if (!b) return a
   if (!a) return b
   if (a.includes(b) || b.includes(a)) return a.length >= b.length ? a : b
   return `${a}\n\n${b}`
+}
+
+/** 改写稿的字数下限（截断护栏，不是质量判断）。 */
+export function minRewriteChars(basisChars: number, ratio = REWRITE_MIN_RATIO): number {
+  return Math.max(REWRITE_MIN_CHARS, Math.ceil(Math.max(0, basisChars) * ratio))
 }
 
 export type RelationMoveOutcome = 'move' | 'drop-self-loop' | 'drop-duplicate'
@@ -185,6 +277,17 @@ export function planRelationMove(
 }
 
 const REPAIR_SOURCE = 'repair'
+
+/** 去掉正文开头「# <title>」那一行（标题只是把节点名又说了一遍，合并后会变成第二个 H1）。 */
+export function stripLeadingHeading(text: string, title: string): string {
+  const lines = text.split('\n')
+  const i = lines.findIndex((l) => l.trim().length > 0)
+  if (i < 0) return text
+  const m = /^#{1,6}\s+(.+)$/.exec(lines[i]!.trim())
+  if (!m) return text
+  if (m[1]!.trim() !== title.trim()) return text
+  return lines.slice(i + 1).join('\n').trim()
+}
 
 export class RepairService {
   private knowledge: KnowledgeRepository
@@ -308,10 +411,30 @@ export class RepairService {
    */
   run(proposals: RepairProposal[], opts: { dryRun?: boolean; note?: string } = {}): RepairRunResult {
     const dryRun = opts.dryRun === true
-    const batch = this.batches.create({ source: REPAIR_SOURCE, note: opts.note ?? '' })
+    // dry-run **不建批次**：建了就会留下一条 stats 写着「合并 2」的空记录，
+    // 事后看批次列表像真做过，而且它没有任何 item，回滚也无从下手。
+    // 给个虚拟 id（`dry-run`）让调用方的日志/断言有东西可打。
+    const batch: ApplyBatch = dryRun
+      ? {
+          batch_id: 'dry-run',
+          draft_id: null,
+          source: REPAIR_SOURCE,
+          note: opts.note ?? '',
+          stats: {},
+          rolled_back_at: null,
+          create_time: nowIso(),
+        }
+      : this.batches.create({ source: REPAIR_SOURCE, note: opts.note ?? '' })
     const items: RepairItemResult[] = []
     const reindex = new Set<string>()
-    const stats: Record<string, number> = { merge: 0, rename: 0, reparent: 0, failed: 0 }
+    const stats: Record<string, number> = {
+      merge: 0,
+      rename: 0,
+      reparent: 0,
+      collapse: 0,
+      rewrite: 0,
+      failed: 0,
+    }
 
     for (const p of proposals) {
       try {
@@ -329,10 +452,23 @@ export class RepairService {
           else stats.failed = (stats.failed ?? 0) + 1
           if (r.ok && r.detail?.content_changed === true) reindex.add(p.id)
           items.push(r)
-        } else {
+        } else if (p.kind === 'reparent') {
           const r = this.reparentInto(batch.batch_id, p, dryRun)
           if (r.ok) stats.reparent = (stats.reparent ?? 0) + 1
           else stats.failed = (stats.failed ?? 0) + 1
+          items.push(r)
+        } else if (p.kind === 'collapse') {
+          const r = this.collapseInto(batch.batch_id, p, dryRun)
+          if (r.ok) stats.collapse = (stats.collapse ?? 0) + 1
+          else stats.failed = (stats.failed ?? 0) + 1
+          if (r.ok && r.detail?.content_changed === true) reindex.add(p.childId)
+          items.push(r)
+        } else {
+          const r = this.rewriteInto(batch.batch_id, p, dryRun)
+          if (r.ok) stats.rewrite = (stats.rewrite ?? 0) + 1
+          else stats.failed = (stats.failed ?? 0) + 1
+          // 改写了正文就一定得重建向量，否则新内容在语义召回里搜不到
+          if (r.ok) reindex.add(p.id)
           items.push(r)
         }
       } catch (e) {
@@ -341,6 +477,7 @@ export class RepairService {
       }
     }
 
+    if (dryRun) return { batch, dryRun, items, stats, reindex: [...reindex] }
     this.batches.setStats(batch.batch_id, stats)
     return {
       batch: this.batches.findById(batch.batch_id)!,
@@ -399,6 +536,43 @@ export class RepairService {
       sources.push(src)
     }
     if (sources.length === 0) return { ok: false, proposal: p, error: '没有要合并的源节点' }
+
+    // 改写稿要在事务外就校验完：进了事务再抛错，前面已经执行的搬孩子/搬边会留在库里
+    // （run() 只 catch 到异常，不会自动回滚已提交的部分 —— 于是合并做了一半）。
+    let replacement = ''
+    if (policy === 'rewrite') {
+      replacement = (p.replacementContent ?? '').trim()
+      if (!replacement) {
+        return {
+          ok: false,
+          proposal: p,
+          error: "contentPolicy='rewrite' 必须给 replacementContent（改写稿），不能空着让它退回保留原文",
+        }
+      }
+      if (replacement.length > REWRITE_MAX_CHARS) {
+        return { ok: false, proposal: p, error: `改写稿过长（${replacement.length} 字）` }
+      }
+      if (replacement === keeper.content.trim()) {
+        // 改写稿等于 keeper 原文 → 被并入方的正文一个字都没进来，等于静默丢内容。
+        // 这种情况该用 longest/keep，不是 rewrite。
+        return {
+          ok: false,
+          proposal: p,
+          error: '改写稿与 keeper 原文完全相同 —— 被并入方的正文没有被吸收，应改用 longest/union 或重新改写',
+        }
+      }
+      const basis = Math.max(keeper.content.trim().length, ...sources.map((s) => s.content.trim().length))
+      const floor = minRewriteChars(basis)
+      if (replacement.length < floor) {
+        return {
+          ok: false,
+          proposal: p,
+          error:
+            `改写稿只有 ${replacement.length} 字，原文最长 ${basis} 字（下限 ${floor}）——` +
+            '更像模型输出被截断而不是写得更精炼；请检查模型返回或改用 longest/union',
+        }
+      }
+    }
 
     for (const src of sources) {
       const kids = this.knowledge
@@ -490,8 +664,8 @@ export class RepairService {
         relationsMoved += steps.filter((s) => s.outcome === 'move').length
         relationsDropped += steps.filter((s) => s.outcome !== 'move').length
 
-        // 4. 正文
-        keeperText = combineContent(keeperText, src.content, policy)
+        // 4. 正文：rewrite 直接用改写稿（多源时也只有一版，模型已把全部源并进来）
+        keeperText = policy === 'rewrite' ? replacement : combineContent(keeperText, src.content, policy)
 
         // 5. 软删源节点
         if (!dryRun) this.knowledge.softDelete(src.knowledge_id)
@@ -646,6 +820,257 @@ export class RepairService {
     return { ok: true, proposal: p, detail: { content_changed: false } }
   }
 
+  /**
+   * 容器塌缩进唯一子节点：子上提一层顶替容器，容器（连同正文）消失。
+   *
+   * 校验刻意严：只要有第二个孩子就拒 —— 那说明这个容器正在做分组，
+   * 塌掉它会把兄弟节点全变成孤儿。
+   */
+  private collapseInto(batchId: string, p: CollapseProposal, dryRun: boolean): RepairItemResult {
+    const container = this.raw(p.containerId)
+    if (!container) return { ok: false, proposal: p, error: `容器 ${p.containerId} 不存在` }
+    if (container.deleted_at !== null) {
+      return { ok: false, proposal: p, error: `容器 ${p.containerId} 已被删除` }
+    }
+    const child = this.raw(p.childId)
+    if (!child) return { ok: false, proposal: p, error: `子节点 ${p.childId} 不存在` }
+    if (child.deleted_at !== null) return { ok: false, proposal: p, error: `子节点 ${p.childId} 已被删除` }
+    if (child.parent_id !== p.containerId) {
+      return {
+        ok: false,
+        proposal: p,
+        error: `子节点当前挂在 ${child.parent_id ?? '<根>'} 下，不是 ${p.containerId} 的孩子`,
+      }
+    }
+    const kids = this.knowledge.findChildren(p.containerId).filter((c) => c.deleted_at === null)
+    if (kids.length !== 1) {
+      return {
+        ok: false,
+        proposal: p,
+        error: `容器有 ${kids.length} 个存活子节点，塌缩会让其余 ${kids.length - 1} 个变成孤儿；只有唯一子节点才能塌`,
+      }
+    }
+
+    const containerText = container.content.trim()
+    const policy: CollapseContentPolicy =
+      p.contentPolicy ?? (containerText.length === 0 ? 'keep' : 'prepend')
+    if (policy === 'keep' && containerText.length > 0) {
+      // 「丢正文」不能是默认行为，也不能靠调用方记得传对参数
+      return {
+        ok: false,
+        proposal: p,
+        error: `容器有 ${containerText.length} 字正文，contentPolicy='keep' 会把它丢掉；改用 prepend/append`,
+      }
+    }
+    // 容器正文若以「# 容器标题」开头，并进子节点后就是一个节点里挂两个 H1，
+    // 而且那行标题只是把父名又说了一遍。剥掉它再拼。
+    const containerBody = stripLeadingHeading(containerText, container.title)
+
+    // 边先算好再执行，dry-run 与真跑共用同一份计划
+    const questions = this.questionsOf(container.knowledge_id)
+    const relations = this.relationsOf(container.knowledge_id)
+    const existingQ = new Set(this.questionsOf(child.knowledge_id).map((q) => q.question_id))
+    const movedQ: string[] = []
+    const droppedQ: string[] = []
+    for (const q of questions) {
+      if (existingQ.has(q.question_id)) droppedQ.push(q.question_id)
+      else {
+        existingQ.add(q.question_id)
+        movedQ.push(q.question_id)
+      }
+    }
+    const steps = planRelationMove(relations, container.knowledge_id, child.knowledge_id, (sid, tid, type) =>
+      this.findRelationByEnds(sid, tid, type),
+    )
+    const movedR = steps.filter((s) => s.outcome === 'move').map((s) => s.relation_id)
+    const droppedR = steps.filter((s) => s.outcome !== 'move').map((s) => s.relation_id)
+
+    const nextContent =
+      policy === 'keep'
+        ? child.content
+        : policy === 'prepend'
+          ? `${containerBody}\n\n${child.content}`.trim()
+          : `${child.content.trimEnd()}\n\n${containerBody}`.trim()
+    const contentChanged = nextContent !== child.content
+    const nextParent = container.parent_id
+
+    const run = this.db.transaction(() => {
+      if (dryRun) return
+      // 顺序与 merge 同理：先搬边 → 再改子节点 → 最后软删容器
+      for (const q of movedQ) {
+        this.db
+          .prepare('UPDATE question_knowledge SET knowledge_id = ? WHERE question_id = ? AND knowledge_id = ?')
+          .run(child.knowledge_id, q, container.knowledge_id)
+      }
+      for (const q of droppedQ) {
+        this.db
+          .prepare('DELETE FROM question_knowledge WHERE question_id = ? AND knowledge_id = ?')
+          .run(q, container.knowledge_id)
+      }
+      for (const step of steps) {
+        if (step.outcome === 'move') {
+          this.db
+            .prepare('UPDATE relation SET source_id = ?, target_id = ? WHERE relation_id = ?')
+            .run(step.next_source, step.next_target, step.relation_id)
+        } else {
+          this.db.prepare('DELETE FROM relation WHERE relation_id = ?').run(step.relation_id)
+        }
+      }
+      // 正文没变就别写 content：update 每次调用都会 edit_count+1，
+      // 空壳容器塌缩时正文其实一个字没动，不该留下「编辑过」的痕迹。
+      this.knowledge.update(
+        child.knowledge_id,
+        contentChanged ? { parent_id: nextParent, content: nextContent } : { parent_id: nextParent },
+      )
+      this.knowledge.softDelete(container.knowledge_id)
+
+      // 一条 item 装下整件事：容器快照（含边） + 子节点原貌。
+      // 拆成三条会让 rollback 的三趟各管一段，中间任一条缺失就还原不全。
+      this.batches.addItem(batchId, {
+        action: 'collapse',
+        knowledge_id: container.knowledge_id,
+        before: {
+          kind: 'collapse',
+          container,
+          child: {
+            knowledge_id: child.knowledge_id,
+            parent_id: child.parent_id,
+            content: child.content,
+            edit_count: child.edit_count,
+            content_hash: child.content_hash,
+          },
+          questions,
+          relations,
+        },
+        after: {
+          kind: 'collapse',
+          container_id: container.knowledge_id,
+          child_id: child.knowledge_id,
+          deleted_at: nowIso(),
+          content_policy: policy,
+          moved_questions: movedQ,
+          dropped_questions: droppedQ,
+          moved_relations: movedR,
+          dropped_relations: droppedR,
+          content_changed: contentChanged,
+        },
+      })
+    })
+    run()
+
+    return {
+      ok: true,
+      proposal: p,
+      detail: {
+        child_moved_to: nextParent ?? '<root>',
+        content_policy: policy,
+        questions_moved: movedQ.length,
+        questions_dropped: droppedQ.length,
+        relations_moved: movedR.length,
+        relations_dropped: droppedR.length,
+        content_changed: contentChanged,
+      },
+    }
+  }
+
+  /**
+   * 原地改写一个节点的正文（可一并改标题）。
+   *
+   * 这里的校验全部是**防数据损失**，不是审美判断：
+   * 空正文、短到像被截断、与原文一字不差、标题撞兄弟 —— 四种都拒。
+   */
+  private rewriteInto(batchId: string, p: RewriteProposal, dryRun: boolean): RepairItemResult {
+    const node = this.raw(p.id)
+    if (!node) return { ok: false, proposal: p, error: `节点 ${p.id} 不存在` }
+    if (node.deleted_at !== null) return { ok: false, proposal: p, error: `节点 ${p.id} 已被删除` }
+
+    const next = (p.content ?? '').trim()
+    if (!next) {
+      return { ok: false, proposal: p, error: '新正文为空 —— 改写不能把正文清空（清空请走删除，那有单独的记账）' }
+    }
+    if (next.length < REWRITE_MIN_CHARS) {
+      return {
+        ok: false,
+        proposal: p,
+        error: `新正文只有 ${next.length} 字（下限 ${REWRITE_MIN_CHARS}），疑似模型输出被截断`,
+      }
+    }
+    if (next.length > REWRITE_MAX_CHARS) {
+      return { ok: false, proposal: p, error: `新正文过长（${next.length} 字，上限 ${REWRITE_MAX_CHARS}）` }
+    }
+    if (next === node.content.trim()) {
+      return { ok: false, proposal: p, error: '新正文与旧正文完全相同，不产生任何改动' }
+    }
+    if (p.expectContentHash && p.expectContentHash !== node.content_hash) {
+      return {
+        ok: false,
+        proposal: p,
+        error:
+          `正文在提案生成后被改过（期望 ${p.expectContentHash.slice(0, 8)}，实际 ${node.content_hash.slice(0, 8)}），` +
+          '请重新生成提案再执行',
+      }
+    }
+
+    // 标题可选。给了就必须真的不同、且不与其他兄弟的归一键撞车
+    // （同父下两个「同名」是录入事故，正是这套流水线要消灭的东西，不能自己制造）
+    let nextTitle: string | null = null
+    if (typeof p.title === 'string' && p.title.trim()) {
+      const t = p.title.trim()
+      if (t !== node.title.trim()) {
+        if (t.length > 60) return { ok: false, proposal: p, error: `标题过长（${t.length} 字，上限 60）` }
+        const wantKey = mergeKey(t)
+        if (!wantKey) return { ok: false, proposal: p, error: '新标题去掉编号/标点/括注后为空' }
+        for (const s of this.knowledge.findChildren(node.parent_id)) {
+          if (s.knowledge_id === p.id) continue
+          if (mergeKey(s.title) === wantKey) {
+            return {
+              ok: false,
+              proposal: p,
+              error: `同父下已有「${s.title}」（${s.knowledge_id}），改名会造出新的同名节点`,
+            }
+          }
+        }
+        nextTitle = t
+      }
+    }
+
+    const run = this.db.transaction(() => {
+      if (dryRun) return
+      this.knowledge.update(p.id, nextTitle ? { content: next, title: nextTitle } : { content: next })
+      // 一条 item 记全四项：正文 / 标题 / edit_count / content_hash。
+      // 少记 content_hash，回滚后索引新鲜度会按旧 hash 重算而误判「已更新」。
+      this.batches.addItem(batchId, {
+        action: 'rewrite',
+        knowledge_id: p.id,
+        before: {
+          kind: 'rewrite',
+          content: node.content,
+          title: node.title,
+          edit_count: node.edit_count,
+          content_hash: node.content_hash,
+        },
+        after: {
+          kind: 'rewrite',
+          title: nextTitle ?? node.title,
+          chars_before: node.content.trim().length,
+          chars_after: next.length,
+        },
+      })
+    })
+    run()
+
+    return {
+      ok: true,
+      proposal: p,
+      detail: {
+        content_changed: true,
+        chars_before: node.content.trim().length,
+        chars_after: next.length,
+        title_changed: nextTitle !== null,
+      },
+    }
+  }
+
   // ---------------- 回滚 ----------------
 
   /**
@@ -676,9 +1101,11 @@ export class RepairService {
     const run = this.db.transaction(() => {
       // 趟 1：取消软删
       for (const it of items) {
-        if ((it.after as Record<string, unknown>)?.kind !== 'merge-source') continue
+        const kind1 = (it.after as Record<string, unknown>)?.kind
+        if (kind1 !== 'merge-source' && kind1 !== 'collapse') continue
         const b = it.before as Record<string, unknown>
-        const node = b.node as RawNode | undefined
+        // collapse 的容器快照在 before.container，merge 的在 before.node
+        const node = (kind1 === 'collapse' ? b.container : b.node) as RawNode | undefined
         if (!node) continue
         if (!dryRun) {
           this.restoreRow(it.knowledge_id, {
@@ -699,8 +1126,30 @@ export class RepairService {
         const before = it.before as Record<string, unknown>
         const kind = after.kind
         if (kind === 'merge-source') continue
-        if (!this.raw(it.knowledge_id)) {
+        if (kind !== 'collapse' && !this.raw(it.knowledge_id)) {
           skipped.push({ target: it.knowledge_id, why: '节点已不存在' })
+          continue
+        }
+        if (kind === 'collapse') {
+          // collapse 的 item 记在容器 id 上，要还原的却是子节点
+          const after2 = it.after as Record<string, unknown>
+          const childId = typeof after2.child_id === 'string' ? after2.child_id : null
+          const childSnap = before.child as Record<string, unknown> | undefined
+          if (childId && childSnap && this.raw(childId)) {
+            if (!dryRun) {
+              this.restoreRow(childId, {
+                parent_id: typeof childSnap.parent_id === 'string' ? childSnap.parent_id : null,
+                content: typeof childSnap.content === 'string' ? childSnap.content : undefined,
+                edit_count:
+                  typeof childSnap.edit_count === 'number' ? childSnap.edit_count : undefined,
+                content_hash:
+                  typeof childSnap.content_hash === 'string' ? childSnap.content_hash : undefined,
+              })
+            }
+            reverted++
+          } else {
+            skipped.push({ target: childId ?? it.knowledge_id, why: '子节点已不存在，无法还原父位置与正文' })
+          }
           continue
         }
         if (kind === 'merge-child' || kind === 'reparent') {
@@ -731,16 +1180,35 @@ export class RepairService {
             })
           }
           reverted++
+        } else if (kind === 'rewrite') {
+          if (!dryRun) {
+            // 正文和标题都可能被改过，两个都还原；restoreRow 只在字段存在时才写，
+            // 所以没改标题的那次不会把标题误写成 undefined。
+            this.restoreRow(it.knowledge_id, {
+              content: typeof before.content === 'string' ? before.content : undefined,
+              title: typeof before.title === 'string' ? before.title : undefined,
+              edit_count: typeof before.edit_count === 'number' ? before.edit_count : undefined,
+              content_hash: typeof before.content_hash === 'string' ? before.content_hash : undefined,
+            })
+          }
+          reverted++
         }
       }
 
       // 趟 3：边搬回去
       for (const it of items) {
         const after = it.after as Record<string, unknown>
-        if (after.kind !== 'merge-source') continue
+        // collapse 的边是从容器搬到 child，还原方向相反但结构一致：
+        // src 仍是 item 的 knowledge_id（容器），吸收方是 after.child_id
+        if (after.kind !== 'merge-source' && after.kind !== 'collapse') continue
         const before = it.before as Record<string, unknown>
         const src = it.knowledge_id
-        const keepId = typeof after.keep_id === 'string' ? after.keep_id : null
+        const keepId =
+          typeof after.keep_id === 'string'
+            ? after.keep_id
+            : typeof after.child_id === 'string'
+              ? after.child_id
+              : null
         if (!keepId) continue
 
         const qs = (before.questions ?? []) as QkRow[]

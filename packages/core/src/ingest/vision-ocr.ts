@@ -314,8 +314,9 @@ interface TodoPage extends RenderedPage {
   nativeRaw?: string
 }
 
-/** 渲染指定页为 PNG。单页失败不抛，记 error 由调用方降级成 warning。 */
-async function renderPages(
+/** 渲染指定页为 PNG。单页失败不抛，记 error 由调用方降级成 warning。
+ *  导出给 `vision-clean.ts` 复用：清洗链路与 OCR 链路看的是同一批页面图片。 */
+export async function renderPages(
   filePath: string,
   pages: number[] | undefined,
   dpi: number,
@@ -400,7 +401,7 @@ async function readPageCache(
   }
 }
 
-async function dataUrlOf(path: string): Promise<string> {
+export async function dataUrlOf(path: string): Promise<string> {
   const mime = MIME[extname(path).toLowerCase()]
   if (!mime) throw new VisionError(`不支持的图片格式：${extname(path)}`, 'RENDER_FAILED')
   const buf = await readFile(path)
@@ -431,7 +432,19 @@ export const DEFAULT_VISION_MAX_TOKENS = Number(process.env.AKG_VISION_MAX_TOKEN
  * 而视觉一页就是 30–50s，**内容越多的页越慢**——正文 + 整节习题 + 图的页（实测第 35 页）
  * 180s 必超时。拿文本调用的超时卡视觉，等于精准地放弃掉所有最需要视觉的页。
  */
-export const DEFAULT_VISION_TIMEOUT_MS = Number(process.env.AKG_VISION_TIMEOUT_MS ?? 300_000)
+/**
+ * 单页视觉转录的超时预算。
+ *
+ * 默认 600s（原为 300s）。一页密排整页扫描图输出可达数千 token，实测常在 200s 上下，
+ * 300s 的预算是卡着线过的——碰上整页图表或公式页就会正正好超时，而这类页恰恰最需要转录。
+ *
+ * 之所以敢放宽：`longLivedDispatcher()`（llm/client.ts）已用 undici 的 Agent 把
+ * `headersTimeout` 抬到 900s。在此之前这条线是**硬顶**——Node 内置 fetch 的 undici
+ * 自己有 300s `headersTimeout`，独立于 AbortSignal 且先到者胜，所以把预算设到 300s 以上
+ * 只会拿到 `fetch failed（UND_ERR_HEADERS_TIMEOUT）`，看着像断网。上限解开后，
+ * 这里设多少就真能等多少，超时也会如实报成 `LLM_TIMEOUT`。
+ */
+export const DEFAULT_VISION_TIMEOUT_MS = Number(process.env.AKG_VISION_TIMEOUT_MS ?? 600_000)
 
 /**
  * 预算不足时的精简指令。

@@ -540,6 +540,10 @@ export type DraftNodeAction =
   | 'rename'
   /** 体检修复：改挂父节点（父被删/父不存在/父链成环） */
   | 'reparent'
+  /** 体检修复：容器塌缩进唯一子节点（子节点上提一层，容器软删） */
+  | 'collapse'
+  /** 体检修复：原地改写正文（可一并改标题），回滚按 content/title/edit_count/hash 四项还原 */
+  | 'rewrite'
 
 /** 命中已有节点后，正文怎么处理。 */
 export type DraftContentPolicy =
@@ -625,6 +629,18 @@ export interface ApplyBatchItem {
 /** 评论挂载目标：知识点或题目。 */
 export type CommentTargetType = 'knowledge' | 'question'
 
+/**
+ * 评论作者身份。
+ *
+ * - `ai`   AI 模拟学生（R4 挑刺产物，也是全部存量数据的身份）
+ * - `user` 真人用户发帖（顶层帖子或回复）
+ *
+ * 与 `Comment.source`（ai/manual）的分工：`source` 是「这条评论怎么产生的事件来源」，
+ * 保留给既有语义（manual = 人工补录的建议）；本字段回答的是「作者是谁」，
+ * 回复链路按它区分「用户发帖」与「AI 回复」，两者刻意不合并。
+ */
+export type CommentAuthor = 'user' | 'ai'
+
 /** 评论状态：open = 待处理；adopted = 建议已采纳；dismissed = 已忽略。 */
 export type CommentStatus = 'open' | 'adopted' | 'dismissed'
 
@@ -647,6 +663,10 @@ export interface Comment {
   /** 生成该评论的模型标识（追溯） */
   model: string
   create_time: string
+  /** 父评论 ID；顶层帖子为 null。AI 回复挂在父帖下。 */
+  parent_id: string | null
+  /** 作者身份。存量数据都是 AI 挑刺产物，故为 'ai'。 */
+  author: CommentAuthor
 }
 
 /** 「让 AI 挑刺」的结果：本轮生成的多条学生评论。 */

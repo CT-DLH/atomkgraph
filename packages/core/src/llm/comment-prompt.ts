@@ -83,3 +83,91 @@ export function parseCommentResponse(raw: string): { content: string; suggestion
   // 兜底：整段当作评论正文（模型没按 JSON 输出时不丢结果）
   return { content: text.slice(0, 500), suggestion: '' }
 }
+
+// ---------------------------------------------------------------------------
+// 下半部分：**用户提问 → AI 以老师身份回复**（与上面学生挑刺方向相反）
+//
+// 两者的区别必须记清，否则会误用：
+// - 上半部分是「教材 → AI 扮演学生挑刺」，产出 content（学生的问题）+ suggestion（给作者的改进建议）
+// - 下半部分是「用户的问题 → AI 扮演老师解释」，产出**一段纯文本回复**
+//
+// 复用的是**调用结构**（chat + loadConfig），不是提示词——
+// 学生视角的提示词会说「不要给标准答案」，而老师视角恰恰要给解释。
+// ---------------------------------------------------------------------------
+
+/** 老师视角回复的系统提示词。 */
+export const REPLY_SYSTEM_PROMPT = `你是一位耐心的老师，正在回答学生针对某段学习内容提出的疑问。
+
+【核心要求】
+1. 这是**解释**，不是提问。不要反问学生，不要扮演学生。
+2. **必须结合所给的学习内容**（题目的题干/选项/解析/易错点，或知识点的正文）回答，不要脱离上下文泛泛而谈。
+   要点到具体是哪一句、哪一步、哪个概念。
+3. 如果学生的问题暴露了**前置概念缺口**，先把那个前置概念补上，再回到原内容。
+4. 学生问「为什么」时讲清机制，不要只给结论；学生问「怎么做」时先给思路再给步骤。
+5. 不要直接堆最终答案。除非学生明确只要答案，否则先讲推理路径。
+6. 如果所给内容本身有误或表述有歧义，直接指出来，不要附和。
+7. 语气自然、口语化，像真人老师答疑。可以用例子和类比。
+
+【输出】
+- 直接输出回复正文，**纯文本，不要 JSON，不要 markdown 代码块包裹**。
+- 200 字以内，宁可精炼。分点最多 3 点。`
+
+/** 组装「用户提问 → 老师回复」的用户 prompt。
+ *
+ * 支持两类目标：
+ * - `question`：附带题干/选项/解析/易错点（原题目答疑语义）；
+ * - `knowledge`：附带知识点标题与正文（针对知识点的答疑语义）。
+ * 两者都保留 `userQuestion`，按 `targetType` 组装不同材料块。
+ */
+export function buildReplyUserPrompt(ctx: {
+  /** 目标类型：题目 / 知识点 */
+  targetType: 'question' | 'knowledge'
+  /** 题干（targetType=question）；知识点目标下不提供 */
+  questionContent?: string
+  /** 选项（可选，选择题才有） */
+  options?: string[]
+  /** 一题多解（优先于 analysis） */
+  analyses?: { title: string; content: string }[]
+  /** 单条解析 */
+  analysis?: string
+  /** 易错点 */
+  pitfall?: string
+  /** 知识点标题（targetType=knowledge） */
+  knowledgeTitle?: string
+  /** 知识点正文（targetType=knowledge） */
+  knowledgeContent?: string
+  /** 用户这条提问的正文 */
+  userQuestion: string
+}): string {
+  // 知识点：材料是标题 + 正文
+  if (ctx.targetType === 'knowledge') {
+    return `【知识点】
+${ctx.knowledgeTitle ? ctx.knowledgeTitle + '：' : ''}${ctx.knowledgeContent || ''}
+
+【学生的提问】
+${ctx.userQuestion}
+
+请针对上面这个知识点，结合学生的疑问给出讲解。先判断学生的困惑点在哪里，再有针对性地讲清楚。`
+  }
+  // 题目：原语义，保留选项/解析/易错点
+  const opts = ctx.options?.length ? `\n【选项】\n${ctx.options.join('\n')}` : ''
+  const blocks =
+    ctx.analyses?.length
+      ? ctx.analyses
+      : ctx.analysis
+        ? [{ title: '', content: ctx.analysis }]
+        : []
+  const ans = blocks.length
+    ? '\n\n【本题解析】\n' +
+      blocks.map((b) => (b.title ? `### ${b.title}\n${b.content}` : b.content)).join('\n\n')
+    : ''
+  const pit = ctx.pitfall ? `\n\n【易错点】${ctx.pitfall}` : ''
+  return `【题目】
+${ctx.questionContent}${opts}${ans}${pit}
+
+【学生的提问】
+${ctx.userQuestion}
+
+请针对上面这个具体问题给出解释。先判断学生的困惑点在哪里，再有针对性地讲清楚。`
+}
+
