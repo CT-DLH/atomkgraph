@@ -47,6 +47,12 @@ import { alignTitles, applyAlign, type ExistingNode } from './align-titles.js'
 import { semanticReconcile } from './semantic-match.js'
 import { reconcileUpdates } from './reconcile-update.js'
 import { mergeKey, type SemDecision } from './knowledge-merge.js'
+import {
+  GraphContext,
+  graphOutlineHash,
+  type GraphContextNode,
+  type SerializedGraphContext,
+} from './graph-context.js'
 import type { ChatFn } from './extract.js'
 
 /**
@@ -106,6 +112,46 @@ function semanticScopeId(db: DB, parentId: string, nodes: MergeInputNode[]): str
     .findChildren(parentId)
     .filter((k) => mergeKey(k.title) === title)
   return hits.length === 1 ? hits[0]!.knowledge_id : parentId
+}
+
+/**
+ * 把本次材料的大纲预种进上下文包：库里已有的章容器直接复用，
+ * 没有的标成 planned。这样抽取第一节时，模型看到的就不只是「库里现状」，
+ * 还有「这份材料打算建哪些节」——后面每节抽完再把自己的知识点挂到对应节下。
+ */
+function seedGraphOutline(
+  graph: GraphContext,
+  chapters: OutlineSection[],
+): Map<string, GraphContextNode> {
+  const byPath = new Map<string, GraphContextNode>()
+  const walk = (list: OutlineSection[], parentRef: string, prefix: string): void => {
+    for (const sec of list) {
+      // 习题/答案不是知识点，不进骨架，免得模型把它们当成要建的树节点
+      if (sec.kind === 'exercise' || sec.kind === 'answer') continue
+      const path = prefix ? `${prefix} / ${sec.title}` : sec.title
+      const hit = graph.findChildByTitle(parentRef, sec.title)
+      const node = hit ?? graph.addPlanned(parentRef, sec.title)
+      if (!node) continue
+      byPath.set(path, node)
+      walk(sec.children, node.alias, path)
+    }
+  }
+  walk(chapters, graph.rootId, '')
+  return byPath
+}
+
+/** 把 SplitNode 树挂到某个节节点下；返回挂了几个（只计顶层，子树跟随） */
+function seedExtractedNodes(
+  graph: GraphContext,
+  parentRef: string,
+  nodes: Array<{ title: string; content: string; children?: unknown[] }>,
+): number {
+  let n = 0
+  for (const node of nodes) {
+    if (!graph.addPlanned(parentRef, node.title, node.content)) continue
+    n++
+  }
+  return n
 }
 
 export interface UnifiedOptions {
@@ -185,6 +231,11 @@ export interface UnifiedOptions {
    * 省略 = 不复用也不落盘（测试默认走这条，行为与以前完全一致）。
    */
   checkpoint?: ExtractCheckpoint
+  /**
+   * 外部预构建的图谱上下文包（侧边对话 / 长驻进程用）。
+   * 省略时在 planUnifiedIngest 里按 parentId 现建一份。
+   */
+  graphContext?: GraphContext
 }
 
 export interface AttachedQuestion {
@@ -235,6 +286,11 @@ export interface UnifiedPlan {
   parent_id: string
   knowledge: MergePlan
   questions: AttachedQuestion[]
+  /**
+   * 本次录入使用的图谱上下文快照（planned 节点 + 变更日志）。
+   * 落库后由 `applyUnifiedPlan` 回填真实 id，供同一次会话的后续步骤继续用。
+   */
+  graph_context?: SerializedGraphContext
   /** 每个习题节的切分与配对结果，用于「预检说多少就该是多少」 */
   sheets: Array<{
     path: string
@@ -372,6 +428,26 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
   for (const e of entries) counts[e.sec.kind]++
 
   const warnings: string[] = []
+
+  // L2 图谱上下文：一次读树，抽取 / 对齐 / 语义 / 挂载共用。
+  // 挂载点不存在时退回旧路径（collectExistingNodes 会返回空），不让上下文层变成单点故障。
+  let graph: GraphContext | undefined
+  try {
+    graph = opts.graphContext ?? new GraphContext(opts.db, opts.parentId)
+  } catch (err) {
+    warnings.push(`图谱上下文构建失败，按旧路径继续：${(err as Error).message.slice(0, 160)}`)
+  }
+  // key 用「构建瞬间的静态骨架」：planned 节点是抽取过程的中间态，若算进 key，
+  // 补跑一节就会让后面已成功的节全部失效——那正好毁掉 R66 检查点的意义。
+  const stableGraphHash = graph ? graphOutlineHash(graph.skeleton().text) : undefined
+  const graphPaths = graph ? seedGraphOutline(graph, chapters) : new Map<string, GraphContextNode>()
+  const graphOutline = (): string | undefined => {
+    if (!graph) return undefined
+    const s = graph.skeleton()
+    return s.ok ? s.text : undefined
+  }
+  const graphHash = (): string | undefined => stableGraphHash
+
   const extracted = new Map<string, ExtractedSection>()
   const failedSections: UnifiedPlan['failed_sections'] = []
   let knowledgeSections = 0
@@ -432,13 +508,17 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
       const flat = toFlat(e)
       // 检查点命中就跳过模型：这是「重跑只花失败那几节」的全部实现。
       // key 里带正文与整形开关，所以正文改过的节不会误命中。
-      const key = opts.checkpoint ? sectionCacheKey(flat, { shape: opts.shape !== false }) : ''
+      const outline = graphOutline()
+      const key = opts.checkpoint
+        ? sectionCacheKey(flat, { shape: opts.shape !== false, ...(outline ? { graphHash: graphHash() } : {}) })
+        : ''
       const cached = key ? opts.checkpoint!.getSection(key) : undefined
       if (cached) {
         extracted.set(e.path, {
           nodes: cached.nodes,
           ...(cached.guide ? { guide: cached.guide } : {}),
         })
+        if (graph && graphPaths.has(e.path)) seedExtractedNodes(graph, graphPaths.get(e.path)!.alias, cached.nodes)
         knowledgeSections++
         cachedSections++
         opts.onProgress?.(`[${done}/${targets.length}] ${e.sec.label} ${e.sec.title}（检查点复用）`)
@@ -450,7 +530,12 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
           ...(opts.cfg ? { cfg: opts.cfg } : {}),
           ...(opts.chat ? { chat: opts.chat } : {}),
           ...(opts.shape === false ? { shape: false } : {}),
+          ...(outline ? { graphOutline: outline } : {}),
         })
+        if (graph && graphPaths.has(e.path)) {
+          const seeded = seedExtractedNodes(graph, graphPaths.get(e.path)!.alias, r.nodes)
+          if (seeded > 0) opts.onProgress?.(`  ↳ 上下文：本节新增 ${seeded} 个 planned 节点，后续节可见`)
+        }
         const prev = extracted.get(e.path)
         extracted.set(e.path, {
           nodes: r.nodes,
@@ -542,10 +627,25 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
               )
             }
             // 对照：把正则结果和 LLM 结果并排列进报告，差异靠人看
+            const regexTotal = regexSheet.groups.reduce((n, g) => n + g.questions.length, 0)
             if (cut.questionCount !== regexBinding.matched + regexBinding.missing.length) {
               sheetProblems.push(
-                `与正则对照：正则切出 ${regexSheet.groups.reduce((n, g) => n + g.questions.length, 0)} 题、配上 ${regexBinding.matched} 个答案；` +
+                `与正则对照：正则切出 ${regexTotal} 题、配上 ${regexBinding.matched} 个答案；` +
                   `LLM 切出 ${cut.questionCount} 题、配上 ${cut.answerCount} 个答案`,
+              )
+            }
+            // 数量闸门：锚点协议要模型**逐题**抄录题干/答案开头，小模型会跳读。
+            // 实测 2026-12-07 第六章（bolt-e4b）：域名系统 16 题只切 2 题、文件传输 18→4、
+            // 电子邮件 15→12、万维网 23→4，72 题丢了 50 道，而报告只有一行「与正则对照」，
+            // 看起来像正常差异。丢题是静默的，必须按数量回退，宁可走正则也不接受腰斩。
+            // 阈值 0.7：正则口径会把「例 6-1」之类非题也数进去，所以留 30% 余量。
+            if (regexTotal > 0 && built.length < Math.floor(regexTotal * 0.7)) {
+              built = buildQuestions(regexSheet, regexBinding, meta)
+              usedLlm = false
+              sheetLlmUsed-- // 上面已经计过一次「走了 LLM」，回退后要撤回，否则统计说谎
+              sheetLlmFallback++
+              sheetProblems.push(
+                `LLM 只切出 ${cut.questionCount} 题（正则口径 ${regexTotal} 题，低于 70%）→ 本节改用正则切分，避免静默丢题`,
               )
             }
           } else {
@@ -601,7 +701,9 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
   let alignedNodes = nodes
   let aligned = 0
   if (opts.align !== false) {
-    const existing = collectExistingNodes(opts.db, opts.parentId, nodes.map((n) => n.title))
+    const existing = graph
+      ? graph.existingNodes(nodes.map((n) => n.title))
+      : collectExistingNodes(opts.db, opts.parentId, nodes.map((n) => n.title))
     if (existing.length > 0) {
       try {
         const ap = await alignTitles(alignedNodes, existing, {
@@ -651,6 +753,7 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
       if (wantSemantic) {
         try {
           const sr = await semanticReconcile(opts.db, scope, alignedNodes, {
+            ...(graph ? { subtree: graph.subtreeUnder(scope) } : {}),
             ...(opts.cfg ? { cfg: opts.cfg } : {}),
             ...(opts.chat ? { chat: opts.chat } : {}),
             ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
@@ -673,6 +776,7 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
       if (wantReconcile && createUids.size > 0) {
         try {
           const rr = await reconcileUpdates(opts.db, scope, alignedNodes, createUids, {
+            ...(graph ? { subtree: graph.subtreeUnder(scope) } : {}),
             ...(opts.cfg ? { cfg: opts.cfg } : {}),
             ...(opts.chat ? { chat: opts.chat } : {}),
             ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
@@ -711,6 +815,7 @@ export async function planUnifiedIngest(doc: ParsedDocument, opts: UnifiedOption
     sheets,
     counts,
     warnings,
+    ...(graph ? { graph_context: graph.snapshot() } : {}),
     failed_sections: failedSections,
     stats: {
       knowledge_sections: knowledgeSections,
@@ -848,6 +953,35 @@ export function applyUnifiedPlan(
   }
   for (const [p, id] of kr.by_path) idByPath.set(p, id)
 
+  // 把本次上下文包里的 planned 节点换成真实 id：后续挂载 / 同会话对话看到的是
+  // 「刚刚建好的那棵树」，不是一批没有 id 的占位节点。这一步只改内存快照。
+  if (plan.graph_context) {
+    const ctx = GraphContext.fromSnapshot(plan.graph_context)
+    const snap = ctx.snapshot()
+    const nodesById = new Map(snap.nodes.map((n) => [n.id, n]))
+    const relativePath = (id: string): string => {
+      const parts: string[] = []
+      let cur: string | null = id
+      const seen = new Set<string>()
+      while (cur && !seen.has(cur)) {
+        seen.add(cur)
+        const n = nodesById.get(cur)
+        if (!n || n.id === ctx.rootId) break
+        parts.unshift(n.title)
+        cur = n.parent
+      }
+      return parts.join(' / ')
+    }
+    const idMap = new Map<string, string>()
+    for (const n of snap.nodes) {
+      if (n.state !== 'planned') continue
+      const real = kr.by_path.get(relativePath(n.id)) ?? idByPath.get(relativePath(n.id))
+      if (real) idMap.set(n.alias, real)
+    }
+    if (idMap.size > 0) ctx.applyIdMap(idMap)
+    plan.graph_context = ctx.snapshot()
+  }
+
   // R61：建卷 + 大题。大题顺序取**计划里题目首次出现的顺序**——
   // 那正是卷面顺序（`exercise-sheet` 切出来的 groups 天然有序）。
   // 不用 `Object.keys` 之类的无序结构，也不重排，否则卷面顺序会漂。
@@ -941,6 +1075,8 @@ export interface LinkStageResult {
   llm_calls: number
   /** 整批调用失败的批次数（这些题会走兜底边，但结果要报出来） */
   judge_failed: number
+  /** 上下文树复用失败等降级说明（不该改变挂载结论，但要留痕） */
+  warnings?: string[]
 }
 
 /**
@@ -977,6 +1113,8 @@ export async function linkIngestedQuestions(
     minConfidence?: number
     batchSize?: number
     maxPicks?: number
+    /** 复用本次录入的上下文包；省略时挂载阶段自己读全库（老行为） */
+    graphContext?: GraphContext
   } = {},
 ): Promise<LinkStageResult> {
   const pending = applied.questions.pending_link
@@ -994,10 +1132,22 @@ export async function linkIngestedQuestions(
     }
   })
 
+  const scopeId = scopeIdOf(plan, applied)
+  const contextWarnings: string[] = []
+  let reusedTree: ReturnType<GraphContext['outlineTree']> | undefined
+  if (opts.graphContext) {
+    try {
+      reusedTree = opts.graphContext.outlineTree(scopeId)
+    } catch (err) {
+      // 预算/范围不适配时退回读库，不让上下文层改变挂载结果
+      contextWarnings.push(`上下文树复用失败，挂载阶段按全库读树：${(err as Error).message.slice(0, 160)}`)
+    }
+  }
   const res = await linkQuestions(db, inputs, {
+    ...(reusedTree ? { tree: reusedTree } : {}),
     ...(opts.cfg ? { cfg: opts.cfg } : {}),
     ...(opts.chat ? { chat: opts.chat } : {}),
-    scopeId: scopeIdOf(plan, applied),
+    scopeId,
     ...(opts.minConfidence !== undefined ? { minConfidence: opts.minConfidence } : {}),
     ...(opts.batchSize !== undefined ? { batchSize: opts.batchSize } : {}),
     ...(opts.maxPicks !== undefined ? { maxPicks: opts.maxPicks } : {}),
@@ -1025,6 +1175,7 @@ export async function linkIngestedQuestions(
     nodes: res.stats.nodes,
     llm_calls: res.stats.llm_calls,
     judge_failed: res.stats.judge_failed,
+    ...(contextWarnings.length ? { warnings: contextWarnings } : {}),
   }
 }
 

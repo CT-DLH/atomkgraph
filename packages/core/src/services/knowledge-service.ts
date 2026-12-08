@@ -35,7 +35,7 @@ import {
 } from '@atomkgraph/shared'
 import type { DB } from '../db/connection.js'
 import { KnowledgeRepository, type UpdateKnowledgeInput } from '../repositories/knowledge-repo.js'
-import { QuestionRepository } from '../repositories/question-repo.js'
+import { QuestionRepository, type QuestionReassignPlan } from '../repositories/question-repo.js'
 import { TagRepository } from '../repositories/tag-repo.js'
 import {
   RelationRepository,
@@ -754,15 +754,19 @@ export interface RemoveResult {
   /** R26：`dry_run` 预检时为 true——影响面已算出，但**什么都没删**。 */
   dry_run?: boolean
   /**
-   * 删除被阻止时，挂在该节点上的存活题目数。
+   * 挂在该节点上的存活题目数（删除前快照）。
    *
-   * 规则：节点只要还挂着题目就不允许删除，必须先把题目移到别的知识点。
-   * 真实删除时若该值 > 0，`ok=false` 且 `error` 给出提示；dry-run 时不影响
-   * `ok`，只回填本字段供调用方预检。
+   * 不再是「删除阻碍」——节点挂题照删，删除时自动处置这些题目的关联：
+   * - 只挂本节点 → 改挂父节点（顶层/父已删则变未关联）
+   * - 还挂别的节点 → 只删本节点这条边
+   * dry-run 时回填本字段供调用方预检影响面。
    */
   blocked_by_questions?: number
-  /** 删除被阻止时的原因（人类可读）。 */
-  error?: string
+  /**
+   * 题目关联的处置方案（dry_run 与真实删除都回填）。
+   * 调用方可据此向用户展示「几道题改挂父节点 / 几道变未关联 / 几道只删本节点边」。
+   */
+  question_reassign?: QuestionReassignPlan
 }
 
 /**
@@ -1956,26 +1960,31 @@ export class KnowledgeService {
 
   /**
    * 软删除（可追溯，防 AI 重复生成）。
-   * 删除前把该节点的直接子节点上提挂到它的父节点，避免产生孤儿节点：
-   * 子节点的向量只编码 title+content（不含 parent_id），故上提后无需重建索引。
+   *
+   * 删除时一并处置挂载的题目与子节点，不产生孤儿/悬空关联：
+   * - 子节点上提挂到它的父节点（顶层节点删除则子节点变顶层）；
+   *   子节点的向量只编码 title+content（不含 parent_id），故上提后无需重建索引。
+   * - 题目的关联按 `planQuestionReassign` 规则自动改挂：只挂本节点的题改挂父节点
+   *   （无父则变未关联），还挂别的节点的题只删掉指向本节点的那条边。
+   *   过去这里会**阻止删除**，逼用户手工搬题；现在改为自动处置。
    *
    * `dryRun: true`（R26）= **预检不落刀**：返回与真实删除完全一致的影响面
-   * （哪些子节点会被上提、哪些关系会失效），但一个字节都不改。删除是不可逆的
-   * 结构性操作，调用方（尤其 AI）应该能先看清代价再决定。
+   * （哪些子节点上提、哪些关系失效、题目怎么处置），但一个字节都不改。
+   * 删除是不可逆的结构性操作，调用方（尤其 AI）应该能先看清代价再决定。
    */
   remove(id: string, opts: { dryRun?: boolean } = {}): RemoveResult {
     const node = this.repo.findById(id)
     if (!node) {
       return { ok: false, reparented_children: [], affected_relations: [] }
     }
-    // 关系快照必须在改动**之前**取，否则子节点上提后关系归属就变了
+    // 快照必须在改动**之前**取：关系归属、子节点、题目处置都依赖删除前的状态。
     const affectedRelations = this.relations.findByKnowledge(id)
     const children = this.repo.findChildren(id)
+    // 题目处置方案（只规划不写库）——必须在本节点软删之前算，
+    // 否则 liveKnowledgeIds 会把本节点过滤掉，误判「只挂本节点」的题已无关联。
+    const reassignment = this.questions.planQuestionReassign(id, node.parent_id)
+    const linkedQuestions = reassignment.total
 
-    // 守卫：节点只要还挂着存活题目就不允许删除，必须先把题目移到别的知识点。
-    // 只数 question.deleted_at IS NULL 的题（软删的题不算挂载）。
-    // dry-run 也回填 blocked_by_questions 供调用方预检，但不拦截预检本身。
-    const linkedQuestions = this.questions.countByKnowledgeId(id)
     if (opts.dryRun) {
       return {
         ok: true,
@@ -1983,28 +1992,22 @@ export class KnowledgeService {
         reparented_children: children.map((c) => c.knowledge_id),
         affected_relations: affectedRelations,
         blocked_by_questions: linkedQuestions,
-        ...(linkedQuestions > 0
-          ? { error: `该知识点挂载了 ${linkedQuestions} 道题目，需先移动题目后才能删除` }
-          : {}),
+        question_reassign: reassignment,
       }
     }
-    if (linkedQuestions > 0) {
-      return {
-        ok: false,
-        reparented_children: [],
-        affected_relations: affectedRelations,
-        blocked_by_questions: linkedQuestions,
-        error: `该知识点挂载了 ${linkedQuestions} 道题目，需先移动题目后才能删除`,
-      }
-    }
+
     // 子节点上提：挂到被删节点的父节点（顶层节点删除则子节点变顶层）
     this.repo.reparentChildren(id, node.parent_id)
+    // 题目关联处置（改挂父节点 / 删边），与本节点软删在各自事务里完成；
+    // 都为幂等操作，失败时不影响对方。
+    this.questions.applyQuestionReassign(reassignment)
     const ok = this.repo.softDelete(id)
     return {
       ok,
       reparented_children: children.map((c) => c.knowledge_id),
       affected_relations: affectedRelations,
-      blocked_by_questions: 0,
+      blocked_by_questions: linkedQuestions,
+      question_reassign: reassignment,
     }
   }
 

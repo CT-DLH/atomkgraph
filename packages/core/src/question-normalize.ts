@@ -168,7 +168,7 @@ function explodeOptionLines(content: string): string {
         const letter = (m[2] ?? m[3] ?? '').toUpperCase()
         marks.push({ at: m.index + (m[1] ?? '').length, idx: letter.charCodeAt(0) - 65 })
       }
-      if (marks.length < 2) return line
+      if (marks.length < 2) return explodeTightOptions(line)
       // 必须从 A 起严格连续，否则不拆（正文里的零散编号）
       for (let i = 0; i < marks.length; i++) if (marks[i]!.idx !== i) return line
       const parts: string[] = []
@@ -180,6 +180,47 @@ function explodeOptionLines(content: string): string {
       return (head ? `${head}\n` : '') + parts.join('\n')
     })
     .join('\n')
+}
+
+/**
+ * 「紧贴型」选项拆分：`（）.A 域名空问B. 分布式数据库 C. 域名服务器D.从内部 IP…`
+ *
+ * 上面的 `MARK_RE` 要求标记前是**行首或两个以上空格**（用来排除正文里的零散编号）。
+ * 但 OCR 常把 A/B/C/D 紧贴在前一项末尾（`空问B.`），或写成 `.A `（点在前、字母后是空格）。
+ * 第 6 章 6.2.4 因此有 6 道单选题的选项整段留在题干里（实测 2026-12-07），题面不可读。
+ *
+ * 判据刻意收窄到「几乎只有选项区才满足」：
+ *   1. 整行 ≥40 字且含**括弧空位**（`（）` / `（ ）` / `( )`）——选择题的标志，
+ *      两者缺一就不动（`设 A. 1 B. 2 C. 3，则结果是（ ）` 这类短句会因此被排除）；
+ *   2. 从 A 起、字母严格连续，且**至少 3 个**；
+ *   3. 标记前不能是 ASCII 字母数字（排除 `IB.` 这类缩写）；
+ *   4. 相邻标记之间至少 4 个字符（排除 `A.B.C.` 这种空洞编号）。
+ * 标号允许「字母 + 标点」或「字母 + 空白」两种形态（真实数据两种都有）。
+ */
+function explodeTightOptions(line: string): string {
+  if (line.length < 40) return line
+  if (!/[（(]\s*[）)]/.test(line)) return line
+  const TIGHT_RE = /(?<![A-Za-z0-9])([A-Ha-h])\s*(?:[.．。、，,)）]|\s)/g
+  const marks: Array<{ at: number; idx: number }> = []
+  let m: RegExpExecArray | null
+  while ((m = TIGHT_RE.exec(line)) !== null) {
+    marks.push({ at: m.index, idx: (m[1] ?? '').toUpperCase().charCodeAt(0) - 65 })
+  }
+  if (marks.length < 3) return line
+  for (let i = 0; i < marks.length; i++) if (marks[i]!.idx !== i) return line
+  for (let i = 1; i < marks.length; i++) if (marks[i]!.at - marks[i - 1]!.at < 4) return line
+  const parts: string[] = []
+  for (let i = 0; i < marks.length; i++) {
+    const end = i + 1 < marks.length ? marks[i + 1]!.at : line.length
+    const raw = line.slice(marks[i]!.at, end).trim()
+    // 统一重写成 `A. 内容`：下游 `optionLetterIndex` 只认「字母 + 标点」，
+    // 而这一行的 A 常常是「字母 + 空格」（`.A 域名空问`），原样交给它会被当成正文，
+    // 结果拆分等于没发生（实测：改完 explode 仍然 options=[]）。
+    const body = raw.replace(/^[A-Ha-h]\s*(?:[.．。、，,)）]|\s)\s*/, '').trim()
+    parts.push(`${String.fromCharCode(65 + i)}. ${body}`)
+  }
+  const head = line.slice(0, marks[0]!.at).trim()
+  return (head ? `${head}\n` : '') + parts.join('\n')
 }
 
 /**
@@ -197,6 +238,19 @@ function explodeOptionLines(content: string): string {
  * 两边都归一才不会出现「界面看着对、库里仍脏」的错位。
  */
 export function splitInlineOptions(content: string): { content: string; options: string[] } {
+  const src = String(content ?? '')
+  const first = splitInlineOptionsOnce(src)
+  if (first.options.length >= 2) return first
+  // OCR 常在选项中间断行：`…分布式数据库\nC. 域名服务器D.…`。逐行判断会因为
+  // 「第一行只有 A/B、第二行以 C 开头」而整段放弃（第 6 章实测 6 道题）。
+  // 换行在这里只是排版，压平成空格后重试一次；仍然拆不出就用原结果。
+  if (!src.includes('\n')) return first
+  const flat = src.replace(/\s*\n\s*/g, ' ')
+  const second = splitInlineOptionsOnce(flat)
+  return second.options.length >= 2 ? second : first
+}
+
+function splitInlineOptionsOnce(content: string): { content: string; options: string[] } {
   const src = String(content ?? '')
   const lines = explodeOptionLines(src).split('\n')
   const opts: string[] = []

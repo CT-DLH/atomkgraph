@@ -148,6 +148,12 @@ function migrate(db: DB): void {
   // 按 parent_id 过滤走主表扫描即可（避免把「加两列」扩成改索引）。
   addColumn('comment', 'parent_id', 'TEXT')
   addColumn('comment', 'author', "TEXT NOT NULL DEFAULT 'ai'")
+  // v25：题目手动掌握度标记（不熟 / 不会）。**纯新增列**，存量全空串（= 未标记），
+  // 无数据搬运，与 v10 加 analyses / v24 加 paper_id 是同一个套路。
+  // 索引必须在 addColumn **之后**建（理由同 idx_question_batch：SCHEMA_SQL 先跑，
+  // 老库此时还没有这一列，写进 SCHEMA_SQL 会让 openDatabase 直接抛 "no such column"）。
+  addColumn('question', 'mastery_flag', "TEXT NOT NULL DEFAULT ''")
+  db.exec('CREATE INDEX IF NOT EXISTS idx_question_mastery ON question(mastery_flag)')
 }
 
 /**

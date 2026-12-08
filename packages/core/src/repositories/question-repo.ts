@@ -10,6 +10,7 @@ import type {
   QuestionType,
   ReviewStatus,
   SubQuestion,
+  MasteryFlag,
 } from '@atomkgraph/shared'
 import type { DB } from '../db/connection.js'
 import { newId, nowIso, parseJsonArray } from '../db/util.js'
@@ -59,6 +60,18 @@ const QUESTION_MARKDOWN_FIELDS = [
   'pitfall',
   'diagnosis_hint',
 ] as const
+
+/** v25：手动掌握度标记的合法值。前端只允许 'unfamiliar' / 'weak'，空串表示未标记。 */
+const MASTERY_FLAG_VALUES = ['unfamiliar', 'weak'] as const
+
+/** 归一化手动掌握度标记：非法值直接抛错（不静默丢弃，否则前端以为标上了、库里没动）。 */
+function normalizeMasteryFlag(v: string | undefined): string {
+  if (v === undefined || v === '') return ''
+  if (!MASTERY_FLAG_VALUES.includes(v as MasteryFlag)) {
+    throw new FieldOpError(`mastery_flag 的值必须是 ${MASTERY_FLAG_VALUES.join(' / ')} 或空串（取消标记）`, 'BAD_MASTERY_FLAG')
+  }
+  return v
+}
 
 /** R28：题目写路径返回值——实体 + 渲染体检（`md_check`）。 */
 export type QuestionWithCheck = Question & { md_check?: MarkdownCheckResult }
@@ -120,6 +133,8 @@ interface QuestionRow {
   paper_part_id?: string
   paper_no?: string
   paper_order?: number
+  /** v25 手动掌握度标记。老库无此列 → undefined，归一成空串（= 未标记）。 */
+  mastery_flag?: string
   create_time: string
   update_time: string
 }
@@ -161,6 +176,8 @@ function rowToQuestion(r: QuestionRow, knowledgeIds?: string[]): Question {
     paper_part_id: r.paper_part_id ?? '',
     paper_no: r.paper_no ?? '',
     paper_order: r.paper_order ?? 0,
+    // v25 手动掌握度标记：老库无此列 → 空串 = 未标记
+    mastery_flag: r.mastery_flag ?? '',
   }
 }
 
@@ -208,6 +225,8 @@ export interface CreateQuestionInput {
   paper_part_id?: string
   paper_no?: string
   paper_order?: number
+  /** v25 手动掌握度标记。省略 = 未标记。 */
+  mastery_flag?: string
 }
 
 export type UpdateQuestionInput = Partial<
@@ -240,6 +259,12 @@ export type UpdateQuestionInput = Partial<
      * 若这一列只能由系统写，一次误判就永久留在库里（与 `source` 可改同一个理由）。
      */
     | 'variant_of'
+    /**
+     * v25 手动掌握度标记。**允许 PATCH**（含清空 `''` = 取消标记）：
+     * 这是用户自己打的状态，必须能随时改、随时撤销——只读的字段一旦打错就改不回来。
+     * 归一在 `normalizeMasteryFlag`：非法值报错（不静默丢弃，否则前端以为标上了、库里没动）。
+     */
+    | 'mastery_flag'
   >
 >
 
@@ -611,6 +636,24 @@ function toQuestionBrief(q: Question): Question {
   }
 }
 
+/**
+ * 删除知识点时题目关联的处置方案（只规划不写库）。
+ *
+ * 背景：过去节点挂题就拒绝删除，逼用户手工搬题。现在改成删除时自动处置：
+ * - 题目只挂了这一个节点 → 改挂父节点（顶层/父已删则变成未关联）
+ * - 题目还挂着别的节点 → 只删掉指向被删节点的那条边
+ */
+export interface QuestionReassignPlan {
+  knowledge_id: string
+  /** 只挂本节点、已改挂到父节点的题 */
+  relinked: Array<{ question_id: string; to_knowledge_id: string }>
+  /** 只挂本节点、但无可用父节点，关联被删（题变未关联） */
+  unlinked: string[]
+  /** 还挂着别的节点、仅删掉本节点这条边的题 */
+  edge_removed: string[]
+  total: number
+}
+
 export class QuestionRepository {
   private revisions: QuestionRevisionRepository
 
@@ -664,15 +707,17 @@ export class QuestionRepository {
       paper_part_id: input.paper_part_id ?? '',
       paper_no: input.paper_no ?? '',
       paper_order: input.paper_order ?? 0,
+      // v25 手动掌握度标记：省略 = 未标记
+      mastery_flag: normalizeMasteryFlag(input.mastery_flag),
     }
     this.db
       .prepare(
         `INSERT INTO question (question_id, type, content, options, answer, analysis, summary, analyses, sub_questions, full_score, difficulty,
           relate_knowledge_ids, diagnosis_hint, pitfall, review_status, content_hash, content_skeleton, variant_of, deleted_at, source, source_detail, import_batch,
-          paper_id, paper_part_id, paper_no, paper_order, create_time, update_time)
+          paper_id, paper_part_id, paper_no, paper_order, mastery_flag, create_time, update_time)
          VALUES (@question_id, @type, @content, @options, @answer, @analysis, @summary, @analyses, @sub_questions, @full_score, @difficulty,
           @relate_knowledge_ids, @diagnosis_hint, @pitfall, @review_status, @content_hash, @content_skeleton, @variant_of, @deleted_at, @source, @source_detail, @import_batch,
-          @paper_id, @paper_part_id, @paper_no, @paper_order, @create_time, @update_time)`,
+          @paper_id, @paper_part_id, @paper_no, @paper_order, @mastery_flag, @create_time, @update_time)`,
       )
       .run({
         ...entity,
@@ -680,6 +725,7 @@ export class QuestionRepository {
         analyses: JSON.stringify(entity.analyses),
         sub_questions: JSON.stringify(entity.sub_questions),
         relate_knowledge_ids: JSON.stringify(entity.relate_knowledge_ids),
+        mastery_flag: entity.mastery_flag,
         create_time: now,
         update_time: now,
       })
@@ -881,6 +927,16 @@ export class QuestionRepository {
     return rows.map((r) => this.hydrate(rowToQuestion(r)))
   }
 
+  /** 全部已手动标记掌握度的题目（mastery_flag 非空），用于「方便后续定位复习」。 */
+  masteryFlags(): Question[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM question WHERE mastery_flag <> '' AND deleted_at IS NULL ORDER BY create_time`,
+      )
+      .all() as QuestionRow[]
+    return rows.map((r) => this.hydrate(rowToQuestion(r)))
+  }
+
   /**
    * 统计挂在某知识点上的**存活题目**数。
    *
@@ -896,6 +952,93 @@ export class QuestionRepository {
       )
       .get(knowledgeId) as { c: number }
     return row.c
+  }
+
+  /**
+   * 删除知识点时，挂在它上面的题目怎么处置——**只规划、不写库**（供 dry_run 预检）。
+   *
+   * 规则（与需求确认过的口径一致）：
+   * - 题目**只有这一个活关联** → 改挂到 `parentId`；
+   *   `parentId` 为空或指向已软删节点（顶层节点/父也没了）→ 删掉这条边，题目变未关联。
+   * - 题目**还挂着别的知识点** → 只删掉指向被删节点的那条边，其余关联不动。
+   *
+   * `parentId === knowledgeId` 视为无可用父节点（防御成环/自挂）。
+   */
+  planQuestionReassign(knowledgeId: string, parentId: string | null): QuestionReassignPlan {
+    const parentOk =
+      !!parentId &&
+      parentId !== knowledgeId &&
+      !!this.db
+        .prepare('SELECT 1 FROM knowledge WHERE knowledge_id = ? AND deleted_at IS NULL')
+        .get(parentId)
+
+    const rows = this.db
+      .prepare(
+        `SELECT q.question_id AS id
+           FROM question q
+           JOIN question_knowledge qk ON qk.question_id = q.question_id
+          WHERE qk.knowledge_id = ? AND q.deleted_at IS NULL`,
+      )
+      .all(knowledgeId) as Array<{ id: string }>
+
+    const plan: QuestionReassignPlan = {
+      knowledge_id: knowledgeId,
+      relinked: [],
+      unlinked: [],
+      edge_removed: [],
+      total: rows.length,
+    }
+    for (const { id: qid } of rows) {
+      // liveKnowledgeIds 在知识点尚未软删时包含 knowledgeId——所以 others 为空
+      // 才代表「只有这一条关联」。必须在 softDelete 之前调用本方法。
+      const others = this.liveKnowledgeIds(qid).filter((k) => k !== knowledgeId)
+      if (others.length === 0) {
+        if (parentOk) plan.relinked.push({ question_id: qid, to_knowledge_id: parentId! })
+        else plan.unlinked.push(qid)
+      } else {
+        plan.edge_removed.push(qid)
+      }
+    }
+    return plan
+  }
+
+  /**
+   * 执行 `planQuestionReassign` 的规划（事务内完成）。
+   *
+   * 同时同步 `question.relate_knowledge_ids` 这个历史兜底字段——虽然读路径已按
+   * 关联表 hydrate，但导出/老脚本仍会直接读 JSON，不同步会留下不一致。
+   */
+  applyQuestionReassign(plan: QuestionReassignPlan): void {
+    const kid = plan.knowledge_id
+    const del = this.db.prepare(
+      'DELETE FROM question_knowledge WHERE question_id = ? AND knowledge_id = ?',
+    )
+    const ins = this.db.prepare(
+      'INSERT OR IGNORE INTO question_knowledge (question_id, knowledge_id, source, confidence, create_time) ' +
+        'VALUES (?, ?, ?, ?, ?)',
+    )
+    const syncJson = this.db.prepare(
+      'UPDATE question SET relate_knowledge_ids = ?, update_time = ? WHERE question_id = ?',
+    )
+    const touch = (qid: string): void => {
+      syncJson.run(JSON.stringify(this.liveKnowledgeIds(qid)), nowIso(), qid)
+    }
+
+    this.db.transaction(() => {
+      for (const r of plan.relinked) {
+        del.run(r.question_id, kid)
+        ins.run(r.question_id, r.to_knowledge_id, 'manual', 1, nowIso())
+        touch(r.question_id)
+      }
+      for (const qid of plan.unlinked) {
+        del.run(qid, kid)
+        touch(qid)
+      }
+      for (const qid of plan.edge_removed) {
+        del.run(qid, kid)
+        touch(qid)
+      }
+    })()
   }
 
   /**
@@ -1051,6 +1194,7 @@ export class QuestionRepository {
           source = @source, source_detail = @source_detail,
           paper_id = @paper_id, paper_part_id = @paper_part_id,
           paper_no = @paper_no, paper_order = @paper_order,
+          mastery_flag = @mastery_flag,
           update_time = @update_time
          WHERE question_id = @question_id`,
       )
@@ -1088,6 +1232,7 @@ export class QuestionRepository {
         paper_part_id: merged.paper_part_id ?? '',
         paper_no: merged.paper_no ?? '',
         paper_order: merged.paper_order ?? 0,
+        mastery_flag: normalizeMasteryFlag(merged.mastery_flag),
         update_time: nowIso(),
       })
     if (safe.relate_knowledge_ids !== undefined) {
@@ -1239,6 +1384,21 @@ export class QuestionAttemptRepository {
         c: number
       }
     ).c
+  }
+
+  /**
+   * 全部**有过作答记录**的题目 id（用于题库列表一次标记「已作答」）。
+   *
+   * 为什么 bulk 而不是逐题 `countByQuestion`：题库一页 50 题、全库 291 题，
+   * 逐题查就是 50/291 次 SQL；而「某题有没有作答」是一棵小索引上的一次扫描，
+   * 一次 `SELECT DISTINCT` 就够（idx_qattempt_q 覆盖）。
+   * 只返回 id 不返回次数——列表只需要「做过没有」，次数在卡片展开时按题另取。
+   */
+  attemptedQuestionIds(): string[] {
+    const rows = this.db
+      .prepare('SELECT DISTINCT question_id FROM question_attempt ORDER BY question_id')
+      .all() as Array<{ question_id: string }>
+    return rows.map((r) => r.question_id)
   }
 
   /** 题目被删除时清理其作答历史。 */

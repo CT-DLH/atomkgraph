@@ -199,7 +199,18 @@ function asSection(
   // `1.5 GHz` 不是标题（小数），但 `5.2UDP` / `3.2组-` 是——OCR 会把标题压成一个词、
   // 甚至压成一个汉字。所以不能只看标题长相：**这个编号有子节（`5.2.1`）就一定是节标题**，
   // 否则 `5.2 UDP`、`5.3 TCP` 整节内容会静默消失（实测：第5章 只剩 5.1/5.4）。
-  if (cjkCount(title) < 2 && !(knownParents?.has(label) ?? false)) return null
+  //
+  // 第三条依据：标题是**纯大写**缩写（协议/术语名）。判据只为放过
+  // `6.4.3SMTP 和 POP3` 这类「汉字只有 1 个、又没有子节」的标题——原名靠 cjkCount≥2，
+  // 它恰好只剩一个「和」，于是整节正文并进上一节 6.4.2（实测：第6章）。
+  // 为什么不用「编号连续」放宽：`1.5 GHz` 落在 1.5 节正文里，父级 1 下 1.1~1.4 全都在，
+  // 连续性照样成立。
+  // 为什么要求「整串不含小写」：`GHz` 里 `GH` 也是连续大写，只看 `[A-Z]{2,}` 会把
+  // `5.5 GHz` 误判成标题（测试 1-16 立刻红）。缩写是全大写（`SMTP`/`POP3`/`UDP`），
+  // 单位词必带小写（`GHz`/`MHz`），这一条能干净分开。
+  const looksAcronym = /[A-Z]{2,}/.test(title) && !/[a-z]/.test(title)
+  const looksTitled = cjkCount(title) >= 2 || looksAcronym
+  if (!looksTitled && !(knownParents?.has(label) ?? false)) return null
   if (title.length > 30) return null
   if (/[。；，]$/.test(title)) return null
   return { level: label.split('.').length - 1, label, title: title || label }

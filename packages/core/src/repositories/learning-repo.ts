@@ -236,10 +236,16 @@ export class ReviewHistoryRepository {
     return rowToRevHist(row)
   }
 
-  /** 某知识点的复习轨迹（时间倒序），用于掌握度曲线。 */
+  /**
+   * 某知识点的复习轨迹（时间倒序），用于掌握度曲线。
+   *
+   * **必须带 `rowid DESC` 次序判据**：`reviewed_at` 只到秒，连答两题落在同一秒时
+   * 排序退化成库内顺序、不确定，掌握度曲线的「最新一条」会随机翻（test-chunking
+   * 因此偶发红：单跑过、全量跑红）。
+   */
   findByKnowledge(knowledgeId: string, limit = 100): ReviewHistoryItem[] {
     const rows = this.db
-      .prepare('SELECT * FROM review_history WHERE knowledge_id = ? ORDER BY reviewed_at DESC LIMIT ?')
+      .prepare('SELECT * FROM review_history WHERE knowledge_id = ? ORDER BY reviewed_at DESC, rowid DESC LIMIT ?')
       .all(knowledgeId, limit) as RevHistRow[]
     return rows.map(rowToRevHist)
   }

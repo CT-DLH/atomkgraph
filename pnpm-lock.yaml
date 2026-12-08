@@ -36,6 +36,15 @@ importers:
         specifier: ^1.12.0
         version: 1.30.0(zod@4.6.5)
 
+  apps/miniprogram:
+    dependencies:
+      '@rojer/katex-mini':
+        specifier: ^1.3.4
+        version: 1.3.4(katex@0.18.7)
+      katex:
+        specifier: ^0.18.7
+        version: 0.18.7
+
   apps/server:
     dependencies:
       '@atomkgraph/core':
@@ -930,6 +939,11 @@ packages:
     resolution: {integrity: sha512-ioXoq9gPxkss4MYhD+SFaU9p1IHFUX0ILAWFPyjGaBdjLsYAlZw6j1iLA0N/m12uVHLFDfSYNF7EQccjinIMDA==}
     engines: {node: '>=18'}
     hasBin: true
+
+  '@rojer/katex-mini@1.3.4':
+    resolution: {integrity: sha512-/Ln3PSH/DKUU3+nqLh4j9Ge0MFVqgPvg374GPxWPJaE2uQP9S/UNIjqpbX5Ya/u9QkgaUkNbxmp/fZHH7zQF2Q==}
+    peerDependencies:
+      katex: ^0.16.0
 
   '@rollup/rollup-android-arm-eabi@4.63.3':
     resolution: {integrity: sha512-w3Jnvi1ocaVm/c7yVPpfB98XeSRBMyzp6njL5MVVbGyXjpmUkN+s6Hp4t0PqhGCCaI1ZHMKXt/w0lA1RCaLVcw==}
@@ -3814,6 +3828,10 @@ snapshots:
       - bare-buffer
       - react-native-b4a
       - supports-color
+
+  '@rojer/katex-mini@1.3.4(katex@0.18.7)':
+    dependencies:
+      katex: 0.18.7
 
   '@rollup/rollup-android-arm-eabi@4.63.3':
     optional: true

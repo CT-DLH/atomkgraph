@@ -131,7 +131,23 @@ export function indexedItems(
       }
     }
     if (Array.isArray(list)) {
-      return list.filter(isPlainObject).map((it) => unwrapIndexedWrapper(it, valueKey) ?? it)
+      const objs = list.filter(isPlainObject)
+      if (objs.length > 0) return objs.map((it) => unwrapIndexedWrapper(it, valueKey) ?? it)
+      // 扁平「键值交替」数组：`["renames", 9, "P2P 结构（Peer-to-Peer）"]` 或
+      // `[9, "P2P 结构", 15, "另一标题"]`。这是模型常见的退化形态（实测 bolt-e4b 在
+      // 标题对齐上就这么答），按对象数组解析会得到空清单，整批 renames 被静默丢弃。
+      // 只在没有任何对象元素时启用，不影响正常形态。
+      const flat: Array<Record<string, unknown>> = []
+      for (let i = 0; i < list.length - 1; i++) {
+        const k = list[i]
+        const v = list[i + 1]
+        const isIndex = typeof k === 'number' || (typeof k === 'string' && /^\d+$/.test(k))
+        if (isIndex && typeof v === 'string') {
+          flat.push({ index: String(k), [valueKey]: v })
+          i++
+        }
+      }
+      return flat
     }
     if (isPlainObject(list)) {
       if (looksLikeIndexedMap(list)) {

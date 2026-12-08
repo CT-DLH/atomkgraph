@@ -18,6 +18,7 @@ scripts/output/
 *- 副本.md
 *- 副本.*
 *.tmp
+*.bak
 
 # 参考用的外部开源项目（仅本地参考，不纳入版本管理）
 other-projects/

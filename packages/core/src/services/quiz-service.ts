@@ -173,6 +173,11 @@ export class QuizService {
     return this.attempts.findByQuestion(questionId, limit)
   }
 
+  /** 全部有过作答记录的题目 id（题库列表一次标记「已作答」用）。 */
+  attemptedQuestionIds(): string[] {
+    return this.attempts.attemptedQuestionIds()
+  }
+
   /**
    * 错题集：从学习记录里筛出「答错」的题目（grade<3 且 target 是题目）。
    * 同一题多次错只保留最近一次，附最近一次错误时间与错误次数。
@@ -198,5 +203,10 @@ export class QuizService {
       if (q) out.push({ question: q, lastWrongAt: entry[1].lastWrongAt, wrongCount: entry[1].wrongCount })
     }
     return out.sort((a, b) => b.lastWrongAt.localeCompare(a.lastWrongAt))
+  }
+
+  /** 全部已手动标记掌握度的题目（方便后续定位复习）。 */
+  masteryFlags(): Question[] {
+    return this.questions.masteryFlags()
   }
 }

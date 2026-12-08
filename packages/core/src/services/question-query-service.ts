@@ -27,6 +27,7 @@ import type {
   QuestionSort,
   QuestionTier,
   QuestionCursor,
+  MasteryFlag,
 } from '@atomkgraph/shared'
 import {
   questionTier,
@@ -94,6 +95,8 @@ export interface QuestionQuery {
   needsReview?: boolean
   hasSubs?: boolean
   hasSummary?: boolean
+  /** 手动掌握度标记筛选：'unfamiliar'=不熟练 / 'weak'=不会；不传 = 不限 */
+  masteryFlag?: MasteryFlag
   /** 有关联但关联全部失效（需要重新挂载） */
   staleOnly?: boolean
   /** 题干 / 概述关键词（轻量 LIKE，不是语义搜索） */
@@ -125,6 +128,8 @@ export interface QuestionViewRow extends Question {
   domains: Array<{ id: string; title: string }>
   paper: { paper_id: string; title: string; kind: string; year: number | null } | null
   paper_part: { part_id: string; title: string; sort_order: number } | null
+  /** v25 手动掌握度标记：空串 = 未标记 */
+  mastery_flag: string
 }
 
 /** Facet 计数项。 */
@@ -141,6 +146,8 @@ export interface QuestionFacets {
   bands: FacetItem[]
   papers: FacetItem[]
   completeness: FacetItem[]
+  /** v25：手动掌握度标记的分布计数 */
+  mastery?: FacetItem[]
 }
 
 export interface QuestionQueryResult {
@@ -403,6 +410,10 @@ export class QuestionQueryService {
           LEFT JOIN knowledge k ON k.knowledge_id = qk.knowledge_id
          WHERE qk.question_id = q.question_id
            AND (k.knowledge_id IS NULL OR k.deleted_at IS NOT NULL))`)
+    }
+    if (q.masteryFlag) {
+      sql.push('q.mastery_flag = ?')
+      params.push(q.masteryFlag)
     }
     if (q.q && q.q.trim()) {
       // LIKE 通配符要转义：题干里的 `%` `_`（LaTeX 下标）否则会变成通配符，
@@ -891,6 +902,7 @@ export class QuestionQueryService {
               sort_order: Number(r.part_sort ?? 0),
             }
           : null,
+      mastery_flag: String(r.mastery_flag ?? ''),
     }
   }
 
@@ -949,6 +961,7 @@ export class QuestionQueryService {
       paper_part_id: String(r.paper_part_id ?? ''),
       paper_no: String(r.paper_no ?? ''),
       paper_order: Number(r.paper_order ?? 0),
+      mastery_flag: String(r.mastery_flag ?? ''),
     }
   }
 
@@ -1054,6 +1067,7 @@ export class QuestionQueryService {
               WHERE qk.question_id = q.question_id AND (k.knowledge_id IS NULL OR k.deleted_at IS NOT NULL)
            ) THEN 'stale' END`, () => '失效关联'),
       ],
+      mastery: countBy('masteryFlag', 'q.mastery_flag', (k) => (k === 'unfamiliar' ? '不熟练' : k === 'weak' ? '不会' : k)),
     }
   }
 }

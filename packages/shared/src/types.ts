@@ -22,6 +22,24 @@ export type KnowledgeType =
  */
 export type ReviewStatus = 'default' | 'pending' | 'reviewed' | 'rejected'
 
+/**
+ * v25：题目**手动**掌握度标记——用户在题库里自己打，用于「这道题我还没掌握，先记下来」。
+ *
+ * 与系统算的 SM-2 掌握度**正交**：那条是客观答题的历史统计，这条是用户的主观即时判断。
+ * 两者并存、互不覆盖——把手动标记做成「系统分的某种状态」会让「想标记但系统分已高」
+ * 的场景无法表达（用户记得自己当时没做对，即使历史统计后来算上去了）。
+ *
+ * 用枚举（两态）而非布尔，是为「不会」比「不熟练」更严重这一层语义留出可扩展性；
+ * 空串 `''` = 未标记，与"没有列"的旧数据归一口径一致。
+ */
+export type MasteryFlag = 'unfamiliar' | 'weak'
+
+/** 手动标记的中文显示名（题库徽标 / 复习面板用，两处共用一份避免漂移）。 */
+export const MASTERY_FLAG_LABELS: Record<MasteryFlag, string> = {
+  unfamiliar: '不熟练',
+  weak: '不会',
+}
+
 export type KnowledgeSource =
   | 'dialog'
   | 'import'
@@ -320,6 +338,11 @@ export interface Question {
    * 只是 difficulty 之后的稳定次级键；真正的卷面序用 `sort='paper_order'`。
    */
   paper_order: number
+  /**
+   * v25 手动掌握度标记（用户自己打：`unfamiliar` 不熟练 / `weak` 不会）。
+   * 空串 = 未标记。与系统 SM-2 掌握度正交，见 `MasteryFlag`。
+   */
+  mastery_flag: string
 }
 
 /**

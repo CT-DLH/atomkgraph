@@ -1025,9 +1025,9 @@ export function createToolCatalog(api: Api): ToolCatalog {
         '**删除是不可逆的结构性操作**：不确定会波及什么时，先带 `dry_run: true` 预检——' +
         '返回一模一样的影响面（哪几个子节点会被上提、哪几条关系会失效），但数据库一个字节都不动。' +
         '看清代价后去掉 dry_run 重发才是真删。dry_run 与 migrate_relations_to 互斥。\n' +
-        '**挂载题目的节点不可删除**：节点只要还关联着存活题目，删除会被拒绝（返回 ok=false 与 ' +
-        'blocked_by_questions），必须先把题目挪到别的知识点（改题目的 relate_knowledge_ids），再重发删除。' +
-        'dry_run 不拦截预检，但会回填 blocked_by_questions 让你提前看到这个限制。',
+        '**挂载题目的节点照常删除**：删除时自动处置题目关联——只挂本节点的题改挂到父节点' +
+        '（顶层/父已删则变未关联），还挂别的节点的题只删掉指向本节点的那条边。' +
+        '预检与真实删除都会回填 `question_reassign`（含 relinked / unlinked / edge_removed 三类题目 id）。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2106,6 +2106,45 @@ export function createToolCatalog(api: Api): ToolCatalog {
       },
       handler: (a) => api.deleteComment(a.comment_id as string),
     },
+    {
+      name: 'akg_ingest_prepare',
+      description:
+        '统一录入编排第一步：解析材料 → 视觉重转录 → 出知识点/题目计划。**只读，一行不写库**。' +
+        'token/file/plan 三选一；parent_id 必填。返回的 plan 交给 akg_ingest_commit 落库。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          parent_id: str('挂载点知识点 ID（必填）'),
+          token: str('解析缓存 token（sha256）'),
+          file: str('PDF 文件路径（与 token 二选一）'),
+          plan: { type: 'object', description: '已有计划对象（与前两者三选一）' },
+          chapter: str('限定章节，如「第6章」'),
+          source_name: str('源名（建卷标题）'),
+          sections: { type: 'array', items: { type: 'string' }, description: '只跑指定节' },
+          limit: { type: 'number', description: '限制节数（调试用）' },
+        },
+        required: ['parent_id'],
+      },
+      handler: (a) => api.ingestPrepare(a),
+    },
+    {
+      name: 'akg_ingest_commit',
+      description:
+        '统一录入编排第二步：把 akg_ingest_prepare 返回的 plan 落库，并可挂载题目。' +
+        '**会写库**，请先审阅计划；paper=false 表示题进散题池不建卷。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          plan: { type: 'object', description: 'prepare 返回的 plan（必填）' },
+          source_hash: str('prepare 返回的 source_hash，保证题目查重口径一致'),
+          allow_partial: { type: 'boolean', description: '有节抽取失败时仍落库，默认 false' },
+          link: { type: 'boolean', description: '落库后立刻挂题，默认 true' },
+          paper: { type: 'object', description: '建卷参数；传 false 则不建卷' },
+        },
+        required: ['plan'],
+      },
+      handler: (a) => api.ingestCommit(a),
+    },
   ]
 
   // ---------------------------------------------------------------------------
@@ -2514,6 +2553,20 @@ export function createToolCatalog(api: Api): ToolCatalog {
         add: 'akg_comment_add',
         update: 'akg_comment_update',
         delete: 'akg_comment_delete',
+      },
+    }),
+    buildMergedTool({
+      name: 'akg_ingest',
+      write: true,
+      description: d(
+        '统一录入编排（知识点 + 题目一条链）。按 action：',
+        '· prepare：解析材料出计划，**只读不写库**。token/file/plan 三选一，parent_id 必填，可给 chapter/sections 限定范围。',
+        '· commit：把 prepare 返回的 plan 落库并挂题，**会写库**；paper=false 时题进散题池。',
+        '典型用法：先 prepare → 人读 plan → 再 commit（把 prepare 的 plan 与 source_hash 原样传回）。',
+      ),
+      actions: {
+        prepare: 'akg_ingest_prepare',
+        commit: 'akg_ingest_commit',
       },
     }),
     buildMergedTool({

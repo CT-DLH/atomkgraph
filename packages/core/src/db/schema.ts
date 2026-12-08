@@ -1,7 +1,7 @@
 // AtomKGraph 数据层 Schema（依据计划书 5.1-5.7）
 // 采用 better-sqlite3 原生 SQL 建表，保持零 ORM 心智负担、便于向量扩展。
 
-export const SCHEMA_VERSION = 24
+export const SCHEMA_VERSION = 25
 
 /** 全部建表 DDL，按依赖顺序排列；使用 IF NOT EXISTS 保证幂等。 */
 export const SCHEMA_SQL = `
@@ -125,8 +125,14 @@ CREATE TABLE IF NOT EXISTS question (
   -- 卷内排序键 = part.sort_order * 10000 + 卷内序号。由落库层顺序生成，**不由模型给**
   -- （模型给顺序 = 每次跑都不一样 = 卷面顺序会漂）。0 = 未归卷。
   paper_order         INTEGER NOT NULL DEFAULT 0,
-  create_time         TEXT NOT NULL,
-  update_time         TEXT NOT NULL
+  -- v25：手动掌握度标记（用户在题库里自己打：不熟 / 不会）。与系统算的 SM-2 掌握度**正交**：
+  -- 那条是「客观答题的历史统计」，这是「用户主观的即时判断」。两者并存、互不覆盖 ——
+  -- 手动标记是「这道题我现在还没搞明白，先记下来」，系统分是「按历史表现的统计」，
+  -- 用一个字段承载会让「用户想标记但系统分已高」的场景没法表达。
+  -- 空串 = 未标记；'unfamiliar'（不熟练）/ 'weak'（不会）。三态 + 空串共四种，用枚举而非布尔。
+  mastery_flag       TEXT NOT NULL DEFAULT '',
+  create_time        TEXT NOT NULL,
+  update_time        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_question_hash ON question(content_hash);
 -- ⚠️ idx_question_batch 不在这里建：SCHEMA_SQL 早于 migrate() 执行，

@@ -73,6 +73,11 @@ export interface SemReconcileOptions {
   /** 注入用（测试/换 provider）；默认走 embedding.ts 的 HTTP 实现 */
   embed?: (texts: string[], role?: 'query' | 'passage') => Promise<number[][]>
   embCfg?: EmbeddingConfig
+  /**
+   * 复用外部已构建的候选池（GraphContext 的子树视图）。
+   * 省略时仍走 collectSubtree(db, rootId)——单文件入口与旧测试零回归。
+   */
+  subtree?: SubTreeNode[]
   /** 每个新节点取几个候选，默认 5 */
   topK?: number
   /** 候选分数下限，默认 0.55（实测真实的换措辞对子在 0.63~0.74） */
@@ -316,7 +321,7 @@ export async function semanticReconcile(
   stats.nodes = targets.length
   if (targets.length === 0) return { decisions, rejected: 0, warnings, stats }
 
-  const subtree = collectSubtree(db, rootId)
+  const subtree = opts.subtree ?? collectSubtree(db, rootId)
   if (subtree.length === 0) return { decisions, rejected: 0, warnings, stats }
 
   // —— 向量 ——

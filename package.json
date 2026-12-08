@@ -1,4 +1,4 @@
-﻿{
+{
   "name": "atomkgraph",
   "version": "0.1.0",
   "private": true,
@@ -32,6 +32,7 @@
     "verify:chat:profiles": "tsx scripts/verify/verify-chat-profiles.ts",
     "verify:stream": "tsx scripts/test/test-stream.ts",
     "verify:checkpoint": "tsx scripts/test/test-extract-checkpoint.ts",
+    "verify:graph-context": "tsx scripts/test/test-graph-context.ts",
     "verify:kfig": "tsx scripts/test/test-knowledge-figures.ts",
     "verify:reconcile": "tsx scripts/test/test-reconcile-update.ts",
     "verify:embed:recovery": "tsx scripts/test/test-embed-recovery.ts",

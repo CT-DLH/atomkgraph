@@ -21,6 +21,7 @@ import {
   normalizeStem,
   stripMarkdownMarks,
 } from './text-clean.js'
+import { splitInlineOptions } from '../question-normalize.js'
 
 export type SheetQuestionKind = 'choice' | 'multiple' | 'judge' | 'blank' | 'short'
 
@@ -369,7 +370,17 @@ function collectRuns(markers: Marker[]): Marker[][] {
  */
 export function splitOptions(text: string): { stem: string; options: string[]; runs: number } {
   const runs = collectRuns(collectMarkers(text))
-  if (runs.length === 0) return { stem: text.trim(), options: [], runs: 0 }
+  if (runs.length === 0) {
+    // 一个标号都没认出来：很可能是 OCR 把选项区压成了一行（`（）.A 域名空问B. 分布式数据库 C. …`）。
+    // 这里用与写库路径同一个 `splitInlineOptions` 兜底，判据在那边（整行 ≥40 字 + 含括弧空位
+    // + A/B/C 严格连续），保守到不会把「切点误命中某处 A.」的半道题当整题。
+    // 放在 splitOptions 内部而不是各调用点，是为了让正则切题和 LLM 切题两条路自动同步。
+    const fixed = splitInlineOptions(text)
+    if (fixed.options.length >= 2) {
+      return { stem: fixed.content, options: fixed.options.map((o) => normalizeOption(o)), runs: 1 }
+    }
+    return { stem: text.trim(), options: [], runs: 0 }
+  }
   if (runs.length > 1) return { stem: text.trim(), options: [], runs: runs.length }
 
   const run = runs[0]!
@@ -519,6 +530,8 @@ export function buildQuestions(sheet: ParsedSheet, binding: AnswerBinding, meta:
         answerOrigin = 'original'
       }
 
+      // 选项区被 OCR 压成一行的情况（`（）.A 域名空问B. …`）已在 `splitOptions` 内部
+      // 用 `splitInlineOptions` 兜过——正则切题与 LLM 切题都经过它，不必在这里重复。
       // 选项没拆出来时整段原文就是题干（`splitOptions` 在凑不成 A/B/C 序列时原样返回），
       // 这里只补一个「需要人看」的标记。**不要**改成把切点之前的 stem 当题干——
       // 切点常常落在一处误命中的 `A.` 上，那样等于把半道题当整题落库。

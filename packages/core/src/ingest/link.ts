@@ -56,6 +56,11 @@ export interface LinkDecision {
 }
 
 export interface LinkOptions {
+  /**
+   * 复用外部已构建的编号树（GraphContext::outlineTree）。
+   * 省略时仍走 buildKnowledgeOutline(db)——单文件入口与旧测试零回归。
+   */
+  tree?: Tree
   cfg?: LLMConfig
   /** 注入替代 chat（测试用） */
   chat?: ChatFn
@@ -65,7 +70,13 @@ export interface LinkOptions {
   maxPicks?: number
   /** 低于这个把握就不挂。默认 0.4——挂错比漏挂贵 */
   minConfidence?: number
-  /** 知识树编号后文本的上限（字符）。默认 60000，约 2400 个节点 */
+  /**
+   * 知识树编号后文本的上限（字符）。默认 120000。
+   *
+   * 2026-12-07 真库实测 1935 个节点 / 65015 字—— 旧默认 60000 已经**装不下现库**，
+   * 于是重挂功能在真库上必然抛「超过预算」，只剩 `--link-scope` 一条路。
+   * 120000 约容 3600 节点，仍远低于模型上下文窗口；再大就应显式收敛 scope。
+   */
   maxOutlineChars?: number
   /** 只在这棵子树里选（节点 id）。树太大时用来收敛范围 */
   scopeId?: string
@@ -101,6 +112,10 @@ export interface LinkStats {
   dropped_ancestor: number
   /** 整批调用失败（超时 / 502 / 截断）的批次数 */
   judge_failed: number
+  /** 模型跳读（整题没返回编号）的题数——不等于「没有合适的节点」，还能再补 */
+  skipped_question: number
+  /** 用 0 基编号回答的批次数（prompt 要求 1 基，出现就说明模型没守约定） */
+  zero_based_batches: number
 }
 
 export interface LinkResult {
@@ -155,7 +170,7 @@ export function buildKnowledgeOutline(
   db: DB,
   opts: { scopeId?: string; maxChars?: number } = {},
 ): Tree {
-  const maxChars = opts.maxChars ?? 60000
+  const maxChars = opts.maxChars ?? 120000
   const rows = db
     .prepare(
       `SELECT knowledge_id AS id, title, parent_id AS parent
@@ -272,6 +287,9 @@ const SYSTEM_PROMPT = `你是题库管理员。下面是一棵知识点树（每
 只输出 JSON，不要解释：
 {"picks":[{"q":1,"nodes":[{"id":"K123","confidence":0.9,"reason":"一句话"}]}]}`
 
+/** 模型跳读（整题没返回编号）的 note。补跑逻辑靠这个前缀识别，改文案要一起改。 */
+const SKIP_NOTE = '模型跳过了这题（未返回该题编号）'
+
 function parseJson(raw: string): Record<string, unknown> | null {
   const t = (raw ?? '').trim()
   const fenced = t.match(/```(?:json)?\s*([\s\S]*?)```/)
@@ -374,7 +392,7 @@ export async function linkQuestions(
   inputs: LinkInput[],
   opts: LinkOptions = {},
 ): Promise<LinkResult> {
-  const tree = buildKnowledgeOutline(db, {
+  const tree = opts.tree ?? buildKnowledgeOutline(db, {
     ...(opts.scopeId ? { scopeId: opts.scopeId } : {}),
     ...(opts.maxOutlineChars !== undefined ? { maxChars: opts.maxOutlineChars } : {}),
   })
@@ -396,6 +414,8 @@ export async function linkQuestions(
     low_confidence: 0,
     dropped_ancestor: 0,
     judge_failed: 0,
+    skipped_question: 0,
+    zero_based_batches: 0,
   }
 
   // 已经有挂载的题直接跳过（manual / 之前的 ai 建议都算）：重复挂载不会覆盖手工边，
@@ -420,22 +440,47 @@ export async function linkQuestions(
     pending.push(i)
   }
 
-  for (let from = 0; from < pending.length; from += batchSize) {
-    const batch = pending.slice(from, from + batchSize)
-    const errMsg = await runBatch(db, tree, conf, chatFn, inputs, batch, decisions, stats, {
-      minConfidence,
-      maxPicks,
-      temperature: opts.temperature ?? 0,
-      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-    })
-    if (errMsg) {
-      // 整批失败不拖垮其它批：这批题按「未挂载」处理，并把错误原文留下
-      stats.judge_failed++
-      for (const i of batch) {
-        decisions[i]!.note = `模型调用失败（${errMsg.slice(0, 160)}）`
-        stats.unlinked++
+  /**
+   * 跑一组题，返回「模型跳读了、没给编号」的下标。
+   *
+   * 抽成闭包是为了补跑复用：同一段代码跑「5 题一批」和「1 题一批」，
+   * 不能因为补跑写一份平行实现（那种地方最容易一边改了另一边没改）。
+   */
+  const runGroup = async (list: number[], size: number): Promise<number[]> => {
+    const skipped: number[] = []
+    for (let from = 0; from < list.length; from += size) {
+      const batch = list.slice(from, from + size)
+      const errMsg = await runBatch(db, tree, conf, chatFn, inputs, batch, decisions, stats, {
+        minConfidence,
+        maxPicks,
+        temperature: opts.temperature ?? 0,
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+        skipped,
+      })
+      if (errMsg) {
+        // 整批失败不拖垮其它批：这批题按「未挂载」处理，并把错误原文留下
+        stats.judge_failed++
+        for (const i of batch) {
+          decisions[i]!.note = `模型调用失败（${errMsg.slice(0, 160)}）`
+          stats.unlinked++
+        }
       }
     }
+    return skipped
+  }
+
+  const skippedFirst = await runGroup(pending, batchSize)
+  // 跳读要补一轮：小模型一次只答得出其中几题是常态（实测 46 题跳读 20 题，43%）。
+  // 跳读被当成「空答案」的直接后果是——漏挂看起来像「模型判断这题没有落点」，
+  // 于是这批题永远留在章根兜底边上，谁也不会再去看。
+  // 补跑用 1 题一批：提示更短，实测几乎必答。
+  if (skippedFirst.length > 0) {
+    stats.skipped_question = 0
+    for (const i of skippedFirst) {
+      if (decisions[i]) decisions[i]!.note = ''
+    }
+    const stillSkipped = await runGroup(skippedFirst, 1)
+    stats.skipped_question = stillSkipped.length
   }
 
   for (const d of decisions) {
@@ -444,6 +489,9 @@ export async function linkQuestions(
       stats.links += d.picks.length
     } else if (!d.note) {
       d.note = '没有合适的知识点节点'
+      stats.unlinked++
+    } else if (d.note.startsWith(SKIP_NOTE)) {
+      // 补跑后仍然跳读：这是「模型没答」而不是「没有合适节点」，单独记账
       stats.unlinked++
     }
   }
@@ -460,7 +508,14 @@ async function runBatch(
   batch: number[],
   decisions: LinkDecision[],
   stats: LinkStats,
-  opts: { minConfidence: number; maxPicks: number; temperature: number; timeoutMs?: number },
+  opts: {
+    minConfidence: number
+    maxPicks: number
+    temperature: number
+    timeoutMs?: number
+    /** 输出：本批里模型跳读的题下标（由主流程决定是否补跑） */
+    skipped: number[]
+  },
 ): Promise<string | null> {
   const userMsg =
     `【知识点树】\n${tree.text}\n\n【题目】\n` +
@@ -497,15 +552,37 @@ async function runBatch(
       const q = Number(o.q)
       if (Number.isFinite(q)) byQ.set(Math.trunc(q), o.nodes)
     }
+    // 编号基准：prompt 写的是 `"q":1`，小模型偶尔从 0 开始。
+    //
+    // 早先写的是 `byQ.get(k + 1) ?? byQ.get(k)`，两个隐患：
+    // ① 0 基输出会把整批答案整体错位一位（第 2 题的答案落到第 1 题上），
+    //    而且错得「看起来合理」，没人能发现；
+    // ② 模型跳答某题时 `raw` 是 undefined，`normalizePicks(undefined)` 返回空
+    //    picks，最后被归成「没有合适的知识点节点」——和「模型明确答了空数组」
+    //    完全同形。实测 46 题里 17 题是这个结果，没法判断到底是谁的锅。
+    //
+    // 判据：出现 `q=0`（1 基里永远不合法）且**最大值没超界**，才认定是 0 基。
+    // 只看「有没有 q=1」不够：1 基下模型跳答第一题时也没有 q=1，会和 0 基混淆。
+    const keys = [...byQ.keys()]
+    const maxKey = keys.length > 0 ? Math.max(...keys) : -1
+    const zeroBased = byQ.has(0) && maxKey <= batch.length - 1
     for (let k = 0; k < batch.length; k++) {
       const i = batch[k]!
-      const raw = byQ.get(k + 1) ?? byQ.get(k)
-      const res = normalizePicks(raw, tree, opts)
+      const key = zeroBased ? k : k + 1
+      if (!byQ.has(key)) {
+        // 跳读不是「没有合适节点」：这是模型漏答，题还等着补挂。
+        // 记 SKIP_NOTE 并交回主流程补跑（1 题一批）。
+        decisions[i] = { index: i, picks: [], dropped: [], note: SKIP_NOTE }
+        opts.skipped.push(i)
+        continue
+      }
+      const res = normalizePicks(byQ.get(key), tree, opts)
       stats.invalid += res.invalid
       stats.low_confidence += res.low
       stats.dropped_ancestor += res.ancestor
       decisions[i] = { index: i, picks: res.picks, dropped: res.dropped, note: '' }
     }
+    if (zeroBased) stats.zero_based_batches++
     return null
   } catch (e) {
     return (e as Error)?.message ?? String(e)
@@ -525,12 +602,18 @@ export interface ApplyLinkResult {
  * 把决策写进 question_knowledge（source 默认 'ai'）。
  *
  * `overwrite` 只删该题的 AI 边：手工边是人的判断，任何时候都不能被机器覆盖。
+ *
+ * `dropSourcesOnSuccess` 用于补挂场景：`unified` 在模型批次失败时会挂一条
+ * `source='import'` 的**节级兜底边**，让题不至于失联；补挂成功后必须把这条
+ * 兜底边清掉，否则同一道题同时挂在章根和叶子上（覆盖统计虚高、检索命中
+ * 章根而不是真正落点）。只对**成功挂上**的题清——没挂上的题若被清掉兜底边
+ * 就直接失联了。与写入来源同名的一律跳过，避免刚写进去的边被自己删掉。
  */
 export function applyLinks(
   db: DB,
   decisions: LinkDecision[],
   idOf: (index: number) => string | undefined,
-  opts: { source?: string; overwrite?: boolean } = {},
+  opts: { source?: string; overwrite?: boolean; dropSourcesOnSuccess?: string[] } = {},
 ): ApplyLinkResult {
   const repo = new QuestionRepository(db)
   const source = opts.source ?? 'ai'
@@ -552,6 +635,9 @@ export function applyLinks(
     if (n > 0) {
       questions++
       links += n
+      for (const s of opts.dropSourcesOnSuccess ?? []) {
+        if (s !== source) repo.clearKnowledgeLinks(qid, s)
+      }
     }
   }
   return { questions, links, missing }

@@ -29,7 +29,7 @@ const MAX_SECTION_CHARS = 2600
  * 重跑会命中旧结果——表现是「代码明明改了，输出一个字没变」，而且不报任何错。
  * 这个数字是检查点唯一的正确性依赖，改 prompt 时不要忘。
  */
-export const EXTRACT_PROMPT_VERSION = 3
+export const EXTRACT_PROMPT_VERSION = 4
 
 function sha1(text: string): string {
   return createHash('sha1').update(text).digest('hex')
@@ -47,7 +47,7 @@ function sha1(text: string): string {
  */
 export function sectionCacheKey(
   sec: FlatSection,
-  opts: { shape?: boolean; maxSectionChars?: number; maxTokens?: number } = {},
+  opts: { shape?: boolean; maxSectionChars?: number; maxTokens?: number; graphHash?: string } = {},
 ): string {
   return sha1(
     [
@@ -57,6 +57,9 @@ export function sectionCacheKey(
       String(opts.shape !== false),
       String(opts.maxSectionChars ?? MAX_SECTION_CHARS),
       String(opts.maxTokens ?? 8192),
+      // 图谱骨架变了（已有知识点新增/改名），抽取结果就该变。没传时留空——
+      // 测试与不启用上下文的路径拿到的是原来的 key 形状。
+      opts.graphHash ?? '',
       sha1(sec.body),
     ].join('|'),
   )
@@ -83,6 +86,12 @@ export interface ExtractKnowledgeOptions {
   shape?: boolean
   /** 模型替身（测试用）：同时接管拆解与结构整形两次调用 */
   chat?: ChatFn
+  /**
+   * 图谱现状骨架（编号 + 缩进 + 容器标记，不含正文）。
+   * 注入后模型才知道库里已有哪些知识点，才可能「针对性更新」而不是又建一份。
+   * 只有骨架：正文按需由语义层取，避免长提示词把推理预算吃光。
+   */
+  graphOutline?: string
 }
 
 export interface SectionKnowledge {
@@ -106,8 +115,18 @@ export interface SectionKnowledge {
   shape?: { collapsed: string[]; groups: string[]; skipped: boolean }
 }
 
-export function sectionSystemPrompt(sec: FlatSection): string {
-  return withSpecRules(`${SPLIT_SYSTEM_PROMPT}
+export function sectionSystemPrompt(sec: FlatSection, graphOutline?: string): string {
+  const context = graphOutline
+    ? `
+【图谱现状（挂载点子树；编号为代码给的稳定编号）】
+${graphOutline}
+这些是**库里已经有**的知识点。只拆本节内容：
+- 已经存在的知识点不要凭空再建一份同名副本；如果本节正是在讲它，就按本节的措辞输出，
+  让后面的对回层去认领它，不要自己决定「更新谁」。
+- 不要照抄上面这棵树的结构当作本节输出；它只是告诉你「图谱里已有什么」。
+`
+    : ''
+  return withSpecRules(`${SPLIT_SYSTEM_PROMPT}${context}
 
 【本次任务】
 你拿到的是教材中的一节，标题是「${sec.title}」。请只拆这一节的内容。
@@ -251,7 +270,7 @@ export async function extractSectionKnowledge(
   const nodes: SplitNode[] = []
   for (let i = 0; i < pieces.length; i++) {
     const msgs: Array<{ role: 'system' | 'user'; content: string }> = [
-      { role: 'system', content: sectionSystemPrompt(sec) },
+      { role: 'system', content: sectionSystemPrompt(sec, opts.graphOutline) },
       { role: 'user', content: userPrompt(sec, pieces[i] ?? '', i + 1, pieces.length) },
     ]
     // 两个分支的参数必须一致：注入的 chat（模型轮换）也是 chatDetailed 同签名，

@@ -24,6 +24,7 @@ import { repairJsonText } from '../llm/json-repair.js'
 import { indexedItems, pickIndex, pickString } from './indexed-json.js'
 import type { MergeInputNode, SemDecision } from './knowledge-merge.js'
 import {
+  type SubTreeNode,
   collectSubtree,
   flattenWithUid,
   recallTopK,
@@ -38,6 +39,8 @@ function vecTextForReconcile(title: string, content: string): string {
 }
 
 export interface ReconcileOptions {
+  /** 复用外部已构建的候选池（GraphContext 的子树视图）；省略时仍从库里读 */
+  subtree?: SubTreeNode[]
   chat?: ChatFn
   cfg?: LLMConfig
   embed?: (texts: string[], role?: 'query' | 'passage') => Promise<number[][]>
@@ -121,7 +124,7 @@ export async function reconcileUpdates(
   const targets = all.filter((t) => focusUids.has(t.uid))
   if (targets.length === 0) return result
 
-  const subtree = collectSubtree(db, rootId)
+  const subtree = opts.subtree ?? collectSubtree(db, rootId)
   if (subtree.length === 0) return result
 
   let embed = opts.embed

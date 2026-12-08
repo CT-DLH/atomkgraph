@@ -236,6 +236,41 @@ export function parseShapePlan(raw: string): ShapePlan {
  *   ② 重复引用只留第一次，越界编号忽略；
  *   ③ 只有一个成员的分组、以及「唯一的顶层分组」都摊平——否则又会造出新的包装层。
  */
+/**
+ * 把若干段正文并进容器导语，**按段去重**。
+ *
+ * 为什么不能直接 `join('\n\n')`：模型常把同一段话既写进 `container_note`，
+ * 又原样留在一个被折叠的包装层里（第 6 章实测 3/47 节点出现整段重复：
+ * 「电子邮件系统的组成结构」213 字里有两段一模一样的「用户代理…邮件服务器…」）。
+ * 还有更隐蔽的一半重复：note 是完整段落，被折叠层是它的后半截，
+ * 直接拼会读成「说了一遍，又说半遍」。
+ *
+ * 规则：
+ *   1. 新段已被现有正文完整包含 → 丢弃；
+ *   2. 现有正文里某段（>40 字）被新段包含 → 用新段替换掉那段（新段更全）；
+ *   3. 其余照常追加。
+ */
+function mergeNotes(base: string, extras: string[]): string {
+  let out = base.trim()
+  for (const raw of extras) {
+    const t = raw.trim()
+    if (!t) continue
+    if (!out) {
+      out = t
+      continue
+    }
+    if (out.includes(t)) continue
+    const paras = out.split(/\n{2,}/).map((s) => s.trim()).filter(Boolean)
+    const covered = paras.filter((p) => p.length > 40 && t.includes(p))
+    if (covered.length) {
+      out = [...paras.filter((p) => !covered.includes(p)), t].join('\n\n').trim()
+      continue
+    }
+    out = `${out}\n\n${t}`
+  }
+  return out
+}
+
 export function applyShapePlan(
   nodes: SplitNode[],
   plan: ShapePlan,
@@ -410,7 +445,7 @@ export function applyShapePlan(
           ...only,
           // children 必须保留 only 自己的（展开写，别被 ...only 后的覆盖顺序坑到）
           children: only.children ?? [],
-          content: [cur.content, only.content].filter((s) => (s ?? '').trim()).join('\n\n').trim(),
+          content: mergeNotes(cur.content ?? '', [only.content ?? '']),
         }
       }
       return cur
@@ -438,7 +473,8 @@ export function applyShapePlan(
   let note = (plan.container_note ?? '').trim()
   // 规则折叠掉的包装层，正文只能由我们自己承接（模型没给 container_note）
   const extra = autoFolded.map((n) => (n.content ?? '').trim()).filter(Boolean)
-  if (extra.length) note = [note, ...extra].filter(Boolean).join('\n\n')
+  if (extra.length) note = mergeNotes(note, extra)
+
   // 折叠层的正文如果没被 container_note 承接，就是静默丢内容——报出来让人抽查
   const foldedChars = [...foldedIdx].reduce((n, i) => n + (flat.get(i)?.content ?? '').length, 0)
   if (foldedChars > 200 && note.length < foldedChars * 0.4) {

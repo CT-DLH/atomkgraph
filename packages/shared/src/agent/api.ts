@@ -472,6 +472,12 @@ export function createApi(transport: ApiTransport) {
     request<Record<string, unknown>>('PATCH', `/api/comments/${encodeURIComponent(id)}`, patch),
   deleteComment: (id: string) =>
     request<{ ok: boolean }>('DELETE', `/api/comments/${encodeURIComponent(id)}`),
+
+  // 统一录入编排（IngestService）：prepare 只读出计划，commit 才写库
+  ingestPrepare: (payload: Record<string, unknown>) =>
+    request<Record<string, unknown>>('POST', '/api/ingest/prepare', payload),
+  ingestCommit: (payload: Record<string, unknown>) =>
+    request<Record<string, unknown>>('POST', '/api/ingest/commit', payload),
   }
 
   return api

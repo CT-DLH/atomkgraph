@@ -56,6 +56,7 @@ export * from './ingest/outline.js'
 export * from './ingest/extract-knowledge.js'
 export * from './ingest/knowledge-merge.js'
 export * from './ingest/kg-doctor.js'
+export * from './ingest/unified.js'
 
 // 领域服务层（业务编排）
 export * from './services/knowledge-service.js'
@@ -83,3 +84,4 @@ export * from './services/chat-service.js'
 export * from './services/question-query-service.js'
 export * from './services/relink-service.js'
 export * from './services/variant-service.js'
+export * from './services/ingest-service.js'
