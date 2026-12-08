@@ -25,14 +25,14 @@ pnpm start             # 服务 3939；pnpm serve 会先构建前端
 
 ```bash
 # 增量录入（默认 dry-run，确认后加 --apply）
-npx tsx scripts/know-ingest.ts --token <parse缓存hash> --parent kn_xxx --chapter 第1章
-npx tsx scripts/question-ingest.ts --file "D:/path/试卷.pdf"
+npx tsx scripts/ingest/know-ingest.ts --token <parse缓存hash> --parent kn_xxx --chapter 第1章
+npx tsx scripts/ingest/question-ingest.ts --file "D:/path/试卷.pdf"
 
 # 存量优化（先 scan / dedup / refine 出 plan，review 后再 apply）
-npx tsx scripts/kg-optimize.ts scan --scope 数据链路层
-npx tsx scripts/kg-optimize.ts dedup --out plan.json
-npx tsx scripts/kg-optimize.ts review --plan plan.json --out plan.md
-npx tsx scripts/kg-optimize.ts apply --plan plan.json --tier review --confirm <planHash> --dry-run
+npx tsx scripts/optimize/kg-optimize.ts scan --scope 数据链路层
+npx tsx scripts/optimize/kg-optimize.ts dedup --out plan.json
+npx tsx scripts/optimize/kg-optimize.ts review --plan plan.json --out plan.md
+npx tsx scripts/optimize/kg-optimize.ts apply --plan plan.json --tier review --confirm <planHash> --dry-run
 ```
 
 > 写库前先备份主库；新动作必须同时登记 `DraftNodeAction` 与 `asAction`；改 prompt 必须 bump 对应版本。细节见交接说明 §8。
