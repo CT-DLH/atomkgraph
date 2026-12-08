@@ -5,7 +5,7 @@
 // 三道时间闸的阈值都用 env 临时调小（streamLimits() 是调用时读 env，不是模块加载时读）。
 
 import { createServer } from 'node:http'
-import { chatDetailed, LLMError, type ChatResult, type StreamDelta } from '../packages/core/src/llm/client.js'
+import { chatDetailed, LLMError, type ChatResult, type StreamDelta } from '../../packages/core/src/llm/client.js'
 
 let pass = 0
 let fail = 0

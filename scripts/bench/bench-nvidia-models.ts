@@ -26,12 +26,12 @@
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { chatDetailed, type LLMConfig, type ChatMessage, type ContentPart } from '../packages/core/src/llm/client.js'
-import { QUESTION_EXTRACT_SYSTEM_PROMPT, buildQuestionExtractUserPrompt } from '../packages/core/src/llm/question-extract-prompt.js'
-import { SPLIT_SYSTEM_PROMPT, buildSplitUserPrompt } from '../packages/core/src/llm/split-prompt.js'
-import { EXPLAIN_SYSTEM_PROMPT, buildExplainUserPrompt } from '../packages/core/src/llm/explain-prompt.js'
-import { VIZ_GEN_SYSTEM_PROMPT, buildVizGenPrompt } from '../packages/core/src/llm/visualize-prompt.js'
-import { embedTexts } from '../packages/core/src/llm/embedding.js'
+import { chatDetailed, type LLMConfig, type ChatMessage, type ContentPart } from '../../packages/core/src/llm/client.js'
+import { QUESTION_EXTRACT_SYSTEM_PROMPT, buildQuestionExtractUserPrompt } from '../../packages/core/src/llm/question-extract-prompt.js'
+import { SPLIT_SYSTEM_PROMPT, buildSplitUserPrompt } from '../../packages/core/src/llm/split-prompt.js'
+import { EXPLAIN_SYSTEM_PROMPT, buildExplainUserPrompt } from '../../packages/core/src/llm/explain-prompt.js'
+import { VIZ_GEN_SYSTEM_PROMPT, buildVizGenPrompt } from '../../packages/core/src/llm/visualize-prompt.js'
+import { embedTexts } from '../../packages/core/src/llm/embedding.js'
 
 // ── 环境 ──────────────────────────────────────────────────────────────────
 process.loadEnvFile(join(process.cwd(), '.env'))

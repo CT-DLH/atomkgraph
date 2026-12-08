@@ -7,13 +7,13 @@
 //
 // 运行：npx tsx scripts/test-commit.ts
 
-import { openDatabase, closeDatabase, type DB } from '../packages/core/src/db/connection.js'
-import { KnowledgeRepository } from '../packages/core/src/repositories/knowledge-repo.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
-import { commitQuestions, batchPrefix, priorImports } from '../packages/core/src/ingest/commit.js'
-import type { ExtractedQuestion } from '../packages/core/src/ingest/extract.js'
-import type { ChatResult, LLMConfig, ChatMessage } from '../packages/core/src/llm/client.js'
-import type { ChatFn } from '../packages/core/src/ingest/extract.js'
+import { openDatabase, closeDatabase, type DB } from '../../packages/core/src/db/connection.js'
+import { KnowledgeRepository } from '../../packages/core/src/repositories/knowledge-repo.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
+import { commitQuestions, batchPrefix, priorImports } from '../../packages/core/src/ingest/commit.js'
+import type { ExtractedQuestion } from '../../packages/core/src/ingest/extract.js'
+import type { ChatResult, LLMConfig, ChatMessage } from '../../packages/core/src/llm/client.js'
+import type { ChatFn } from '../../packages/core/src/ingest/extract.js'
 
 function assert(cond: unknown, msg: string): void {
   if (cond) return

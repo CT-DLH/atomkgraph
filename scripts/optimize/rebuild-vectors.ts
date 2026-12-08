@@ -14,11 +14,11 @@
  */
 import { loadEnvFile } from 'node:process'
 import { resolve } from 'node:path'
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { SearchService } from '../packages/core/src/services/search-service.js'
-import { QuestionSearchService } from '../packages/core/src/services/question-search-service.js'
-import { SettingsService } from '../packages/core/src/services/settings-service.js'
-import { createEmbedder } from '../packages/core/src/llm/embedding-provider.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { SearchService } from '../../packages/core/src/services/search-service.js'
+import { QuestionSearchService } from '../../packages/core/src/services/question-search-service.js'
+import { SettingsService } from '../../packages/core/src/services/settings-service.js'
+import { createEmbedder } from '../../packages/core/src/llm/embedding-provider.js'
 
 const argv = process.argv.slice(2)
 const dry = argv.includes('--dry')

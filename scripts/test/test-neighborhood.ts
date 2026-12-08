@@ -3,7 +3,7 @@
 // 纯内存 DB，不依赖 LLM 与向量索引。
 // 运行：npx tsx scripts/test-neighborhood.ts
 
-import { openDatabase, KnowledgeService } from '../packages/core/src/index.js'
+import { openDatabase, KnowledgeService } from '../../packages/core/src/index.js'
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`断言失败: ${msg}`)

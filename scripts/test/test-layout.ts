@@ -20,12 +20,12 @@ import {
   stripTrailingPageNo,
   type LayoutBlock,
   type PageLayout,
-} from '../packages/core/src/ingest/layout.js'
+} from '../../packages/core/src/ingest/layout.js'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { layoutDocument } from '../packages/core/src/ingest/layout.js'
-import type { ParsedDocument, ParsedPage } from '../packages/core/src/ingest/parse.js'
+import { layoutDocument } from '../../packages/core/src/ingest/layout.js'
+import type { ParsedDocument, ParsedPage } from '../../packages/core/src/ingest/parse.js'
 
 function assert(cond: unknown, msg: string): void {
   if (cond) return

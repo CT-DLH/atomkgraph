@@ -1,7 +1,7 @@
 // ImportService 冒烟测试：用注入的 mock 拆解器，验证拆解树 → 落库全链路（不依赖 API key）。
 // 运行：npx tsx scripts/test-import.ts
 
-import { openDatabase, ImportService, KnowledgeService, type SplitNode } from '../packages/core/src/index.js'
+import { openDatabase, ImportService, KnowledgeService, type SplitNode } from '../../packages/core/src/index.js'
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`断言失败: ${msg}`)

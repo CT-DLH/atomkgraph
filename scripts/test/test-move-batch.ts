@@ -11,8 +11,8 @@ import {
   KnowledgeService,
   KnowledgeMoveError,
   QuestionRepository,
-} from '../packages/core/src/index.js'
-import { runBatchOps } from '../apps/server/src/batch.js'
+} from '../../packages/core/src/index.js'
+import { runBatchOps } from '../../apps/server/src/batch.js'
 
 let pass = 0
 let failed = 0

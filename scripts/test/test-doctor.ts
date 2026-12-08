@@ -1,7 +1,7 @@
 // 知识点体检（kg-doctor）测试：用内存库构造每一类问题，钉住分级规则。
 // 运行：npx tsx scripts/test-doctor.ts
 
-import { openDatabase, KnowledgeService, scanDoctor, textSimilarity } from '../packages/core/src/index.js'
+import { openDatabase, KnowledgeService, scanDoctor, textSimilarity } from '../../packages/core/src/index.js'
 
 function assert(cond: unknown, msg: string): void {
   if (cond) return

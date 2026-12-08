@@ -17,10 +17,10 @@
 // 测出来的就不是落库路径了（上一版测试正是栽在这里）。
 
 import { join } from 'node:path'
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { ChatService, extractStandaloneHtml } from '../packages/core/src/services/chat-service.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { createApi } from '../packages/shared/src/agent/api.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { ChatService, extractStandaloneHtml } from '../../packages/core/src/services/chat-service.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { createApi } from '../../packages/shared/src/agent/api.js'
 
 process.loadEnvFile(join(process.cwd(), '.env'))
 

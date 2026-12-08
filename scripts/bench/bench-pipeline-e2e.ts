@@ -19,13 +19,13 @@
 
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { chatDetailed, loadConfig, type LLMConfig } from '../packages/core/src/llm/client.js'
-import { segmentDocument } from '../packages/core/src/ingest/segment.js'
-import { extractQuestions } from '../packages/core/src/ingest/extract.js'
-import { buildOutline, flattenOutline } from '../packages/core/src/ingest/outline.js'
-import { extractOutlineKnowledge } from '../packages/core/src/ingest/extract-knowledge.js'
+import { chatDetailed, loadConfig, type LLMConfig } from '../../packages/core/src/llm/client.js'
+import { segmentDocument } from '../../packages/core/src/ingest/segment.js'
+import { extractQuestions } from '../../packages/core/src/ingest/extract.js'
+import { buildOutline, flattenOutline } from '../../packages/core/src/ingest/outline.js'
+import { extractOutlineKnowledge } from '../../packages/core/src/ingest/extract-knowledge.js'
 import { createHash } from 'node:crypto'
-import type { ParsedDocument } from '../packages/core/src/ingest/parse.js'
+import type { ParsedDocument } from '../../packages/core/src/ingest/parse.js'
 
 process.loadEnvFile(join(process.cwd(), '.env'))
 const BASE = 'https://integrate.api.nvidia.com/v1'

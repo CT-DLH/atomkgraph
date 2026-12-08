@@ -28,26 +28,26 @@ import {
 } from 'node:fs'
 import { join, relative, extname, dirname, basename } from 'node:path'
 
-import { openDatabase, closeDatabase, type DB } from '../packages/core/src/db/connection.js'
-import { parseFile, ParseError } from '../packages/core/src/ingest/parse.js'
+import { openDatabase, closeDatabase, type DB } from '../../packages/core/src/db/connection.js'
+import { parseFile, ParseError } from '../../packages/core/src/ingest/parse.js'
 import {
   recommendRoute,
   shouldEscalateOnEmpty,
   shouldEscalateToVision,
   type LayerDiag,
   type RouteDecision,
-} from '../packages/core/src/ingest/text-layer-quality.js'
-import { segmentDocument, type Segment, type SegmentMode } from '../packages/core/src/ingest/segment.js'
+} from '../../packages/core/src/ingest/text-layer-quality.js'
+import { segmentDocument, type Segment, type SegmentMode } from '../../packages/core/src/ingest/segment.js'
 import {
   extractQuestions,
   type ExtractedQuestion,
   type ExtractResult,
-} from '../packages/core/src/ingest/extract.js'
-import { LLMError } from '../packages/core/src/llm/client.js'
-import { applyQuestions } from '../packages/core/src/ingest/apply.js'
-import { dedupeQuestions } from '../packages/core/src/ingest/dedupe.js'
-import { applyLinks, linkQuestions } from '../packages/core/src/ingest/link.js'
-import { embedText, loadEmbeddingConfig } from '../packages/core/src/llm/embedding.js'
+} from '../../packages/core/src/ingest/extract.js'
+import { LLMError } from '../../packages/core/src/llm/client.js'
+import { applyQuestions } from '../../packages/core/src/ingest/apply.js'
+import { dedupeQuestions } from '../../packages/core/src/ingest/dedupe.js'
+import { applyLinks, linkQuestions } from '../../packages/core/src/ingest/link.js'
+import { embedText, loadEmbeddingConfig } from '../../packages/core/src/llm/embedding.js'
 
 type Phase = 'probe' | 'extract' | 'full'
 

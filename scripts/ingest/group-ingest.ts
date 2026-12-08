@@ -22,28 +22,28 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { parseFile } from '../packages/core/src/ingest/parse.js'
-import { segmentDocument, type Segment } from '../packages/core/src/ingest/segment.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { parseFile } from '../../packages/core/src/ingest/parse.js'
+import { segmentDocument, type Segment } from '../../packages/core/src/ingest/segment.js'
 import {
   assembleQuestions,
   cleanTextByLayout,
   layoutDocument,
   layoutToSegments,
   type PageLayout,
-} from '../packages/core/src/ingest/layout.js'
-import { extractQuestions, type ExtractResult } from '../packages/core/src/ingest/extract.js'
+} from '../../packages/core/src/ingest/layout.js'
+import { extractQuestions, type ExtractResult } from '../../packages/core/src/ingest/extract.js'
 import {
   attachFigures,
   collectFiguresByQuestion,
   extractFigures,
   repairExtractedFigures,
   summarizeFigures,
-} from '../packages/core/src/ingest/figures.js'
-import { bindAnswersToQuestions, type BindResult } from '../packages/core/src/ingest/answer-bind.js'
-import { shouldEscalateToVision } from '../packages/core/src/ingest/text-layer-quality.js'
-import { commitQuestions, priorImports } from '../packages/core/src/ingest/commit.js'
-import type { CorpusFile, CorpusGroupPlan, CorpusPlan } from '../packages/core/src/ingest/corpus.js'
+} from '../../packages/core/src/ingest/figures.js'
+import { bindAnswersToQuestions, type BindResult } from '../../packages/core/src/ingest/answer-bind.js'
+import { shouldEscalateToVision } from '../../packages/core/src/ingest/text-layer-quality.js'
+import { commitQuestions, priorImports } from '../../packages/core/src/ingest/commit.js'
+import type { CorpusFile, CorpusGroupPlan, CorpusPlan } from '../../packages/core/src/ingest/corpus.js'
 
 interface Args {
   plan: string

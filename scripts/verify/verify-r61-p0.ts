@@ -12,15 +12,15 @@
 import { copyFileSync, rmSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
 import {
   compareQuestions,
   questionOrderSql,
   questionTier,
   QUESTION_LIVE_CTE_SQL,
   type QuestionTier,
-} from '../packages/shared/src/question-order.js'
+} from '../../packages/shared/src/question-order.js'
 
 const src = join(process.cwd(), 'apps/server/data/atomkgraph.db')
 if (!existsSync(src)) {

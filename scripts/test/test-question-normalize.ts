@@ -10,9 +10,9 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { SCHEMA_VERSION } from '../packages/core/src/db/schema.js'
-import type { DB } from '../packages/core/src/db/connection.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { SCHEMA_VERSION } from '../../packages/core/src/db/schema.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
 import {
   normalizeQuestionType,
   normalizeOptions,
@@ -21,8 +21,8 @@ import {
   normalizeQuestionFields,
   questionFingerprint,
   QUESTION_TYPES,
-} from '../packages/core/src/index.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
+} from '../../packages/core/src/index.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
 
 let ok = 0
 let bad = 0
@@ -195,6 +195,32 @@ console.log('\n[C] 内嵌选项剥离')
     '[C13] 题干与选项同行时，同行的前言保留在题干里',
     JSON.stringify(r.content),
   )
+}
+{
+  // 「紧贴型」选项：真实第 6 章 6.2.4 的两道题（OCR 把 A/B/C/D 贴在前一项末尾，
+  // 甚至写成 `.A `）。判据要求「整行 ≥40 字 + 含括弧空位 + 至少 A/B/C 连续」。
+  const src =
+    '域名系统（DNS）的组成不包括（）.A 域名空问B. 分布式数据库 C. 域名服务器D.从内部 IP 地址到外部 IP 地址的翻译程序'
+  const r = splitInlineOptions(src)
+  check(r.options.length === 4, '[C14a] 紧贴型选项被拆成 4 个', `n=${r.options.length}`)
+  check(
+    JSON.stringify(r.options) ===
+      JSON.stringify(['域名空问', '分布式数据库', '域名服务器', '从内部 IP 地址到外部 IP 地址的翻译程序']),
+    '[C14b] 紧贴型选项内容与顺序正确',
+    JSON.stringify(r.options),
+  )
+  check(r.content === '域名系统（DNS）的组成不包括（）.', '[C14c] 题干只留到括弧空位', JSON.stringify(r.content))
+
+  // 中文句号形态：` A。最开始…B。 最后…C. 目的…D. 不确定`
+  const src2 =
+    '在DNS的递归查询中，由（）给客户端返回地址 A。最开始违接的服务器B。 最后违接的服务累 C. 目的地址所在服务器D. 不确定'
+  const r2 = splitInlineOptions(src2)
+  check(r2.options.length === 4 && r2.options[3] === '不确定', '[C14d] 句号分隔的紧贴型选项同样拆开', JSON.stringify(r2.options))
+
+  // 不该动：含「维生素B.」但没有括弧空位 → 不是选择题
+  const src3 = '维生素B. 缺乏会导致贫血，请结合代谢途径说明其机制与常见临床表现。'
+  const r3 = splitInlineOptions(src3)
+  check(r3.options.length === 0 && r3.content === src3, '[C14e] 无括弧空位的长句不拆（宁可漏剥）')
 }
 
 // ───────────────────────────────────────────────────────────────────────────

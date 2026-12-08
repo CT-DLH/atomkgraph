@@ -1,9 +1,9 @@
 // R6a 关联表测试：question_knowledge 多对多表 + 旧字段迁移。
 // 运行：npx tsx scripts/test-question-link.ts
 
-import { openDatabase, closeDatabase, type DB } from '../packages/core/src/db/connection.js'
-import { KnowledgeRepository } from '../packages/core/src/repositories/knowledge-repo.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
+import { openDatabase, closeDatabase, type DB } from '../../packages/core/src/db/connection.js'
+import { KnowledgeRepository } from '../../packages/core/src/repositories/knowledge-repo.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`断言失败: ${msg}`)

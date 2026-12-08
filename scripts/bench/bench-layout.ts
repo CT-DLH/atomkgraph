@@ -1,6 +1,6 @@
 // 布局算法复杂度微基准：验证 assignPosition 是否为 O(1) 摊销
-import { incrementalLayout } from '../packages/core/src/layout.js'
-import type { Knowledge } from '../packages/shared/src/types.js'
+import { incrementalLayout } from '../../packages/core/src/layout.js'
+import type { Knowledge } from '../../packages/shared/src/types.js'
 
 function gen(count: number): Knowledge[] {
   const now = new Date().toISOString()

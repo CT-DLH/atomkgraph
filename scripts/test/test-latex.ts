@@ -1,6 +1,6 @@
 // normalizeLatex 单元测试（纯函数，不调 API）
 // 用 charCode 构造反斜杠，避免转义歧义。
-import { normalizeLatex } from '../packages/core/src/llm/explain-prompt.js'
+import { normalizeLatex } from '../../packages/core/src/llm/explain-prompt.js'
 
 const B = String.fromCharCode(92) // 单个反斜杠 \
 let pass = 0, fail = 0

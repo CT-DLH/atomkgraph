@@ -13,8 +13,8 @@ import {
   bindAnswersToQuestions,
   type BindQuestion,
   type BindResult,
-} from '../packages/core/src/ingest/answer-bind.js'
-import type { LLMConfig, ChatMessage } from '../packages/core/src/llm/client.js'
+} from '../../packages/core/src/ingest/answer-bind.js'
+import type { LLMConfig, ChatMessage } from '../../packages/core/src/llm/client.js'
 
 function assert(cond: unknown, msg: string): void {
   if (cond) return
@@ -48,7 +48,7 @@ function makeChat(
   rec: Recorder,
   answerFor: (localIdx: number, callIdx: number) => string,
   opts: { throwOnCall?: number } = {},
-): typeof import('../packages/core/src/llm/client.js').chat {
+): typeof import('../../packages/core/src/llm/client.js').chat {
   return async (_cfg: LLMConfig, messages: ChatMessage[]): Promise<string> => {
     const callIdx = rec.prompts.length
     rec.prompts.push(String(messages[messages.length - 1]?.content ?? ''))

@@ -1,4 +1,4 @@
-import { buildElevationField, contourRings } from '../packages/graph-engine/src/elevation.js'
+import { buildElevationField, contourRings } from '../../packages/graph-engine/src/elevation.js'
 
 const circlePoly = (cx: number, cy: number, r: number) =>
   Array.from({ length: 64 }, (_, i) => {

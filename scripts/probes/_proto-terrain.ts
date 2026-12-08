@@ -9,7 +9,7 @@
 //   - 输出 1024² PNG：地形色带 + hillshade + 河流 + 湖 + 城市点
 
 import { readFileSync, writeFileSync } from 'node:fs'
-import { Simplex, fbm } from '../packages/graph-engine/src/terrain.js'
+import { Simplex, fbm } from '../../packages/graph-engine/src/terrain.js'
 
 // ---------------------------------------------------- 数据
 const raw = JSON.parse(readFileSync('./scripts/_kns.json', 'utf8')) as Array<{
@@ -29,7 +29,7 @@ const nodes: Kn[] = raw.map((r) => ({
 }))
 
 // 用 tree layout（与 GraphView 同源）拿展示坐标
-import { computeTreeLayout } from '../packages/graph-engine/src/index.js'
+import { computeTreeLayout } from '../../packages/graph-engine/src/index.js'
 const layout = computeTreeLayout(
   nodes.map((n) => ({ ...n, x: 0, y: 0, mastery: 0, difficulty: 1, type: 'c' as const })),
 )

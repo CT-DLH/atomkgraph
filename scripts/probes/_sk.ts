@@ -1,4 +1,4 @@
-import { questionSkeleton } from '../packages/core/src/question-normalize.js'
+import { questionSkeleton } from '../../packages/core/src/question-normalize.js'
 const cases: Array<[string, string]> = [
   ['f(x)=3x^2-\\int_0^2 f(x)dx-2', 'f(x)=5x^2-\\int_0^2 f(x)dx-2'],
   ['\\dfrac{1}{2}x', '\\frac{1}{2}x'],

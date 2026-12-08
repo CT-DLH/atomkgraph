@@ -1,12 +1,12 @@
 // R4 评论区（AI 模拟学生）测试
 // 覆盖：生成（mock 挑刺器）/ 挂载知识点与题目 / 状态流转 / 删除 / 目标删除清理 / prompt 解析
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { CommentService, type CriticFn } from '../packages/core/src/services/comment-service.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
-import { parseCommentResponse, STUDENT_PERSONAS } from '../packages/core/src/llm/comment-prompt.js'
-import type { DB } from '../packages/core/src/db/connection.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { CommentService, type CriticFn } from '../../packages/core/src/services/comment-service.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
+import { parseCommentResponse, STUDENT_PERSONAS } from '../../packages/core/src/llm/comment-prompt.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
 
 let pass = 0
 let fail = 0

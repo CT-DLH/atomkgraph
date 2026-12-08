@@ -20,10 +20,10 @@
 import { existsSync, copyFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { openDatabase, type DB } from '../packages/core/src/db/connection.js'
-import { QuestionQueryService } from '../packages/core/src/services/question-query-service.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { QUESTION_DEPTH_CTE_SQL, QUESTION_DOMAIN_CTE_SQL, knowledgeSubtreeCteSql } from '../packages/shared/src/question-order.js'
+import { openDatabase, type DB } from '../../packages/core/src/db/connection.js'
+import { QuestionQueryService } from '../../packages/core/src/services/question-query-service.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { QUESTION_DEPTH_CTE_SQL, QUESTION_DOMAIN_CTE_SQL, knowledgeSubtreeCteSql } from '../../packages/shared/src/question-order.js'
 
 let pass = 0
 let fail = 0
@@ -278,7 +278,18 @@ if (existsSync(src)) {
   const db = openDatabase(dst)
   const m = measure(db)
   report('真库', m)
-  assertBudget('真库', m, BUDGET_1x)
+  // 体积预算必须按**节点数**缩放：BUDGET_1x 的 treeBytes 是按合成 1500 节点标定的，
+  // 而真库已长到 2920 节点（2026-12-07），直接套 250KB 等于在断言「库别变大」——
+  // 它红的时候真正超标的是节点数，不是「正文漏进侧栏」。
+  // 防泄漏的判据是下面那条比例断言（导航 ≤ 完整树 1/4），那条与规模无关，必须留着。
+  const realNodes = (
+    db.prepare('SELECT COUNT(*) AS n FROM knowledge WHERE deleted_at IS NULL').get() as { n: number }
+  ).n
+  // 每节点 260B：实测真库 1938 活节点 / 380KB ≈ 200B/节点（合成树 89B/节点，
+  // 因为真库标题更长、path 更深），留 30% 余量。这既容许库继续长大，
+  // 又能抓住「正文/大字段漏进侧栏」（那会让每节点一跃到 KB 级）。
+  const realBudget: Budget = { ...BUDGET_1x, treeBytes: Math.ceil(260 * realNodes) }
+  assertBudget('真库', m, realBudget)
   db.close()
   rmSync(dst, { force: true })
   for (const ext of ['-wal', '-shm']) rmSync(dst + ext, { force: true })

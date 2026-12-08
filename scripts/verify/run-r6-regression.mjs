@@ -13,7 +13,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
-const ROOT = join(import.meta.dirname, '..')
+const ROOT = join(import.meta.dirname, '..', '..')
 const TSX_CLI = join(ROOT, 'node_modules/tsx/dist/cli.mjs')
 const DEFAULT_TIMEOUT_S = 180
 
@@ -21,53 +21,74 @@ const DEFAULT_TIMEOUT_S = 180
 // 理由全部经 Grep 复核，括号里是文件:行号的证据。
 const EXCLUDED = {
   // ── 写真库 / 改真实配置 ──
-  'scripts/test-chat-tools.ts':
+  'scripts/test/test-chat-tools.ts':
     '写主库：L152 openDatabase(AKG_TEST_DB ?? apps/server/data/atomkgraph.db)，会把测试会话和知识写进真库',
-  'scripts/test-chat-viz-landing.ts':
+  'scripts/test/test-chat-viz-landing.ts':
     '写主库：L62/L117 直接 openDatabase(apps/server/data/atomkgraph.db)，还会 fetch 127.0.0.1:3939',
-  'scripts/verify-r6-migration.ts':
+  'scripts/verify/verify-r6-migration.ts':
     '写主库：L4 openDatabase(apps/server/data/atomkgraph.db)，迁移直接打在真库上',
-  'scripts/verify-viz-pipeline.mjs':
+  'scripts/verify/verify-viz-pipeline.mjs':
     '写主库：L27 DB_PATH = apps/server/data/atomkgraph.db，会留下 __viz_test__ 残留可视化',
-  'scripts/verify-chat-profiles.ts':
+  'scripts/verify/verify-chat-profiles.ts':
     '写主库 + 需要浏览器：L21 puppeteer-core、L29-31 找本机 Chrome、L88 AKG_DB_PATH 默认真库',
+  // 2026-12-07 审计新发现：arg 缺省就是主库，脚本会真的软删节点再回滚——回滚只是把
+  // deleted_at 抹掉，knowledge_revision / edit_count 的痕迹留在真库里。
+  'scripts/test/test-delete-with-questions.ts':
+    "写主库：L14 dbPath = process.argv[2] ?? 'apps/server/data/atomkgraph.db'，不传参就打到真库",
 
   // ── 需要浏览器 ──
-  'scripts/verify-graph-gesture.mjs':
+  'scripts/verify/verify-graph-gesture.mjs':
     '需要浏览器：L7 import { chromium } from "playwright"，而 playwright 未在本仓 package.json 声明（依赖机器上碰巧装过）',
 
   // ── 需要 server 已在跑（连不上会静默降级成假绿） ──
   'apps/mcp/verify-protocol.mjs': '需要 server 已在跑：L23 API_BASE 默认 http://127.0.0.1:3939',
-  'scripts/test-md-roundtrip.ts':
+  'scripts/test/test-md-roundtrip.ts':
     '需要 server 已在跑：L15 API 默认 127.0.0.1:3939，连不上时 try/catch 只打一行警告就跳过「真实库数据」那半段，剩下的构造用例照样 exit 0',
 
   // ── 零断言探针（永远 exit 0，混进回归就是假绿） ──
-  'scripts/test-explain.ts':
+  'scripts/test/test-explain.ts':
     '零断言探针 + 真打在线模型：全文只有 console.log，走 ExplainService.generateAndSave 真调 nvidia 模型，凭眼睛看输出',
-  'scripts/test-embed.ts':
+  'scripts/test/test-embed.ts':
     '零断言探针：全文只有 console.log，产出 scripts/output/embed-report.json；配了 key 就真打 embedding API',
-  'scripts/test-split.ts':
+  'scripts/test/test-split.ts':
     '零断言探针 + 需外部入参：process.argv[2] 是待拆解的 md 路径，没有断言，只往 scripts/output 写文件',
 
   // ── 已知红灯（不是设计如此，是待修） ──
-  'scripts/test-elevation.ts': '已知 1 条断言长期失败（L3 高程引擎），修好后再放回来，否则全量回归永远红',
-  'scripts/test-server.ts':
+  'scripts/test/test-elevation.ts': '已知 1 条断言长期失败（L3 高程引擎），修好后再放回来，否则全量回归永远红',
+  'scripts/test/test-server.ts':
     "createApp({ dbPath: ':memory:' })（L10）让 assetsDir 退化成相对路径，FST_STATIC_INVALID_OPTION 直接崩，不是断言失败",
 }
 
 // 默认 180s 是「挂住了」的兜底；实测接近这个量级的单独收紧，免得真挂住时要等 3 分钟。
 const TIMEOUTS = {
-  'scripts/test-visualize.ts': 120, // 实测 46~52s（含真库副本 + 判定调用），留一倍余量
+  'scripts/test/test-visualize.ts': 120, // 实测 46~52s（含真库副本 + 判定调用），留一倍余量
 }
 
-// 自动发现：`scripts/test-*`、`apps/*/test-*`、`apps/*/verify-*.mjs`。
+// 自动发现：`scripts/**/test-*`、`apps/*/test-*`、`apps/*/verify-*.mjs`。
 // 后缀同时认 .ts 和 .mjs——R62 的 test-r62-delete-api.mjs 就是 .mjs，只认 .ts 会继续漏。
 // `scripts/verify-*` 不在其中：它们要真端口 / 真 Chrome，进全量必假红。
-function discover() {
+//
+// 2026-12-07：scripts/ 按目录重构（ingest/optimize/test/figures/ocr/bench…），原来是单层
+// readdir 扫 `scripts/test-*`，重构后一个都扫不到（ROOT 还算错了一级，直接 ENOENT
+// `scripts/scripts`），于是 `pnpm test` 早就跑不起来了。现在递归扫 + 显式跳过产物目录；
+// `verify-*.mjs` 仍不自动发现（保持原语义），免得把「要真端口」的脚本混进来假红。
+const SKIP_DIRS = new Set(['node_modules', 'output', 'shots'])
+function walkTests(dir, rel) {
   const found = []
-  for (const f of readdirSync(join(ROOT, 'scripts'))) {
-    if (/^test-.*\.(ts|mjs)$/.test(f)) found.push(`scripts/${f}`)
+  for (const f of readdirSync(dir)) {
+    if (SKIP_DIRS.has(f)) continue
+    const full = join(dir, f)
+    if (statSync(full).isDirectory()) {
+      found.push(...walkTests(full, `${rel}${f}/`))
+      continue
+    }
+    if (/^test-.*\.(ts|mjs)$/.test(f)) found.push(`${rel}${f}`)
   }
+  return found
+}
+
+function discover() {
+  const found = walkTests(join(ROOT, 'scripts'), 'scripts/')
   for (const app of readdirSync(join(ROOT, 'apps'))) {
     const dir = join(ROOT, 'apps', app)
     if (!statSync(dir).isDirectory()) continue
@@ -101,6 +122,12 @@ if (targets.length === 0) {
 console.log(
   `发现 ${discovered.length} 个套件｜排除 ${excludedCount} 个｜本次实跑 ${targets.length} 个｜单条超时 ${DEFAULT_TIMEOUT_S}s\n`,
 )
+
+// `--list`：只打印清单不执行。重构/改名后先看这一眼，比跑一遍再看汇总快得多。
+if (process.argv.includes('--list')) {
+  for (const f of targets) console.log(`  ${f}`)
+  process.exit(0)
+}
 
 const results = []
 const startedAt = Date.now()

@@ -22,8 +22,8 @@ import puppeteer from 'puppeteer-core'
 import fs from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { SettingsService } from '../packages/core/src/services/settings-service.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { SettingsService } from '../../packages/core/src/services/settings-service.js'
 
 const CHROME = [
   'C:/Program Files/Google/Chrome/Application/chrome.exe',

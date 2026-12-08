@@ -10,8 +10,8 @@ import {
   computeTerritories,
   computeTerritoryHierarchy,
   deepestContainerLevel,
-} from '../packages/graph-engine/src/index.js'
-import type { GraphNode, Point, Territory } from '../packages/graph-engine/src/index.js'
+} from '../../packages/graph-engine/src/index.js'
+import type { GraphNode, Point, Territory } from '../../packages/graph-engine/src/index.js'
 
 let pass = 0
 let fail = 0
@@ -297,7 +297,7 @@ console.log('\n[R3-b4b] 尺寸驱动按块揭示（取代旧 territoryAlphaForLe
 // R3-b4b 定版：某块的子块是否浮现只看**这块自己**的屏幕短边，门槛随深度 +60px。
 {
   const { childRevealProgress, revealThresholdFor, REVEAL_FADE_PX } = await import(
-    '../packages/graph-engine/src/index.js'
+    '../../packages/graph-engine/src/index.js'
   )
 
   // [H7] 门槛随父块层级递增：同样 300px 屏幕短边，层 1 块的子块已全浮现、
@@ -318,7 +318,7 @@ console.log('\n[R3-b4b] 尺寸驱动按块揭示（取代旧 territoryAlphaForLe
   //      块尺寸用现行 terrain 独立斑块模型测：旧 territory 网格模型对小块
   //      有最小尺寸兜底（本例 os 与 cs 同为 190），不反映真实揭示行为。
   {
-    const { computeTerrainHierarchy } = await import('../packages/graph-engine/src/index.js')
+    const { computeTerrainHierarchy } = await import('../../packages/graph-engine/src/index.js')
     const bboxShort = (poly: Point[]): number => {
       let x0 = Infinity
       let y0 = Infinity

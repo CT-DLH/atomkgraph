@@ -8,9 +8,9 @@
 //   4. 扁平化只认「父子名字冗余」，单子节点本身不是理由
 //   5. 指纹变了就不能拿旧提案执行
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { RepairService, stripLeadingHeading } from '../packages/core/src/services/repair-service.js'
-import { ApplyBatchRepository } from '../packages/core/src/repositories/apply-batch-repo.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { RepairService, stripLeadingHeading } from '../../packages/core/src/services/repair-service.js'
+import { ApplyBatchRepository } from '../../packages/core/src/repositories/apply-batch-repo.js'
 import {
   analyzeGraph,
   proposeOptimizations,
@@ -18,7 +18,7 @@ import {
   graphFingerprint,
   indexStale,
   MERGE_SIMILARITY,
-} from '../packages/core/src/ingest/kg-optimizer.js'
+} from '../../packages/core/src/ingest/kg-optimizer.js'
 
 let passed = 0
 function assert(cond: unknown, msg: string): void {

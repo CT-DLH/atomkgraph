@@ -2,10 +2,10 @@
 // 覆盖：is_orphan 落库、orphans() 查询、未归档岛落位、挂接即升级、位置固定原则。
 // 运行：npx tsx scripts/test-orphan.ts
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { TagRepository } from '../packages/core/src/repositories/tag-repo.js'
-import { assignOrphanPosition, type PositionedNode } from '../packages/core/src/layout.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { TagRepository } from '../../packages/core/src/repositories/tag-repo.js'
+import { assignOrphanPosition, type PositionedNode } from '../../packages/core/src/layout.js'
 
 let passed = 0
 function assert(cond: unknown, msg: string): void {

@@ -10,9 +10,9 @@
 
 import { copyFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { normalizeImageLinks } from '../packages/core/src/ingest/knowledge-figures.js'
-import { RepairService, type RewriteProposal } from '../packages/core/src/services/repair-service.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { normalizeImageLinks } from '../../packages/core/src/ingest/knowledge-figures.js'
+import { RepairService, type RewriteProposal } from '../../packages/core/src/services/repair-service.js'
 
 const argv = process.argv.slice(2)
 const apply = argv.includes('--apply')

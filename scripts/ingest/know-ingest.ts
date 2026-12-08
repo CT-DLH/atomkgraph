@@ -1,27 +1,25 @@
 // 统一知识录入 CLI：一份教材/讲义 → 知识点 + 题目（含答案回填）。
 //
 // 用法：
-//   node node_modules/tsx/dist/cli.mjs scripts/know-ingest.ts \
-//     --token <parse缓存hash> --parent kn_xxx --chapter 第1章 [--apply]
+//   npx tsx scripts/ingest/know-ingest.ts --token <hash> --parent kn_xxx --chapter 第1章 [--apply]
+//   npx tsx scripts/ingest/know-ingest.ts --file <pdf>  --parent kn_xxx --chapter 第1章
 //
-//   或直接从文件解析（大文件会重跑 OCR，除了第一次都建议用 --token）：
-//   node node_modules/tsx/dist/cli.mjs scripts/know-ingest.ts \
-//     --file "D:/work/learning/计网/xxx.pdf" --parent kn_xxx --chapter 第1章
-//
-// 默认 **dry-run**：跑抽取、切题、比对，把计划打印全，一个字节不写库。
-// 确认后再加 `--apply`。`--only questions` 可只跑题目侧（不花知识点抽取的 token）。
+// 默认 dry-run。**编排不在这里**：参数解析与打印在这个文件，真正的
+// 解析→视觉→计划→落库→挂题顺序在 core 的 IngestService（HTTP/MCP 共用同一份）。
 
-import { join, dirname } from 'node:path'
-import { createHash } from 'node:crypto'
-import { readFileSync, writeFileSync } from 'node:fs'
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { loadParsed, parseFile, defaultCacheDir } from '../packages/core/src/ingest/parse.js'
-import { ExtractCheckpoint, sourceCheckpointKey } from '../packages/core/src/ingest/extract-checkpoint.js'
-import { upgradeExercisePages } from '../packages/core/src/ingest/upgrade-pages.js'
-import { checkAnswers } from '../packages/core/src/ingest/solve-check.js'
-import { planUnifiedIngest, applyUnifiedPlan, linkIngestedQuestions, incompletePlanReason, type UnifiedPlan } from '../packages/core/src/ingest/unified.js'
-import { resolveModelChain, createRotatingChat } from '../packages/core/src/llm/rotate.js'
-import type { ParsedDocument } from '../packages/core/src/ingest/parse.js'
+import { join } from 'node:path'
+import { writeFileSync } from 'node:fs'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { checkAnswers } from '../../packages/core/src/ingest/solve-check.js'
+import type { UnifiedPlan } from '../../packages/core/src/ingest/unified.js'
+import type { ParsedDocument } from '../../packages/core/src/ingest/parse.js'
+import {
+  IngestService,
+  summarize,
+  type IngestEvent,
+  type PreparedIngest,
+} from '../../packages/core/src/services/ingest-service.js'
+import { resolveModelChain, createRotatingChat } from '../../packages/core/src/llm/rotate.js'
 
 interface Args {
   token?: string
@@ -186,23 +184,6 @@ function parseArgs(argv: string[]): Args {
   }
 }
 
-async function loadDoc(args: Args): Promise<ParsedDocument> {
-  if (args.token) {
-    const doc = await loadParsed(args.token)
-    if (!doc) {
-      console.error(`解析缓存不存在：${args.token}（先用 /api/ingest/parse 或 scripts/ocr-book.ts 生成）`)
-      process.exit(2)
-    }
-    return doc
-  }
-  const file = args.file!
-  const bytes = readFileSync(file)
-  console.log(`解析 ${file}（${(bytes.length / 1024 / 1024).toFixed(1)} MB）…`)
-  const doc = await parseFile(file, { ocr: 'auto' })
-  console.log(`解析完成：${doc.pages.length} 页 / ${doc.markdown.length} 字 / token=${doc.content_hash}`)
-  return doc
-}
-
 /**
  * 书名：文件名去掉扩展名。source_detail 靠它溯源，不能空。
  *
@@ -224,8 +205,9 @@ function sourceNameOf(args: Args, doc: ParsedDocument | null): string {
   return fromPlan || fromFile || '未命名材料'
 }
 
+
 async function main(): Promise<void> {
-  // 脚本不走 server 的 env 加载：不手动 load，LLM key 会是空的（表现为「未配置 LLM」）
+  // 脚本入口负责环境：core 不读 .env、不碰 process.argv
   try {
     process.loadEnvFile(join(process.cwd(), '.env'))
   } catch {
@@ -233,8 +215,12 @@ async function main(): Promise<void> {
   }
   const argv = process.argv.slice(2)
   const args = parseArgs(argv)
+  const sourceName = (doc: ParsedDocument | null): string => sourceNameOf(args, doc)
+
+  // 模型轮换也由入口构造，注入 service —— core 保持零轮换耦合
   const fromPlan = args.fromPlan
-  // 现役模型挂住时自动切下一个，而不是整节作废：列表 = --models > LLM_CHAT_MODELS > 现役 + 备胎
+    ? (JSON.parse(await import('node:fs').then((m) => m.readFileSync(args.fromPlan!, 'utf8'))) as UnifiedPlan)
+    : null
   const modelChain = resolveModelChain(args.models)
   const rotation = fromPlan
     ? null
@@ -246,93 +232,58 @@ async function main(): Promise<void> {
             `  [模型轮换] ${e.kind === 'switch' ? `${e.from} → ${e.to}` : `整条链都失败（${e.from}）`}：${e.reason}`,
           ),
       })
-  if (rotation) console.log(`模型轮换链：${modelChain.join(' → ')}（单次超时 ${Number(process.env.LLM_ROTATE_TIMEOUT_MS ?? 120_000) / 1000}s）`)
-  let doc = fromPlan ? null : await loadDoc({ ...args, parent: args.parent })
-
-  // 习题页先重转录一遍：这份教材的文本层是 RapidOCR，`10^8`→`10°`、`仅ⅠⅡⅢ`→`仅IⅡI`
-  // 这类错**正则修不了**（改字就是猜），只有回到页面图片让视觉模型重抄。
-  // 失败不阻断：提示后继续用原 OCR 结果（排版还能靠 text-clean 救回来）。
-  if (doc && args.vision) {
-    try {
-      const up = await upgradeExercisePages(doc, {
-        filePath: args.file ?? doc.file_path,
-        force: args.visionForce,
-        cacheDir: join(process.cwd(), '.cache', 'vision'),
-        withNative: !argv.includes('--no-vision-native'),
-        ...(args.chapter ? { chapter: args.chapter } : {}),
-        ...(args.visionPages ? { pages: args.visionPages } : {}),
-        ...(args.visionMaxTokens ? { maxTokens: args.visionMaxTokens } : {}),
-        log: (m) => console.log(`  ${m}`),
-      })
-      doc = up.doc
-      if (up.suspicious.length) {
-        console.log(
-          '  ⚠ 这些页视觉转录后字数明显变少，可能漏抄：' +
-            up.suspicious.map((s) => `p${s.page}(${s.before}→${s.after})`).join(', '),
-        )
-      }
-      if (up.figures) {
-        const withFig = up.continuity.filter((c) => c.figures > 0)
-        console.log(`  图/表 ${up.figures} 处（${withFig.map((c) => `p${c.page}×${c.figures}`).join(', ')}）`)
-      }
-      const unsure = up.continuity.filter((c) => c.unsure > 0)
-      if (unsure.length) {
-        console.log(`  · 有存疑符号的页：${unsure.map((c) => `p${c.page}(${c.unsure})`).join(', ')}`)
-      }
-      for (const c of up.continuity.filter((c) => c.notes)) console.log(`  · p${c.page} 备注：${c.notes}`)
-    } catch (e) {
-      console.warn(`  ⚠ 视觉重转录不可用，继续用原 OCR 文本：${(e as Error).message}`)
-    }
+  if (rotation) {
+    console.log(
+      `模型轮换链：${modelChain.join(' → ')}（单次超时 ${Number(process.env.LLM_ROTATE_TIMEOUT_MS ?? 120_000) / 1000}s）`,
+    )
   }
+
   const db = openDatabase(args.dbPath)
   try {
-    const t0 = Date.now()
-    let plan: UnifiedPlan
-    if (fromPlan) {
-      console.log(`读取计划 ${fromPlan}…`)
-      plan = JSON.parse(readFileSync(fromPlan, 'utf8')) as UnifiedPlan
-    } else {
-      console.log(`\n计划中…（${args.only ?? '知识点 + 题目'}）`)
-      // 这个分支里 doc 一定非空（第 179 行 fromPlan 时才是 null），
-      // 但用显式收窄而不是 `doc!`——`!` 会把这个不变量藏起来，改坏时是运行时崩而不是类型报错。
-      if (!doc) throw new Error('内部错误：非 --from-plan 路径缺少解析结果')
-      const checkpoint = args.extractCache
-        ? new ExtractCheckpoint(
-            // 与解析缓存同一个根（仓库根的 .cache，不随 cwd 漂），放同级的 extract/
-            join(dirname(defaultCacheDir()), 'extract'),
-            // 源身份按**源文件位置**算（不按正文内容）：清洗改一处正文也不换文件，
-            // 没动过的节按节内容复用、改动的节才重抽。fallback 到标题/内容哈希，
-            // 保证任何来源都能拿到一个稳定且唯一的文件名。
-            sourceCheckpointKey(doc.file_path || doc.title || doc.content_hash),
-          )
-        : undefined
-      if (checkpoint) console.log(`抽取检查点：${checkpoint.file}`)
-      plan = await planUnifiedIngest(doc, {
-        db,
-        parentId: args.parent,
-        sourceName: sourceNameOf(args, doc),
-        ...(args.chapter ? { chapter: args.chapter } : {}),
-        ...(args.sections ? { sections: args.sections } : {}),
-        ...(args.limit ? { limitSections: args.limit } : {}),
-        maxLevel: args.maxLevel,
-        containerGuides: args.containerGuides,
-        ...(args.reparent ? { reparent: true } : {}),
-        ...(args.shape ? {} : { shape: false }),
-        ...(args.align ? {} : { align: false }),
-        ...(args.semantic ? {} : { semantic: false }),
-        ...(args.reconcile ? {} : { reconcile: false }),
-        ...(args.fullCoverage ? {} : { fullCoverage: false }),
-        skipKnowledge: args.only === 'questions',
-        // 题号只作展示，不参与答案配对；默认走 LLM 切分，--no-sheet-llm 才降级回正则
-        noSheetLlm: args.noSheetLlm,
-        skipQuestions: args.only === 'knowledge',
-        ...(rotation ? { chat: rotation.chat } : {}),
-        ...(checkpoint ? { checkpoint } : {}),
-        onProgress: (m) => console.log(`  ${m}`),
-      })
-      if (checkpoint) console.log(`  ${checkpoint.summary()}`)
-    }
-    const secs = Date.now() - t0
+    const events: IngestEvent[] = []
+    const svc = new IngestService({
+      db,
+      onEvent: (e) => {
+        events.push(e)
+        // 视觉/计划的细粒度进度沿用旧版前缀；编排事件也从这里出来
+        if (e.phase === 'vision' || e.phase === 'plan' || e.phase === 'load') {
+          console.log(`  ${e.message}`)
+        }
+      },
+    })
+
+    const source = fromPlan
+      ? ({ kind: 'plan', plan: fromPlan } as const)
+      : args.token
+        ? ({ kind: 'token', token: args.token, file: args.file } as const)
+        : ({ kind: 'file', file: args.file! } as const)
+
+    const prepared = await svc.prepare({
+      source,
+      parentId: args.parent,
+      sourceName: sourceName(null),
+      ...(args.chapter ? { chapter: args.chapter } : {}),
+      ...(args.sections ? { sections: args.sections } : {}),
+      ...(args.limit ? { limitSections: args.limit } : {}),
+      maxLevel: args.maxLevel,
+      containerGuides: args.containerGuides,
+      shape: args.shape,
+      align: args.align,
+      semantic: args.semantic,
+      reconcile: args.reconcile,
+      fullCoverage: args.fullCoverage,
+      reparent: args.reparent,
+      skipKnowledge: args.only === 'questions',
+      skipQuestions: args.only === 'knowledge',
+      noSheetLlm: args.noSheetLlm,
+      vision: args.vision,
+      visionForce: args.visionForce,
+      ...(args.visionPages ? { visionPages: args.visionPages } : {}),
+      ...(args.visionMaxTokens ? { visionMaxTokens: args.visionMaxTokens } : {}),
+      checkpointDir: args.extractCache ? undefined : null,
+      ...(rotation ? { chat: rotation.chat } : {}),
+    })
+
     if (rotation) {
       const s = rotation.stats()
       const per = Object.entries(s.byModel)
@@ -344,14 +295,13 @@ async function main(): Promise<void> {
       )
     }
     if (args.savePlan) {
-      writeFileSync(args.savePlan, JSON.stringify(plan, null, 1), 'utf8')
+      writeFileSync(args.savePlan, JSON.stringify(prepared.plan, null, 1), 'utf8')
       console.log(`\n计划已保存：${args.savePlan}（审阅后加 --from-plan 落库）`)
     }
 
-    console.log(`\n范围：内容 ${plan.counts.content} 节 / 习题 ${plan.counts.exercise} / 答案 ${plan.counts.answer} / 小结 ${plan.counts.summary}`)
-    console.log(`知识点：${plan.stats.knowledge_sections} 节抽出 ${plan.stats.knowledge_nodes} 个节点；题目：${plan.stats.questions} 道`)
-    // 复用节数单独说一句：它是「重跑只花失败那几节」的直接证据，
-    // 混在总节数里看不出省了多少。
+    for (const line of summarize(prepared)) console.log(line)
+
+    const plan = prepared.plan
     const reuse = (plan.stats.cached_sections ?? 0) + (plan.stats.cached_guides ?? 0)
     if (reuse > 0) {
       console.log(
@@ -359,13 +309,6 @@ async function main(): Promise<void> {
           `（省下 ${reuse} 次模型调用）`,
       )
     }
-    const alignBit = plan.stats.aligned ? `；标题对齐 ${plan.stats.aligned} 个` : ''
-    const semBit = plan.stats.semantic_matched ? `；语义对回 ${plan.stats.semantic_matched} 个` : ''
-    console.log(`答案缺失 ${plan.stats.answers_missing}；待复核 ${plan.stats.needs_review}${alignBit}${semBit}；` +
-      `知识点计划 ${plan.knowledge.counts.create} 新建 / ${plan.knowledge.counts.update} 更新 / ` +
-      `${plan.knowledge.counts.unchanged} 不变 / ${plan.knowledge.counts.conflict} 冲突` +
-      `${plan.knowledge.cross_level ? `（含跨层认领 ${plan.knowledge.cross_level}）` : ''}；用时 ${(secs / 1000).toFixed(1)}s`)
-    // 老计划（本字段加入之前存的 JSON）没有 failed_sections，不能直接取 .length
     const failedSections = plan.failed_sections ?? []
     if (failedSections.length) {
       console.log(`\n⚠ 有 ${failedSections.length} 节没抽出知识点（这几节的结构会保持库里原样）：`)
@@ -384,7 +327,6 @@ async function main(): Promise<void> {
       console.log(`\n-- 知识点 ${action} (${list.length}) --`)
       for (const it of list.slice(0, 15)) {
         console.log(`  ${it.path}  [新 ${it.new_chars} / 旧 ${it.old_chars}]  ${it.reason}`)
-        // 正文覆盖会连带改名，单独列一行：标题变更比正文变更更需要人工过目
         if (it.old_title) console.log(`      ↳ 标题：「${it.old_title}」→「${it.rename_to}」`)
       }
       if (list.length > 15) console.log(`  …还有 ${list.length - 15} 条`)
@@ -394,11 +336,13 @@ async function main(): Promise<void> {
       console.log('\n-- 习题节 --')
       for (const s of plan.sheets) {
         const via = s.via === 'llm' ? 'LLM切分' : s.via === 'regex' ? '正则切分(降级)' : ''
-        console.log(`  ${s.path}：${s.questions} 题，配对答案 ${s.matched}` +
-          `${via ? `，${via}` : ''}` +
-          `${s.missing.length ? `，缺答案 [${s.missing.join(',')}]` : ''}` +
-          `${s.extra.length ? `，多余答案 [${s.extra.join(',')}]` : ''}` +
-          `${s.warnings.length ? ` ⚠ ${s.warnings.join(' | ')}` : ''}`)
+        console.log(
+          `  ${s.path}：${s.questions} 题，配对答案 ${s.matched}` +
+            `${via ? `，${via}` : ''}` +
+            `${s.missing.length ? `，缺答案 [${s.missing.join(',')}]` : ''}` +
+            `${s.extra.length ? `，多余答案 [${s.extra.join(',')}]` : ''}` +
+            `${s.warnings.length ? ` ⚠ ${s.warnings.join(' | ')}` : ''}`,
+        )
       }
     }
 
@@ -406,7 +350,9 @@ async function main(): Promise<void> {
       console.log('\n-- 题目样例（前 5 道）--')
       for (const qa of plan.questions.slice(0, 5)) {
         const q = qa.question
-        console.log(`  [${q.no} ${q.type}${q.issues.length ? ` ⚠${q.issues.join(',')}` : ''}] ${q.content.replace(/\n/g, ' ').slice(0, 60)}`)
+        console.log(
+          `  [${q.no} ${q.type}${q.issues.length ? ` ⚠${q.issues.join(',')}` : ''}] ${q.content.replace(/\n/g, ' ').slice(0, 60)}`,
+        )
         console.log(`      兜底节点 ${qa.attach_path}；选项 ${q.options.length}；答案「${q.answer.slice(0, 24)}」`)
       }
       const byType: Record<string, number> = {}
@@ -414,8 +360,7 @@ async function main(): Promise<void> {
       console.log(`  题型分布：${Object.entries(byType).map(([k, v]) => `${k}=${v}`).join(' ')}`)
     }
 
-    // 模型独立解一遍：**不给它官方答案**（给了就会附和），解完再在本地比对。
-    // 不一致不代表题目错——可能是教材错、模型错、或者我们转录错，一律交人工看。
+    // 模型独立解题是 CLI 专属的审阅辅助，不进 service
     if (args.check && plan.questions.length) {
       console.log('\n-- 模型解题 vs 官方答案 --')
       const inputs = plan.questions.map((qa, i) => ({
@@ -450,8 +395,6 @@ async function main(): Promise<void> {
 
     if (plan.warnings.length) {
       console.log('\n-- 警告 --')
-      // 降级/失败类警告必须排在前面：全章 33 条警告里「语义查重已跳过」原本排在第 30 条，
-      // 截前 20 条会让「增强层静默失效」完全看不见，还以为计划是完整的。
       const key = (w: string): number =>
         /跳过|降级|失败|超时|embedding|语义|全部没通过|LLM_BAD_JSON/.test(w) ? 1 : 0
       const sorted = [...plan.warnings].sort((a, b) => key(b) - key(a))
@@ -464,96 +407,48 @@ async function main(): Promise<void> {
       return
     }
 
-    const incomplete = incompletePlanReason(plan)
-    if (incomplete && !args.allowPartial) {
-      console.error(`\n${incomplete}`)
-      process.exitCode = 1
-      return
-    }
-    if (incomplete) console.warn(`\n⚠ ${incomplete.split('\n')[0]}（已用 --allow-partial 放行）`)
-
-    if (plan.stats.questions === 0 && plan.stats.knowledge_nodes === 0) {
-      console.error('\n计划是空的，不落库。（抽取全部失败？看上面的警告）')
-      process.exitCode = 1
-      return
-    }
-
-    /**
-     * 材料级身份（用于题目查重 + 卷的 identity_key）。
-     *
-     * 三条输入路径必须都能给出一个**稳定**的值，否则「同一份材料导两次」会建两张卷、
-     * 题也会翻倍。历史坑：这里原先只认 `--token` 和文档，**`--from-plan` 两条都没有**，
-     * 于是 sourceHash=undefined → `applyUnifiedPlan` 里 `identityKey` 传不下去
-     * （见 unified.ts 的 `...(opts.sourceHash ? {identityKey} : {})`）→ 卷根本建不起来。
-     * 而 `--from-plan` 正是 `--save-plan` 推荐的「审阅后落库」用法。
-     *
-     * `--from-plan` 下改用**计划本体**的 hash：同一份 JSON 再导一次 hash 相同，
-     * 卷复用、题被指纹查重跳过——与直接解析文件的效果一致。
-     */
-    const sourceHash =
-      args.token ??
-      (doc ? createHash('sha256').update(doc.markdown).digest('hex') : undefined) ??
-      (fromPlan ? createHash('sha256').update(JSON.stringify(plan)).digest('hex') : undefined)
-    const r = applyUnifiedPlan(db, plan, {
-      ...(sourceHash ? { sourceHash } : {}),
-      // R61：建卷。题按 `paper_part`（原文题头）分组，`paper_order` 由落库层顺序生成。
-      // 没给 --no-paper 时才建：临时试跑不该在库里留一张卷。
+    const r = await svc.commit(prepared, {
+      allowPartial: args.allowPartial,
+      link: args.link,
       ...(args.noPaper
-        ? {}
+        ? { paper: false as const }
         : {
             paper: {
-              title: sourceNameOf(args, doc),
-              // 试卷 → exam；只跑知识点（`--only knowledge`）时不该冒出卷
+              title: sourceName(prepared.doc),
               kind: (args.only === 'knowledge' ? 'collection' : 'exam') as 'exam' | 'collection',
-              sourceFile: args.file ?? doc?.file_path ?? '',
+              sourceFile: args.file ?? prepared.doc?.file_path ?? '',
               confirmed: true,
             },
           }),
     })
-    console.log(`\n已落库：知识点 created=${r.knowledge.created} updated=${r.knowledge.updated}；` +
-      `题目 created=${r.questions.created} skipped=${r.questions.skipped}`)
-    console.log(`  批次号 ${r.questions.batch_id}`)
-    if (r.paper.paper_id) {
-      console.log(`  卷 ${r.paper.paper_id}「${sourceNameOf(args, doc)}」：${r.paper.attached} 题归入卷内`)
+    console.log(`\n已落库：知识点 created=${r.apply.knowledge.created} updated=${r.apply.knowledge.updated}；` +
+      `题目 created=${r.apply.questions.created} skipped=${r.apply.questions.skipped}`)
+    console.log(`  批次号 ${r.apply.questions.batch_id}`)
+    if (r.apply.paper.paper_id) {
+      console.log(`  卷 ${r.apply.paper.paper_id}「${sourceName(prepared.doc)}」：${r.apply.paper.attached} 题归入卷内`)
     } else {
       console.log('  （未建卷：题进散题池）')
     }
-    for (const w of r.paper.warnings) console.log(`  ⚠ ${w}`)
-    if (r.knowledge.mismatch.length) {
+    for (const w of r.apply.paper.warnings) console.log(`  ⚠ ${w}`)
+    if (r.apply.knowledge.mismatch.length) {
       console.log('⚠️ 知识点预检与实际不符：')
-      for (const m of r.knowledge.mismatch) console.log('  ', m)
+      for (const m of r.apply.knowledge.mismatch) console.log('  ', m)
     }
-    // 逐条容错的代价：失败的节点不会出现在库里，必须点名。
-    // 退出码置 1——「报告说落库成功、其实少了一棵子树」比整批失败更难发现。
-    if (r.knowledge.failed.length) {
+    if (r.apply.knowledge.failed.length) {
       console.log(
-        `\n⚠️ 有 ${r.knowledge.failed.length} 个节点没写进去（其余已落库；失败的节点连同子树被跳过）：`,
+        `\n⚠️ 有 ${r.apply.knowledge.failed.length} 个节点没写进去（其余已落库；失败的节点连同子树被跳过）：`,
       )
-      for (const f of r.knowledge.failed.slice(0, 10)) console.log(`  · ${f.path}：${f.error}`)
-      if (r.knowledge.failed.length > 10) console.log(`  …还有 ${r.knowledge.failed.length - 10} 条`)
+      for (const f of r.apply.knowledge.failed.slice(0, 10)) console.log(`  · ${f.path}：${f.error}`)
+      if (r.apply.knowledge.failed.length > 10) console.log(`  …还有 ${r.apply.knowledge.failed.length - 10} 条`)
       process.exitCode = 1
     }
-
-    // 挂载阶段：题目入库时**不建边**，归属在这里由模型判（R40）。
-    // 落库和挂载拆成两步是因为挂载要花模型调用，`--no-link` 可以只入库、稍后统一挂。
-    if (args.link && r.questions.pending_link.length > 0) {
-      console.log(`\n挂载中…（${r.questions.pending_link.length} 道题，候选树 = 本次章节子树）`)
-      const t1 = Date.now()
-      const lk = await linkIngestedQuestions(db, plan, r)
-      const secs1 = ((Date.now() - t1) / 1000).toFixed(1)
+    if (r.link && r.link.judge_failed > 0) {
       console.log(
-        `挂载完成：挂上 ${lk.linked} 题 / ${lk.links} 条边；` +
-          `退回节级兜底 ${lk.fallback} 题；树 ${lk.nodes} 节点；模型 ${lk.llm_calls} 次；用时 ${secs1}s`,
+        `⚠️ ${r.link.judge_failed} 批模型调用失败——这些题只挂了节级兜底边；` +
+          '稍后用 scripts/ingest/question-link.ts --scope <章节> --overwrite --apply 重挂，只重写 AI 边',
       )
-      if (lk.judge_failed > 0) {
-        console.log(
-          `⚠️ ${lk.judge_failed} 批模型调用失败——这些题只挂了节级兜底边；` +
-            `稍后用 scripts/question-link.ts --scope <章节> --overwrite --apply 重挂，只重写 AI 边`,
-        )
-      }
-    } else if (!args.link && r.questions.pending_link.length > 0) {
-      console.log(`\n（--no-link：${r.questions.pending_link.length} 道题未挂载，稍后可跑 scripts/question-link.ts）`)
     }
+    void events
   } finally {
     closeDatabase()
   }

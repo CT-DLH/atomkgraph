@@ -10,13 +10,13 @@
 import { readFile } from 'node:fs/promises'
 import { basename, extname } from 'node:path'
 
-import { chatDetailed, type ChatMessage } from '../packages/core/src/llm/client.js'
+import { chatDetailed, type ChatMessage } from '../../packages/core/src/llm/client.js'
 import {
   DEFAULT_VISION_MAX_TOKENS,
   DEFAULT_VISION_TIMEOUT_MS,
   TRANSCRIBE_PROMPT,
   parseTranscript,
-} from '../packages/core/src/ingest/vision-ocr.js'
+} from '../../packages/core/src/ingest/vision-ocr.js'
 
 // 提示词只有一份，和线上链路共用（复制一份必然漂移）
 

@@ -10,8 +10,8 @@ import {
   elevationColor,
   fieldSlope,
   cityTexture,
-} from '../packages/graph-engine/src/index.js'
-import type { Point } from '../packages/graph-engine/src/index.js'
+} from '../../packages/graph-engine/src/index.js'
+import type { Point } from '../../packages/graph-engine/src/index.js'
 
 let pass = 0
 let fail = 0

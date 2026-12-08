@@ -1,7 +1,7 @@
 // HTTP 接口层冒烟测试：用 app.inject 免端口验证全链路（路由 → 服务 → 数据）
 // 运行：npx tsx scripts/test-server.ts
 
-import { createApp } from '../apps/server/src/app.js'
+import { createApp } from '../../apps/server/src/app.js'
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`断言失败: ${msg}`)

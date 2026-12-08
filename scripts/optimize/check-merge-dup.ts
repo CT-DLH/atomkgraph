@@ -9,9 +9,9 @@
 // 第 3 章 v4 的验收就是靠它把「时隙 ALOHA / CSMA/CD / 以太网MAC退避」三条抓出来的（见 docs/15 §34.6）。
 
 import { readFileSync } from 'node:fs'
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { mergeKey, type MergePlan } from '../packages/core/src/ingest/knowledge-merge.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { mergeKey, type MergePlan } from '../../packages/core/src/ingest/knowledge-merge.js'
 
 const args = process.argv.slice(2)
 const planPath = args.find((a) => !a.startsWith('--'))

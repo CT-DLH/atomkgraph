@@ -13,14 +13,14 @@
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { openDatabase, type DB } from '../packages/core/src/db/connection.js'
-import { DraftRepository } from '../packages/core/src/repositories/draft-repo.js'
-import { DraftNodeRepository } from '../packages/core/src/repositories/draft-node-repo.js'
-import { ApplyBatchRepository } from '../packages/core/src/repositories/apply-batch-repo.js'
-import { DraftLocateService, type LocateHit } from '../packages/core/src/services/draft-locate-service.js'
-import { SearchService, type StaleReport } from '../packages/core/src/services/search-service.js'
-import { SettingsService } from '../packages/core/src/services/settings-service.js'
-import { createEmbedder } from '../packages/core/src/llm/embedding-provider.js'
+import { openDatabase, type DB } from '../../packages/core/src/db/connection.js'
+import { DraftRepository } from '../../packages/core/src/repositories/draft-repo.js'
+import { DraftNodeRepository } from '../../packages/core/src/repositories/draft-node-repo.js'
+import { ApplyBatchRepository } from '../../packages/core/src/repositories/apply-batch-repo.js'
+import { DraftLocateService, type LocateHit } from '../../packages/core/src/services/draft-locate-service.js'
+import { SearchService, type StaleReport } from '../../packages/core/src/services/search-service.js'
+import { SettingsService } from '../../packages/core/src/services/settings-service.js'
+import { createEmbedder } from '../../packages/core/src/llm/embedding-provider.js'
 
 const argv = process.argv.slice(2)
 const cmd = argv[0] ?? ''

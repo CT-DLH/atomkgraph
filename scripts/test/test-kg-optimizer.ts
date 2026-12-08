@@ -1,8 +1,8 @@
 // 存量优化检测的纯逻辑测试：重名分组 / 扁平化 / 过深链。
 // 运行：npx tsx scripts/test-kg-optimizer.ts
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { analyzeGraph, MERGE_SIMILARITY, CONTAINER_EMPTY_CHARS, DEEP_CHAIN_MIN } from '../packages/core/src/ingest/kg-optimizer.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { analyzeGraph, MERGE_SIMILARITY, CONTAINER_EMPTY_CHARS, DEEP_CHAIN_MIN } from '../../packages/core/src/ingest/kg-optimizer.js'
 
 let passed = 0
 function assert(cond: unknown, msg: string): void {

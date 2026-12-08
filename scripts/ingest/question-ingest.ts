@@ -12,19 +12,19 @@
 
 import { join } from 'node:path'
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { parseFile, ParseError } from '../packages/core/src/ingest/parse.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { parseFile, ParseError } from '../../packages/core/src/ingest/parse.js'
 import {
   recommendRoute,
   shouldEscalateOnEmpty,
   shouldEscalateToVision,
   type LayerDiag,
   type RouteDecision,
-} from '../packages/core/src/ingest/text-layer-quality.js'
-import { segmentDocument, type SegmentMode } from '../packages/core/src/ingest/segment.js'
-import { extractQuestions, type ExtractResult } from '../packages/core/src/ingest/extract.js'
-import { LLMError } from '../packages/core/src/llm/client.js'
-import { commitQuestions, priorImports } from '../packages/core/src/ingest/commit.js'
+} from '../../packages/core/src/ingest/text-layer-quality.js'
+import { segmentDocument, type SegmentMode } from '../../packages/core/src/ingest/segment.js'
+import { extractQuestions, type ExtractResult } from '../../packages/core/src/ingest/extract.js'
+import { LLMError } from '../../packages/core/src/llm/client.js'
+import { commitQuestions, priorImports } from '../../packages/core/src/ingest/commit.js'
 
 interface Args {
   file: string

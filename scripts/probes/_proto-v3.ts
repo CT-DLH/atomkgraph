@@ -11,8 +11,8 @@
 //        × （1 − 距离衰减）
 
 import { readFileSync, writeFileSync } from 'node:fs'
-import { Simplex, fbm } from '../packages/graph-engine/src/terrain.js'
-import { computeTreeLayout } from '../packages/graph-engine/src/index.js'
+import { Simplex, fbm } from '../../packages/graph-engine/src/terrain.js'
+import { computeTreeLayout } from '../../packages/graph-engine/src/index.js'
 
 // ---------------------------------------------------- 知识点坐标
 const raw = JSON.parse(readFileSync('./scripts/_kns.json', 'utf8')) as Array<{

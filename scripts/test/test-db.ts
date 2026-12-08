@@ -1,9 +1,9 @@
 // 数据层冒烟测试：验证 schema 建表、Repository 增删改查、软删除与 edit_count。
 // 运行：npx tsx scripts/test-db.ts
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { SCHEMA_VERSION } from '../packages/core/src/db/schema.js'
-import { KnowledgeRepository } from '../packages/core/src/repositories/knowledge-repo.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { SCHEMA_VERSION } from '../../packages/core/src/db/schema.js'
+import { KnowledgeRepository } from '../../packages/core/src/repositories/knowledge-repo.js'
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`断言失败: ${msg}`)

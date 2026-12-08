@@ -25,7 +25,7 @@
 import { copyFileSync, existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { createApp } from '../apps/server/src/app.js'
+import { createApp } from '../../apps/server/src/app.js'
 
 let pass = 0
 let fail = 0

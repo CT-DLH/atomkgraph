@@ -12,11 +12,11 @@
 //   · 冲突不覆盖（两边各有独有内容 → 交人工）；
 //   · 不静默跳过失败节（每节失败都列出来）。
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { loadParsed } from '../packages/core/src/ingest/parse.js'
-import { buildOutline, flattenOutline, selectChapters, type FlatSection } from '../packages/core/src/ingest/outline.js'
-import { extractOutlineKnowledge } from '../packages/core/src/ingest/extract-knowledge.js'
-import { KnowledgeMerger, buildKnowledgeTree } from '../packages/core/src/ingest/knowledge-merge.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { loadParsed } from '../../packages/core/src/ingest/parse.js'
+import { buildOutline, flattenOutline, selectChapters, type FlatSection } from '../../packages/core/src/ingest/outline.js'
+import { extractOutlineKnowledge } from '../../packages/core/src/ingest/extract-knowledge.js'
+import { KnowledgeMerger, buildKnowledgeTree } from '../../packages/core/src/ingest/knowledge-merge.js'
 import { join } from 'node:path'
 
 interface Args {

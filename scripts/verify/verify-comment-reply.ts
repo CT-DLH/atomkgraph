@@ -2,11 +2,11 @@
 // 用 mock critic / mock replier，不调真 LLM（快、可重复、不烧配额）。
 //
 // 跑法：node node_modules/tsx/dist/cli.mjs scripts/verify-comment-reply.ts
-import { openDatabase, closeDatabase, type DB } from '../packages/core/src/db/connection.js'
-import { CommentService, type CriticFn } from '../packages/core/src/services/comment-service.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
-import { CommentRepository } from '../packages/core/src/repositories/comment-repo.js'
-import { KnowledgeRepository } from '../packages/core/src/repositories/knowledge-repo.js'
+import { openDatabase, closeDatabase, type DB } from '../../packages/core/src/db/connection.js'
+import { CommentService, type CriticFn } from '../../packages/core/src/services/comment-service.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
+import { CommentRepository } from '../../packages/core/src/repositories/comment-repo.js'
+import { KnowledgeRepository } from '../../packages/core/src/repositories/knowledge-repo.js'
 import type { Comment } from '@atomkgraph/shared'
 
 let pass = 0

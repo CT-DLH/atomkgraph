@@ -8,7 +8,7 @@ import {
   KnowledgeService,
   ReviewService,
   ReviewHistoryRepository,
-} from '../packages/core/src/index.js'
+} from '../../packages/core/src/index.js'
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`断言失败: ${msg}`)

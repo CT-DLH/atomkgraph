@@ -1,7 +1,7 @@
 // 综合掌握度纯函数测试（Phase 2B）
 // 运行：npx tsx scripts/test-mastery.ts
 
-import { weightedAccuracy, effortFactor, compositeMastery } from '../packages/core/src/index.js'
+import { weightedAccuracy, effortFactor, compositeMastery } from '../../packages/core/src/index.js'
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`断言失败: ${msg}`)

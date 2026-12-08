@@ -6,8 +6,8 @@
 // 也列出来（每章小结、两种模型各自的应用层这类合法同名）。
 
 import { join } from 'node:path'
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { scanDoctor, type DoctorNode, type DuplicateGroup } from '../packages/core/src/ingest/kg-doctor.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { scanDoctor, type DoctorNode, type DuplicateGroup } from '../../packages/core/src/ingest/kg-doctor.js'
 
 const argv = process.argv.slice(2)
 function flag(name: string): boolean {

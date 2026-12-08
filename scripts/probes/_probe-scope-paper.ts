@@ -3,8 +3,8 @@
 import { copyFileSync, existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { QuestionQueryService } from '../packages/core/src/services/question-query-service.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { QuestionQueryService } from '../../packages/core/src/services/question-query-service.js'
 
 const src = join(process.cwd(), 'apps/server/data/atomkgraph.db')
 const dst = join(tmpdir(), `akg-scopepaper-${Date.now()}.db`)

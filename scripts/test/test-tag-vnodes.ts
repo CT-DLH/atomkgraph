@@ -1,7 +1,7 @@
 // 标签虚拟节点合成单测
-import { buildGraphWithTags } from '../packages/graph-engine/src/build-with-tags.js'
-import type { GraphData } from '../packages/graph-engine/src/types.js'
-import type { Knowledge, Tag } from '../packages/shared/src/types.js'
+import { buildGraphWithTags } from '../../packages/graph-engine/src/build-with-tags.js'
+import type { GraphData } from '../../packages/graph-engine/src/types.js'
+import type { Knowledge, Tag } from '../../packages/shared/src/types.js'
 
 let pass = 0, fail = 0
 function assert(c: boolean, m: string) {

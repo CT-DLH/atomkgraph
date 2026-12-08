@@ -12,14 +12,14 @@
 // HTTP / MCP 传输层（含 content_file、batch minimal、路由转发）由
 // apps/mcp/verify-r26-api.mjs 覆盖；浏览器侧不涉及（本轮无 UI 改动）。
 
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import type { DB } from '../packages/core/src/db/connection.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
 import {
   KnowledgeService,
   KnowledgeRepository,
   QuestionRepository,
   RelationRepository,
-} from '../packages/core/src/index.js'
+} from '../../packages/core/src/index.js'
 
 let pass = 0
 let failed = 0

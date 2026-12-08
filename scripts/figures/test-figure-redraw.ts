@@ -16,7 +16,7 @@ import {
   sceneCanvas,
   sceneTexts,
   textOverlaps,
-} from '../packages/core/src/ingest/figure-scene.js'
+} from '../../packages/core/src/ingest/figure-scene.js'
 
 let pass = 0
 let fail = 0

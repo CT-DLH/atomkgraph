@@ -17,8 +17,8 @@ import {
   questionNoFromAnchor,
   repairExtractedFigures,
   type FigureRegion,
-} from '../packages/core/src/ingest/figures.js'
-import type { LayoutQuestion } from '../packages/core/src/ingest/layout.js'
+} from '../../packages/core/src/ingest/figures.js'
+import type { LayoutQuestion } from '../../packages/core/src/ingest/layout.js'
 
 function assert(cond: unknown, msg: string): void {
   if (cond) return

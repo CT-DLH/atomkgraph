@@ -17,7 +17,7 @@ import {
   KnowledgeWriteError,
   normalizeKnowledgeType,
   KNOWLEDGE_TYPES,
-} from '../packages/core/src/index.js'
+} from '../../packages/core/src/index.js'
 
 let pass = 0
 let failed = 0

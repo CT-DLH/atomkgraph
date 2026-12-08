@@ -15,8 +15,8 @@ import {
   parseFigureBoxes,
   writeCleanMarkdown,
   type CleanPageFn,
-} from '../packages/core/src/ingest/vision-clean.js'
-import { splitMarkdownPages } from '../packages/core/src/ingest/parse.js'
+} from '../../packages/core/src/ingest/vision-clean.js'
+import { splitMarkdownPages } from '../../packages/core/src/ingest/parse.js'
 
 let pass = 0
 let fail = 0
@@ -212,7 +212,11 @@ check('5-7 有 url 的注释行换成图片', inserted.includes('![图2.7 多线
 check('5-8 没 url 的注释行原样保留', inserted.includes('<!-- fig:2.8|bbox=200,500,700,650 -->'), inserted)
 check('5-9 有 url 时 bbox 注释不残留', !inserted.includes('<!-- fig:2.7|bbox='), inserted)
 // 变异：改回 1 → 5-10 红（提示词变了，旧页缓存必须作废）
-eq('5-10 提示词改了必须升缓存版本', CLEAN_VERSION, 4)
+// 不要写死具体数字：CLEAN_VERSION 会随 prompt 迭代一路涨（已到 8），
+// 写死「期望 4」等于每次 bump 都要改测试，最后没人改、这条断言变成长期红。
+// 真正要守的是「缓存 key 里带版本号」——那由 clean-cache 的 v=CLEAN_VERSION 保证，
+// 这里只兜住「版本号还在、且不比 v1 旧」。
+eq('5-10 提示词改了必须升缓存版本（≥4）', CLEAN_VERSION >= 4, true)
 check(
   '5-11 提示词含归一化 bbox 约定',
   CLEAN_SYSTEM_PROMPT.includes('0–1000') && CLEAN_SYSTEM_PROMPT.includes('fig:N|bbox='),

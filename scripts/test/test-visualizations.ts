@@ -8,19 +8,19 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { SCHEMA_VERSION } from '../packages/core/src/db/schema.js'
-import type { DB } from '../packages/core/src/db/connection.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { SCHEMA_VERSION } from '../../packages/core/src/db/schema.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
 import {
   KnowledgeService,
   KnowledgeWriteError,
   ExportService,
-} from '../packages/core/src/index.js'
+} from '../../packages/core/src/index.js'
 import {
   normalizeVisualizations,
   MAX_VISUALIZATIONS,
   MAX_VISUAL_HTML_BYTES,
-} from '../packages/shared/src/index.js'
+} from '../../packages/shared/src/index.js'
 
 let pass = 0
 let failed = 0

@@ -13,12 +13,12 @@
 // 通用：--db <path>（默认 apps/server/data/atomkgraph.db）
 
 import { join } from 'node:path'
-import { openDatabase, type DB } from '../packages/core/src/db/connection.js'
-import { RepairService, type RepairProposal, type RepairPlanItem } from '../packages/core/src/services/repair-service.js'
-import { scanDoctor } from '../packages/core/src/ingest/kg-doctor.js'
-import { loadConfig, chatDetailed } from '../packages/core/src/llm/client.js'
-import { repairJsonText } from '../packages/core/src/llm/json-repair.js'
-import type { ChatFn } from '../packages/core/src/ingest/extract.js'
+import { openDatabase, type DB } from '../../packages/core/src/db/connection.js'
+import { RepairService, type RepairProposal, type RepairPlanItem } from '../../packages/core/src/services/repair-service.js'
+import { scanDoctor } from '../../packages/core/src/ingest/kg-doctor.js'
+import { loadConfig, chatDetailed } from '../../packages/core/src/llm/client.js'
+import { repairJsonText } from '../../packages/core/src/llm/json-repair.js'
+import type { ChatFn } from '../../packages/core/src/ingest/extract.js'
 
 const argv = process.argv.slice(2)
 function flag(name: string): boolean {
@@ -65,9 +65,9 @@ function usage(msg?: string): never {
 async function syncIndex(db: DB, ids: string[]): Promise<void> {
   if (ids.length === 0) return
   try {
-    const { SearchService } = await import('../packages/core/src/services/search-service.js')
-    const { createEmbedder } = await import('../packages/core/src/llm/embedding-provider.js')
-    const { SettingsService } = await import('../packages/core/src/services/settings-service.js')
+    const { SearchService } = await import('../../packages/core/src/services/search-service.js')
+    const { createEmbedder } = await import('../../packages/core/src/llm/embedding-provider.js')
+    const { SettingsService } = await import('../../packages/core/src/services/settings-service.js')
     const settings = new SettingsService(db)
     const s = settings.get().embedding
     const embedder = createEmbedder(s, settings.resolveApiKey(s))
@@ -175,6 +175,13 @@ async function suggestTitles(db: DB, pendings: RenamePlanItem[]): Promise<Map<st
 async function main(): Promise<void> {
   const cmd = argv[0]
   if (!cmd || cmd === 'help' || cmd === '--help') usage()
+  // 起名 / 语义修复要调模型和向量，配置来自 `.env`；CLI 是新进程，不主动读一遍
+  // 就永远判「未配置」，于是所有带模型的子命令在命令行下都是废的。
+  try {
+    process.loadEnvFile(join(process.cwd(), '.env'))
+  } catch {
+    // 没有 .env 就按现有环境变量跑
+  }
   const db = openDatabase(dbPath)
   const svc = new RepairService(db)
 

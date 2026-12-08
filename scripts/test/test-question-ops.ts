@@ -8,17 +8,17 @@
 // 纯内存 DB，不依赖 LLM / 向量索引 / HTTP。
 // 运行：npx tsx scripts/test-question-ops.ts
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { SCHEMA_VERSION } from '../packages/core/src/db/schema.js'
-import { QuestionAttemptRepository, QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { QuizService } from '../packages/core/src/services/quiz-service.js'
-import { QuestionService, createLlmSummaryFn } from '../packages/core/src/services/question-service.js'
-import { ExportService, type ExportBundle } from '../packages/core/src/services/export-service.js'
-import { cleanSummary, MAX_SUMMARY_CHARS } from '../packages/core/src/llm/question-summary-prompt.js'
-import { summarizeStem } from '../apps/web/src/lib/stem.js'
-import type { DB } from '../packages/core/src/db/connection.js'
-import type { Question } from '../packages/shared/src/types.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { SCHEMA_VERSION } from '../../packages/core/src/db/schema.js'
+import { QuestionAttemptRepository, QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { QuizService } from '../../packages/core/src/services/quiz-service.js'
+import { QuestionService, createLlmSummaryFn } from '../../packages/core/src/services/question-service.js'
+import { ExportService, type ExportBundle } from '../../packages/core/src/services/export-service.js'
+import { cleanSummary, MAX_SUMMARY_CHARS } from '../../packages/core/src/llm/question-summary-prompt.js'
+import { summarizeStem } from '../../apps/web/src/lib/stem.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
+import type { Question } from '../../packages/shared/src/types.js'
 
 let pass = 0
 let failed = 0

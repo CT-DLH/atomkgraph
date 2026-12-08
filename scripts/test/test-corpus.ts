@@ -20,7 +20,7 @@ import {
   sourceKindOf,
   type CorpusFile,
   type CorpusPlan,
-} from '../packages/core/src/ingest/corpus.js'
+} from '../../packages/core/src/ingest/corpus.js'
 
 function assert(cond: unknown, msg: string): void {
   if (cond) return

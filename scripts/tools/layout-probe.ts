@@ -12,14 +12,14 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { parseFile } from '../packages/core/src/ingest/parse.js'
-import { segmentDocument } from '../packages/core/src/ingest/segment.js'
+import { parseFile } from '../../packages/core/src/ingest/parse.js'
+import { segmentDocument } from '../../packages/core/src/ingest/segment.js'
 import {
   assembleQuestions,
   layoutDocument,
   layoutToSegments,
   type PageLayout,
-} from '../packages/core/src/ingest/layout.js'
+} from '../../packages/core/src/ingest/layout.js'
 
 interface Args {
   file: string

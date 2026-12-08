@@ -1,11 +1,11 @@
 // R5 阅读计数与编辑时间 测试
 // 覆盖：计数 +1 / 冷却窗口 / 时长累加 / 掌握度阅读维度 / 知识库读回一致性
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeService, READ_COOLDOWN_MS } from '../packages/core/src/services/knowledge-service.js'
-import { ReviewService } from '../packages/core/src/services/review-service.js'
-import { readingFactor, compositeMastery, DEFAULT_MASTERY_WEIGHTS } from '../packages/core/src/mastery.js'
-import type { DB } from '../packages/core/src/db/connection.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService, READ_COOLDOWN_MS } from '../../packages/core/src/services/knowledge-service.js'
+import { ReviewService } from '../../packages/core/src/services/review-service.js'
+import { readingFactor, compositeMastery, DEFAULT_MASTERY_WEIGHTS } from '../../packages/core/src/mastery.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
 
 let pass = 0
 let fail = 0

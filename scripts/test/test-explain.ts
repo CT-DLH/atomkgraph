@@ -1,8 +1,8 @@
 // 真实 LLM 讲解生成测试（nvidia/nemotron-3.5-lightning-30b-a3b）
 // 走 ExplainService，验证从 prompt 到 Markdown 讲解的完整链路。
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { ExplainService } from '../packages/core/src/services/explain-service.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { ExplainService } from '../../packages/core/src/services/explain-service.js'
 
 process.loadEnvFile('.env')
 

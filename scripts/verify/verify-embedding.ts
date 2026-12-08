@@ -15,7 +15,7 @@ import {
   SearchService,
   createEmbedder,
   type EmbedBackend,
-} from '../packages/core/src/index.js'
+} from '../../packages/core/src/index.js'
 
 const backend = (process.argv[2] ?? 'local-builtin') as EmbedBackend
 

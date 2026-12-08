@@ -9,14 +9,14 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { fixInvalidEscapes, repairJsonText, salvageJsonObjects } from '../packages/core/src/llm/json-repair.js'
-import { segmentDocument } from '../packages/core/src/ingest/segment.js'
+import { fixInvalidEscapes, repairJsonText, salvageJsonObjects } from '../../packages/core/src/llm/json-repair.js'
+import { segmentDocument } from '../../packages/core/src/ingest/segment.js'
 import {
   classifyTransient,
   withTransientRetry,
   RETRY_ATTEMPTS,
   RETRY_BASE_MS,
-} from '../packages/core/src/llm/retry.js'
+} from '../../packages/core/src/llm/retry.js'
 
 import {
   dedupeAcrossBlocks,
@@ -25,25 +25,26 @@ import {
   normalizeExtracted,
   type ChatFn,
   type ExtractedQuestion,
-} from '../packages/core/src/ingest/extract.js'
-import { applyQuestions } from '../packages/core/src/ingest/apply.js'
-import { dedupeQuestions } from '../packages/core/src/ingest/dedupe.js'
+} from '../../packages/core/src/ingest/extract.js'
+import { applyQuestions } from '../../packages/core/src/ingest/apply.js'
+import { dedupeQuestions } from '../../packages/core/src/ingest/dedupe.js'
 import {
   applyLinks,
   buildKnowledgeOutline,
   linkQuestions,
   resolveScopeId,
+  type LinkDecision,
   type LinkInput,
-} from '../packages/core/src/ingest/link.js'
-import { questionSkeleton, SKELETON_RULE_VERSION } from '../packages/core/src/question-normalize.js'
+} from '../../packages/core/src/ingest/link.js'
+import { questionSkeleton, SKELETON_RULE_VERSION } from '../../packages/core/src/question-normalize.js'
 import {
   parseSheet,
   bindAnswers,
   buildQuestions,
   splitOptions,
   splitBlankAnswers,
-} from '../packages/core/src/ingest/exercise-sheet.js'
-import { cutSheetWithLlm } from '../packages/core/src/ingest/sheet-llm.js'
+} from '../../packages/core/src/ingest/exercise-sheet.js'
+import { cutSheetWithLlm } from '../../packages/core/src/ingest/sheet-llm.js'
 import {
   dropCaptionBeforeImage,
   isPageNumberLine,
@@ -54,15 +55,15 @@ import {
   RUNNING_HEADER_RES,
   stripMarkdownMarks,
   stripPageChrome,
-} from '../packages/core/src/ingest/text-clean.js'
-import { judgeAnswer } from '../packages/core/src/ingest/solve-check.js'
+} from '../../packages/core/src/ingest/text-clean.js'
+import { judgeAnswer } from '../../packages/core/src/ingest/solve-check.js'
 import {
   chapterLastPage,
   checkContinuity,
   exerciseSectionStarts,
   upgradeExercisePages,
-} from '../packages/core/src/ingest/upgrade-pages.js'
-import { dedupeSplitNodes, withContainerNote } from '../packages/core/src/ingest/extract-knowledge.js'
+} from '../../packages/core/src/ingest/upgrade-pages.js'
+import { dedupeSplitNodes, withContainerNote } from '../../packages/core/src/ingest/extract-knowledge.js'
 import {
   GROUP_MIN,
   SHAPE_MAX_NODES,
@@ -72,37 +73,37 @@ import {
   needsShape,
   parseShapePlan,
   shapeSectionTree,
-} from '../packages/core/src/ingest/shape-tree.js'
-import type { SplitNode } from '../packages/core/src/services/import-service.js'
+} from '../../packages/core/src/ingest/shape-tree.js'
+import type { SplitNode } from '../../packages/core/src/services/import-service.js'
 import {
   alignTitles,
   applyAlign,
   buildAlignUserPrompt,
   flattenForAlign,
-} from '../packages/core/src/ingest/align-titles.js'
+} from '../../packages/core/src/ingest/align-titles.js'
 import {
   planUnifiedIngest,
   applyUnifiedPlan,
   linkIngestedQuestions,
   incompletePlanReason,
   pruneToSections,
-} from '../packages/core/src/ingest/unified.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { openDatabase, closeDatabase, type DB } from '../packages/core/src/db/connection.js'
-import { LLMError } from '../packages/core/src/llm/client.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
+} from '../../packages/core/src/ingest/unified.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { openDatabase, closeDatabase, type DB } from '../../packages/core/src/db/connection.js'
+import { LLMError } from '../../packages/core/src/llm/client.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
 import {
   MOJIBAKE_CTRL_RATIO,
   diagnosePageText,
   diagnoseTextLayer,
   recommendRoute,
   shouldEscalateToVision,
-} from '../packages/core/src/ingest/text-layer-quality.js'
+} from '../../packages/core/src/ingest/text-layer-quality.js'
 
-import { KnowledgeRepository } from '../packages/core/src/repositories/knowledge-repo.js'
-import { SCHEMA_VERSION } from '../packages/core/src/db/schema.js'
-import { ocrEngineKind, parseFile, parseNativeTextStdout, ParseError, type ParsedDocument } from '../packages/core/src/ingest/parse.js'
-import { buildOutline } from '../packages/core/src/ingest/outline.js'
+import { KnowledgeRepository } from '../../packages/core/src/repositories/knowledge-repo.js'
+import { SCHEMA_VERSION } from '../../packages/core/src/db/schema.js'
+import { ocrEngineKind, parseFile, parseNativeTextStdout, ParseError, type ParsedDocument } from '../../packages/core/src/ingest/parse.js'
+import { buildOutline } from '../../packages/core/src/ingest/outline.js'
 import {
   VisionError,
   DEFAULT_VISION_MAX_TOKENS,
@@ -111,7 +112,7 @@ import {
   type PageTranscript,
   type VisionOcrResult,
   type VisionOcrOptions,
-} from '../packages/core/src/ingest/vision-ocr.js'
+} from '../../packages/core/src/ingest/vision-ocr.js'
 
 let pass = 0
 let fail = 0
@@ -1299,6 +1300,74 @@ console.log('\n【11】题目挂知识点（linkQuestions / applyLinks）')
       r5.decisions.map((d) => d.picks.map((p) => p.title)),
     )
 
+    // 模型**跳答**某题（整条不回 q=1）不能和「明确答了空数组」混为一谈：
+    // 前者是漏判、还能补挂，后者是模型的判断。早先两者都落到「没有合适的知识点节点」，
+    // 46 题补挂实测 17 题是这个结果，根本分不清是谁的锅。
+    const r5b = await linkQuestions(ldb, [{ content: '第一题：求极限' }, { content: '第二题：算二重积分' }], {
+      cfg: FAKE_CFG,
+      chat: mkChat([{ q: 2, nodes: [{ id: alias(lim.knowledge_id), confidence: 0.9 }] }]),
+    })
+    check(
+      '11-9a 模型跳答的题单独记账（不当成「没有合适节点」）',
+      r5b.stats.skipped_question === 1 &&
+        (r5b.decisions[0]?.note ?? '').includes('跳过') &&
+        r5b.decisions[0]?.note !== '没有合适的知识点节点' &&
+        r5b.decisions[1]?.picks[0]?.knowledge_id === lim.knowledge_id,
+      r5b.decisions.map((d) => d.note),
+    )
+
+    // 0 基输出（q=0..）曾靠 `get(k+1) ?? get(k)` 兜，结果整批答案**整体错位一位**：
+    // 第 2 题的答案落到第 1 题上，而且看起来一切正常。现在按基准整体解析。
+    const r5c = await linkQuestions(ldb, [{ content: '第一题：求极限' }, { content: '第二题：算二重积分' }], {
+      cfg: FAKE_CFG,
+      chat: mkChat([{ q: 0, nodes: [{ id: alias(lim.knowledge_id), confidence: 0.9 }] }]),
+    })
+    check(
+      '11-9b 0 基编号不错位（第 1 题拿到第 1 个答案）',
+      r5c.decisions[0]?.picks[0]?.knowledge_id === lim.knowledge_id && r5c.stats.zero_based_batches >= 1,
+      r5c.decisions.map((d) => d.picks.map((p) => p.title)),
+    )
+
+    // 跳读之后必须自动补跑：只报个数不补，题就永远留在章根兜底边上。
+    // 这里模拟「第一次只答第 2 题、补跑才答第 1 题」。
+    let linkCalls = 0
+    const seqChat: ChatFn = async () => {
+      linkCalls++
+      const picksList =
+        linkCalls === 1
+          ? [{ q: 2, nodes: [{ id: alias(lim.knowledge_id), confidence: 0.9, reason: '求极限' }] }]
+          : [{ q: 1, nodes: [{ id: alias(change.knowledge_id), confidence: 0.9, reason: '二重积分换元' }] }]
+      return { content: JSON.stringify({ picks: picksList }), finish_reason: 'stop', truncated: false }
+    }
+    const r5e = await linkQuestions(ldb, [{ content: '第一题：求极限' }, { content: '第二题：算二重积分' }], {
+      cfg: FAKE_CFG,
+      chat: seqChat,
+    })
+    check(
+      '11-9d 模型跳读的题自动补跑一轮（1 题一批）',
+      r5e.decisions[0]?.picks[0]?.knowledge_id === change.knowledge_id &&
+        r5e.decisions[1]?.picks[0]?.knowledge_id === lim.knowledge_id &&
+        r5e.stats.llm_calls === 2 &&
+        r5e.stats.skipped_question === 0,
+      r5e.stats,
+    )
+
+    // 1 基里混进一条 q=0 的杂项时不能改判成 0 基——否则第一题会被杂项顶掉
+    const r5d = await linkQuestions(ldb, [{ content: '第一题：求极限' }, { content: '第二题：算二重积分' }], {
+      cfg: FAKE_CFG,
+      chat: mkChat([
+        { q: 0, nodes: [{ id: alias(math.knowledge_id), confidence: 0.9 }] },
+        { q: 2, nodes: [{ id: alias(lim.knowledge_id), confidence: 0.9 }] },
+      ]),
+    })
+    check(
+      '11-9c 同时有 q=0 和 q=1 时仍按 1 基读（杂项不顶掉第一题）',
+      r5d.decisions[0]?.picks.length === 0 &&
+        r5d.decisions[1]?.picks[0]?.knowledge_id === lim.knowledge_id &&
+        r5d.stats.zero_based_batches === 0,
+      r5d.decisions.map((d) => d.picks.map((p) => p.title)),
+    )
+
     // 变异：catch 里不记 judge_failed / 不留原因 → 11-10 红
     const boom: ChatFn = async () => {
       throw new Error('502 Bad Gateway')
@@ -1354,6 +1423,47 @@ console.log('\n【11】题目挂知识点（linkQuestions / applyLinks）')
     // 未落库的题（idOf 返回空）不能写出一条悬空边——外键开着会抛，静默算成功更糟
     const w2 = applyLinks(ldb, [decision], () => undefined)
     check('11-14 没落库的题跳过并计数', w2.links === 0 && w2.missing === 1, w2)
+
+    // 补挂收尾：`unified` 在模型批次失败时会给题挂一条 source='import' 的
+    // **节级兜底边**（落点是章根）。补挂成功后必须清掉它，否则同一道题同时挂在
+    // 章根和叶子上——覆盖统计虚高，检索也只能命中章根。
+    const pick = (id: string): LinkDecision => ({
+      index: 0,
+      picks: [{ knowledge_id: id, title: '微分', path: '数学 › 微积分 › 微分', confidence: 0.9, reason: '题干在求微分' }],
+      dropped: [],
+      note: '',
+    })
+    const qFallback = qrepo.create({ content: '换元之后积分上限怎么变', type: 'short' })
+    qrepo.addKnowledgeLink(qFallback.question_id, math.knowledge_id, 'import', 1)
+    const wFallback = applyLinks(ldb, [pick(change.knowledge_id)], () => qFallback.question_id, {
+      overwrite: true,
+      dropSourcesOnSuccess: ['import'],
+    })
+    const fbEdges = ldb
+      .prepare('SELECT source FROM question_knowledge WHERE question_id = ? ORDER BY source')
+      .all(qFallback.question_id) as Array<{ source: string }>
+    check(
+      '11-14a 补挂成功后清掉节级兜底边（不留章根边）',
+      wFallback.links === 1 && fbEdges.length === 1 && fbEdges[0]?.source === 'ai',
+      fbEdges,
+    )
+
+    // 反面：模型这次仍然没选中（picks 空）→ 兜底边**必须保留**，
+    // 否则「没挂上」+「兜底被清」= 这道题彻底失联，比挂错更糟
+    const qStill = qrepo.create({ content: '二重积分的几何意义是什么', type: 'short' })
+    qrepo.addKnowledgeLink(qStill.question_id, math.knowledge_id, 'import', 1)
+    applyLinks(ldb, [{ ...pick(change.knowledge_id), picks: [], note: '没有合适的知识点节点' }], () => qStill.question_id, {
+      overwrite: true,
+      dropSourcesOnSuccess: ['import'],
+    })
+    const stillEdges = ldb
+      .prepare('SELECT source FROM question_knowledge WHERE question_id = ?')
+      .all(qStill.question_id) as Array<{ source: string }>
+    check(
+      '11-14b 没挂上的题保留兜底边（不失联）',
+      stillEdges.length === 1 && stillEdges[0]?.source === 'import',
+      stillEdges,
+    )
 
     // 空树：一个节点都没有时不能「静默挂 0 条」，要让调用方知道库是空的
     const emptyDir = mkdtempSync(join(tmpdir(), 'akg-link-empty-'))
@@ -3245,7 +3355,7 @@ async function alignSuite(): Promise<void> {
     const root23 = svc.create({ title: '物理层', content: '章导读' })
     const sec23 = svc.create({ title: '通信基础', content: '节导读', parent_id: root23.knowledge_id })
     const leaf23 = svc.create({ title: '码元速率与信息速率（Symbol Rate and Bit Rate）', content: '旧正文', parent_id: sec23.knowledge_id })
-    const { KnowledgeMerger } = await import('../packages/core/src/ingest/knowledge-merge.js')
+    const { KnowledgeMerger } = await import('../../packages/core/src/ingest/knowledge-merge.js')
     const nodes23 = [{ title: '通信基础', content: '节导读', children: [{ title: '码元传输速率（Symbol Rate）', content: '旧正文' }] }]
     const merger23 = new KnowledgeMerger(db23)
     const before23 = merger23.plan(root23.knowledge_id, nodes23)
@@ -3621,7 +3731,7 @@ await testSheetLlm()
 // ══════════════════════════════════════════════════════════
 async function testVisionGuards(): Promise<void> {
   const { dedupeParagraphs, assertPageCoverage, collapseSymbolNoise } = await import(
-    '../packages/core/src/ingest/vision-clean.js'
+    '../../packages/core/src/ingest/vision-clean.js'
   )
 
   // --- 整段去重 ---
@@ -3730,7 +3840,7 @@ async function testVisionGuards(): Promise<void> {
   eq('31-24 零散符号页原样返回', sn2.text, scattered)
 
   // --- 目录行不能进大纲 ---
-  const { extractOutlineEntries } = await import('../packages/core/src/ingest/vision-clean.js')
+  const { extractOutlineEntries } = await import('../../packages/core/src/ingest/vision-clean.js')
   // 真实目录页的样子：带编号 + 引导点线 + 页码
   const tocPage = [
     '2.1 进程与线程············7',
@@ -3761,7 +3871,7 @@ async function testVisionGuards(): Promise<void> {
   eq('31-33c 标题取自下一行', tl[0]!.title, '计算机系统概述')
 
   // --- 页眉页脚剥离 ---
-  const { stripRunningHeaders } = await import('../packages/core/src/ingest/vision-clean.js')
+  const { stripRunningHeaders } = await import('../../packages/core/src/ingest/vision-clean.js')
   const withHeader = '## 第2章 进程与线程 62\n\n正文第一段\n\n正文第二段'
   const sh = stripRunningHeaders(withHeader)
   /**
@@ -3830,7 +3940,7 @@ async function testVisionGuards(): Promise<void> {
   check('31-42 抽取函数本身不去重（去重在汇总层）', entriesA[0]!.page === 52 && entriesB[0]!.page === 80)
 
   // --- 目录页识别 ---
-  const { looksLikeTocPage } = await import('../packages/core/src/ingest/vision-clean.js')
+  const { looksLikeTocPage } = await import('../../packages/core/src/ingest/vision-clean.js')
   // 真实目录页：整页堆叠章节标题，没有正文段落
   const tocReal = [
     '第1章 计算机系统概述 1',
@@ -3872,8 +3982,8 @@ async function testVisionGuards(): Promise<void> {
 }
 
 async function testKeyPool(): Promise<void> {
-  const { createKeyPool } = await import('../packages/core/src/llm/key-pool.js')
-  const { collectProviderKeys } = await import('../packages/core/src/llm/client.js')
+  const { createKeyPool } = await import('../../packages/core/src/llm/key-pool.js')
+  const { collectProviderKeys } = await import('../../packages/core/src/llm/client.js')
 
   // 不冲突：任何时刻同一 key 不会被两个任务同时持有
   const pool = createKeyPool(['a', 'b', 'c'])
@@ -3946,7 +4056,7 @@ await testTextClean()
 await testAnswerSplit()
 
 async function testAnswerSplit(): Promise<void> {
-  const { splitAnswerAndAnalysis } = await import('../packages/core/src/ingest/sheet-llm.js')
+  const { splitAnswerAndAnalysis } = await import('../../packages/core/src/ingest/sheet-llm.js')
 
   const r1 = splitAnswerAndAnalysis('C\n操作系统管理计算机的硬件和软件资源，这些资源统称为计算机资源')
   eq('31-50 单选字母与解析分开', r1.answer, 'C')
@@ -3976,7 +4086,7 @@ async function testAnswerSplit(): Promise<void> {
 }
 
 async function testTextClean(): Promise<void> {
-  const { cleanTextPages } = await import('../packages/core/src/ingest/vision-text-clean.js')
+  const { cleanTextPages } = await import('../../packages/core/src/ingest/vision-text-clean.js')
 
   // 不调用真实模型：给一个必然失败的 cfg，验证「失败时保留原文」这条兜底
   const badCfg = { provider: 'mock' as const, model: 'nope', apiKey: '', baseUrl: 'http://127.0.0.1:1' }

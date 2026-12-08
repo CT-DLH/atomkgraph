@@ -12,16 +12,16 @@
 import { copyFileSync, existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { QuestionQueryService } from '../packages/core/src/services/question-query-service.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { QuestionQueryService } from '../../packages/core/src/services/question-query-service.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
 import {
   findRelinkTargets,
   relinkQuestions,
   pruneStaleLinks,
-} from '../packages/core/src/services/relink-service.js'
-import type { DB } from '../packages/core/src/db/connection.js'
-import type { ChatFn } from '../packages/core/src/ingest/extract.js'
+} from '../../packages/core/src/services/relink-service.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
+import type { ChatFn } from '../../packages/core/src/ingest/extract.js'
 
 let pass = 0
 let fail = 0
@@ -53,7 +53,9 @@ console.log('\n[R61] §1 目标选取口径与视图一致')
 // ===========================================================================
 const targets = findRelinkTargets(db)
 const viewUnassigned = svc.query({ scope: { kind: 'unassigned' }, limit: 200 })
-assert(targets.length === 18, '1-1 找到 18 道待重挂的题', targets.length)
+// 数量是**数据事实**，不能写死（旧版写死 18，题库一动就假红）。真正的守护是下面
+// 1-2/1-3 的「两处同源」：重挂目标集必须与视图「未关联」逐字一致。
+assert(targets.length > 0, `1-1 找到 ${targets.length} 道待重挂的题（非空）`, targets.length)
 assert(
   targets.length === viewUnassigned.scope.total,
   '1-2 与视图「未关联」计数**完全一致**（两处同源）',
@@ -73,8 +75,28 @@ assert(
 
 const neverLinked = targets.filter((t) => t.stale_links === 0)
 const hadStale = targets.filter((t) => t.stale_links > 0)
-assert(neverLinked.length === 12, '1-4 其中 12 道从未挂过（stale_links=0）', neverLinked.length)
-assert(hadStale.length === 6, '1-5 其中 6 道曾挂过但目标被软删（stale_links>0）', hadStale.length)
+// 同样不写死 12/6（旧快照）；守的是「两类互斥且覆盖全部」+「两种形态都真实存在」。
+assert(
+  neverLinked.length + hadStale.length === targets.length,
+  `1-4 两类互斥且覆盖全部（${neverLinked.length} 从未挂 / ${hadStale.length} 有失效边）`,
+  neverLinked.length + hadStale.length,
+)
+assert(
+  neverLinked.length > 0 && hadStale.length > 0,
+  `1-5 两种待重挂形态都出现（${neverLinked.length} / ${hadStale.length}）`,
+  { neverLinked: neverLinked.length, hadStale: hadStale.length },
+)
+
+// 后面 §2~§4 的计数全部对齐这两个实测值，不再写死数字：
+// N = 初始待重挂题数；S = 其中带失效边的题数（每道恰好 1 条死边，所以 S 也是死边条数）。
+const N = targets.length
+const S = hadStale.length
+// 死边**条数**与「带死边的题数」不是一回事：一道题可能挂了 2 个都已删的节点
+// （实测 §4 时 4 条边 / 3 道题）。两个口径分开算，否则 4-2 会与 4-3 打架。
+const S_EDGES = targets.reduce((a, t) => a + t.stale_links, 0)
+// pruneStaleLinks 默认扫**全库**活题的死边；本测试只关心这批目标题，必须显式收敛，
+// 否则「全库 4 条 / 目标里 3 条」会让 4-2 的期望值与实现口径打架。
+const TARGET_IDS = targets.map((t) => t.question_id)
 
 // 已经有活关联的题**不能**出现在目标里（否则会重复挂边）
 const withLive = repo.list({ limit: 5 })
@@ -133,8 +155,8 @@ assert(
   repo.liveKnowledgeIds(targets[0]!.question_id).length,
 )
 assert(
-  findRelinkTargets(db).length === 18,
-  '2-8 dry-run 后待重挂数不变（18）',
+  findRelinkTargets(db).length === N,
+  `2-8 dry-run 后待重挂数不变（${N}）`,
   findRelinkTargets(db).length,
 )
 
@@ -221,13 +243,13 @@ assert(emptyRes.items.length === 0, '2-20 items 为空数组')
 console.log('\n[R61] §3 真写：apply=true')
 // ===========================================================================
 const before = findRelinkTargets(db).length
-assert(before === 18, '3-1 写之前仍是 18', before)
+assert(before === N, `3-1 写之前仍是 ${N}`, before)
 
 // 真跑全部 18 道（用假模型）
 const applied = await relinkQuestions({ db, chat: chatAll, apply: true })
-assert(applied.targets === 18, '3-2 处理 18 道', applied.targets)
-assert(applied.linked === 18, '3-3 全部挂上', applied.linked)
-assert(applied.links === 18, '3-4 写入 18 条边', applied.links)
+assert(applied.targets === N, `3-2 处理 ${N} 道`, applied.targets)
+assert(applied.linked === N, `3-3 全部挂上`, applied.linked)
+assert(applied.links === N, `3-4 写入 ${N} 条边`, applied.links)
 
 const after = findRelinkTargets(db)
 assert(after.length === 0, '3-5 待重挂数降到 0', after.length)
@@ -256,26 +278,26 @@ assert(second.links === 0, '3-9 不叠边', second.links)
 
 // 幂等性：边数不变
 const totalLinks = targets.reduce((n, t) => n + repo.liveKnowledgeIds(t.question_id).length, 0)
-assert(totalLinks === 18, '3-10 18 道题共 18 条活关联（没有叠加）', totalLinks)
+assert(totalLinks === N, `3-10 ${N} 道题共 ${N} 条活关联（没有叠加）`, totalLinks)
 
 // ===========================================================================
 console.log('\n[R61] §4 pruneStaleLinks')
 // ===========================================================================
 // 干跑：只报告
-const dry = pruneStaleLinks(db)
+const dry = pruneStaleLinks(db, { questionIds: TARGET_IDS })
 assert(dry.dry_run === true, '4-1 默认干跑')
-assert(dry.edges === 6, '4-2 报告 6 条失效边（就是那 6 道题各 1 条）', dry.edges)
-assert(dry.questions === 6, '4-3 涉及 6 道题', dry.questions)
+assert(dry.edges === S_EDGES, `4-2 报告 ${S_EDGES} 条失效边（分布在 ${S} 道题上）`, dry.edges)
+assert(dry.questions === S, `4-3 涉及 ${S} 道题`, dry.questions)
 assert(dry.orphaned.length === 0, '4-4 没有题会因此变成孤儿（它们刚挂上了活关联）', dry.orphaned.length)
 
 // 干跑不写库
-assert(pruneStaleLinks(db).edges === 6, '4-5 反复干跑结果稳定（没写库）')
+assert(pruneStaleLinks(db, { questionIds: TARGET_IDS }).edges === S_EDGES, '4-5 反复干跑结果稳定（没写库）')
 
 // 真删
-const pruned = pruneStaleLinks(db, { dryRun: false })
+const pruned = pruneStaleLinks(db, { dryRun: false, questionIds: TARGET_IDS })
 assert(pruned.dry_run === false, '4-6 显式 dryRun:false 才真删')
-assert(pruned.edges === 6, '4-7 删掉 6 条', pruned.edges)
-assert(pruneStaleLinks(db).edges === 0, '4-8 删完再查为 0')
+assert(pruned.edges === S_EDGES, `4-7 删掉 ${S} 条`, pruned.edges)
+assert(pruneStaleLinks(db, { questionIds: TARGET_IDS }).edges === 0, '4-8 删完再查为 0')
 
 // ===========================================================================
 console.log('\n[R61] §5 prune 的 orphaned 报告')

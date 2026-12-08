@@ -3,8 +3,8 @@
 import { copyFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { QuestionQueryService } from '../packages/core/src/services/question-query-service.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { QuestionQueryService } from '../../packages/core/src/services/question-query-service.js'
 
 const b = join(process.cwd(), 'apps/server/data/backup-before-fold-ca-20261106-112239.db')
 const t = join(tmpdir(), 'akg-chk.db')

@@ -5,7 +5,7 @@
 //
 // 运行：npx tsx scripts/test-embed-recovery.ts
 
-import { embedTexts, type EmbeddingConfig } from '../packages/core/src/llm/embedding.js'
+import { embedTexts, type EmbeddingConfig } from '../../packages/core/src/llm/embedding.js'
 
 let passed = 0
 function assert(cond: unknown, msg: string): void {

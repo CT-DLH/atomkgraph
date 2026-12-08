@@ -14,12 +14,12 @@
 
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { ExportService, type ExportOptions } from '../packages/core/src/services/export-service.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { ExportService, type ExportOptions } from '../../packages/core/src/services/export-service.js'
 import {
   PdfExportService,
   type PdfExportOptions,
-} from '../packages/core/src/services/pdf-export-service.js'
+} from '../../packages/core/src/services/pdf-export-service.js'
 
 function flagOn(argv: string[], name: string): boolean | undefined {
   if (argv.includes(`--no-${name}`)) return false

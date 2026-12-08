@@ -8,19 +8,19 @@
 //
 // 跑法：node node_modules/tsx/dist/cli.mjs scripts/test-paper-ingest.ts
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { QuestionQueryService } from '../packages/core/src/services/question-query-service.js'
-import { PaperPlanner, makePaperOrder, PART_ORDER_STRIDE } from '../packages/core/src/ingest/paper-plan.js'
-import { applyQuestions } from '../packages/core/src/ingest/apply.js'
-import { applyUnifiedPlan, type UnifiedPlan } from '../packages/core/src/ingest/unified.js'
-import { PaperRepository } from '../packages/core/src/repositories/paper-repo.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { QuestionQueryService } from '../../packages/core/src/services/question-query-service.js'
+import { PaperPlanner, makePaperOrder, PART_ORDER_STRIDE } from '../../packages/core/src/ingest/paper-plan.js'
+import { applyQuestions } from '../../packages/core/src/ingest/apply.js'
+import { applyUnifiedPlan, type UnifiedPlan } from '../../packages/core/src/ingest/unified.js'
+import { PaperRepository } from '../../packages/core/src/repositories/paper-repo.js'
 import {
   QuestionRepository,
   QuestionRevisionRepository,
-} from '../packages/core/src/repositories/question-repo.js'
-import type { DB } from '../packages/core/src/db/connection.js'
-import type { ExtractedQuestion } from '../packages/core/src/ingest/extract.js'
+} from '../../packages/core/src/repositories/question-repo.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
+import type { ExtractedQuestion } from '../../packages/core/src/ingest/extract.js'
 
 let pass = 0
 let fail = 0

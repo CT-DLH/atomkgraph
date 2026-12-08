@@ -4,8 +4,8 @@ import {
   computeMainline,
   mainlineToChain,
   shortestPath,
-} from '../packages/graph-engine/src/path.js'
-import type { GraphEdge } from '../packages/graph-engine/src/types.js'
+} from '../../packages/graph-engine/src/path.js'
+import type { GraphEdge } from '../../packages/graph-engine/src/types.js'
 
 let pass = 0, fail = 0
 function assert(c: boolean, m: string) {

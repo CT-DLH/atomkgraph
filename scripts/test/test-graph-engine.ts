@@ -13,8 +13,8 @@ import {
   buildGraphData,
   graphStats,
   type GraphNode,
-} from '../packages/graph-engine/src/index.js'
-import type { Knowledge, Relation } from '../packages/shared/src/types.js'
+} from '../../packages/graph-engine/src/index.js'
+import type { Knowledge, Relation } from '../../packages/shared/src/types.js'
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`断言失败: ${msg}`)

@@ -14,9 +14,9 @@ import {
   planRelationMove,
   scanDoctor,
   type DB,
-} from '../packages/core/src/index.js'
-import { RelationRepository } from '../packages/core/src/repositories/relation-repo.js'
-import { ApplyBatchRepository } from '../packages/core/src/repositories/apply-batch-repo.js'
+} from '../../packages/core/src/index.js'
+import { RelationRepository } from '../../packages/core/src/repositories/relation-repo.js'
+import { ApplyBatchRepository } from '../../packages/core/src/repositories/apply-batch-repo.js'
 
 let passed = 0
 function assert(cond: unknown, msg: string): void {

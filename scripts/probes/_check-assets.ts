@@ -1,5 +1,5 @@
 import { readFileSync, existsSync } from 'node:fs'
-import { collectSectionFigures } from '../packages/core/src/ingest/knowledge-figures.js'
+import { collectSectionFigures } from '../../packages/core/src/ingest/knowledge-figures.js'
 const md = readFileSync('scripts/output/jw-ch3/ch3.clean.v4.md', 'utf8')
 const figs = collectSectionFigures(md)
 const urls = [...new Set(figs.map(f => f.url))]

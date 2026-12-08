@@ -10,7 +10,7 @@ import {
   bigrams,
   parseJudgeDecision,
   validateDecision,
-} from '../packages/core/src/index.js'
+} from '../../packages/core/src/index.js'
 
 let n = 0
 function assert(cond: unknown, msg: string): void {

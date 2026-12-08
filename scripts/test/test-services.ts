@@ -1,11 +1,11 @@
 // 服务层冒烟测试：KnowledgeService（布局落位 + 树视图）与 ReviewService（答题闭环 + 进度聚合）。
 // 运行：npx tsx scripts/test-services.ts
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { ReviewService } from '../packages/core/src/services/review-service.js'
-import { TagRepository } from '../packages/core/src/repositories/tag-repo.js'
-import { ReviewQueueRepository } from '../packages/core/src/repositories/learning-repo.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { ReviewService } from '../../packages/core/src/services/review-service.js'
+import { TagRepository } from '../../packages/core/src/repositories/tag-repo.js'
+import { ReviewQueueRepository } from '../../packages/core/src/repositories/learning-repo.js'
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`断言失败: ${msg}`)

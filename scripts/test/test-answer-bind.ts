@@ -7,7 +7,7 @@
 //
 // 运行：npx tsx scripts/test-answer-bind.ts
 
-import { normalizeBind, type BindQuestion, type BindResult } from '../packages/core/src/ingest/answer-bind.js'
+import { normalizeBind, type BindQuestion, type BindResult } from '../../packages/core/src/ingest/answer-bind.js'
 
 function assert(cond: unknown, msg: string): void {
   if (cond) return

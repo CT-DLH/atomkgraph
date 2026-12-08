@@ -2,8 +2,8 @@
 // 用内存库，不联网、不烧 LLM 配额。
 //
 // 跑法：node node_modules/tsx/dist/cli.mjs scripts/verify-knowledge-split.ts
-import { openDatabase, closeDatabase, type DB } from '../packages/core/src/db/connection.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
+import { openDatabase, closeDatabase, type DB } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
 
 let pass = 0
 let fail = 0

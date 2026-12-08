@@ -19,7 +19,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
-import { catalogCorpus, executableGroups, parseTextDirs, planCorpus, type CorpusPlan } from '../packages/core/src/ingest/corpus.js'
+import { catalogCorpus, executableGroups, parseTextDirs, planCorpus, type CorpusPlan } from '../../packages/core/src/ingest/corpus.js'
 
 interface Args {
   dir: string

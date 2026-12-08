@@ -1,5 +1,5 @@
 // 验证真实库 R6 迁移：schema 版本、question_knowledge 回填行数、JOIN 查询。
-import { openDatabase } from '../packages/core/src/db/connection.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
 
 const db = openDatabase('apps/server/data/atomkgraph.db')
 const v = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string }

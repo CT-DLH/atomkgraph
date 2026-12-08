@@ -1,15 +1,15 @@
 // Repository 层冒烟测试：覆盖 tag / question / relation / learning / reviewQueue。
 // 运行：npx tsx scripts/test-repos.ts
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeRepository } from '../packages/core/src/repositories/knowledge-repo.js'
-import { TagRepository } from '../packages/core/src/repositories/tag-repo.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
-import { RelationRepository } from '../packages/core/src/repositories/relation-repo.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeRepository } from '../../packages/core/src/repositories/knowledge-repo.js'
+import { TagRepository } from '../../packages/core/src/repositories/tag-repo.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
+import { RelationRepository } from '../../packages/core/src/repositories/relation-repo.js'
 import {
   LearningRecordRepository,
   ReviewQueueRepository,
-} from '../packages/core/src/repositories/learning-repo.js'
+} from '../../packages/core/src/repositories/learning-repo.js'
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`断言失败: ${msg}`)

@@ -9,8 +9,8 @@
 //
 // 运行：npx tsx scripts/test-outline.ts
 
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
 
 let passed = 0
 function assert(cond: unknown, msg: string): void {

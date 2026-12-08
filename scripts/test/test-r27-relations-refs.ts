@@ -8,11 +8,11 @@
 //
 // 防空转断言：凡 `every/some` 之前先断集合非空（本项目踩过多次）。
 
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeService } from '../packages/core/src/index.js'
-import { RelationRepository } from '../packages/core/src/repositories/relation-repo.js'
-import { matchReferences } from '../packages/shared/src/index.js'
-import type { DB } from '../packages/core/src/db/connection.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService } from '../../packages/core/src/index.js'
+import { RelationRepository } from '../../packages/core/src/repositories/relation-repo.js'
+import { matchReferences } from '../../packages/shared/src/index.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
 
 let pass = 0
 let failed = 0

@@ -9,12 +9,12 @@
 //   [B] similar 传 query 被拒：同一个工具里 search 用 query、similar 用 content
 //   [C] root_id 落空误报「知识图谱为空」：库里有 994 个节点，模型却以为空了而停止下钻
 //   [D] knowledge_type 写 method/concept/theorem 被拒，报错不给替代建议
-import { createToolCatalog } from '../packages/shared/src/agent/catalog.js'
-import type { ToolDef } from '../packages/shared/src/agent/types.js'
-import type { Api } from '../packages/shared/src/agent/api.js'
-import { suggestKnowledgeType, knowledgeTypeHint, KNOWLEDGE_TYPES, KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { ChatService } from '../packages/core/src/services/chat-service.js'
-import { openDatabase } from '../packages/core/src/db/connection.js'
+import { createToolCatalog } from '../../packages/shared/src/agent/catalog.js'
+import type { ToolDef } from '../../packages/shared/src/agent/types.js'
+import type { Api } from '../../packages/shared/src/agent/api.js'
+import { suggestKnowledgeType, knowledgeTypeHint, KNOWLEDGE_TYPES, KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { ChatService } from '../../packages/core/src/services/chat-service.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
 
 let pass = 0
 let failed = 0

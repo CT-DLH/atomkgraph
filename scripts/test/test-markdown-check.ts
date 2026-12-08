@@ -11,11 +11,11 @@
 //   1. `every/some/includes` 对空集合平凡为真 → 先断集合非空；
 //   2. 变异测试必须能让本脚本**干净变红**（不崩、能定位到哪条）。
 
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeService } from '../packages/core/src/index.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
-import { lintMarkdown, checkMarkdownFields } from '../packages/shared/src/markdown-check.js'
-import type { DB } from '../packages/core/src/db/connection.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService } from '../../packages/core/src/index.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
+import { lintMarkdown, checkMarkdownFields } from '../../packages/shared/src/markdown-check.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
 
 let pass = 0
 let failed = 0
@@ -409,7 +409,7 @@ check(cost < 3000, '[G7] 300 公式的体检耗时 < 3s（写路径可接受）'
 // ───────────────────────────────────────────────────────────────────────────
 console.log('\n[H] 导入汇总')
 
-const { ImportService } = await import('../packages/core/src/services/import-service.js')
+const { ImportService } = await import('../../packages/core/src/services/import-service.js')
 
 const importerBad = new ImportService(db, async () => [
   { title: '导入-好', content: '公式 $x^2$ 正常', parent_hint: null, knowledge_type: 'fact' as const },

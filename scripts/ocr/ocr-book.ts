@@ -18,8 +18,8 @@ import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, join } from 'node:path'
 
-import { ocrPdf, ocrStatus } from '../packages/core/src/ingest/ocr.js'
-import type { ParsedDocument, ParsedPage } from '../packages/core/src/ingest/parse.js'
+import { ocrPdf, ocrStatus } from '../../packages/core/src/ingest/ocr.js'
+import type { ParsedDocument, ParsedPage } from '../../packages/core/src/ingest/parse.js'
 
 try {
   process.loadEnvFile(join(process.cwd(), '.env'))

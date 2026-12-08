@@ -8,7 +8,7 @@
 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createApp } from '../apps/server/src/app.js'
+import { createApp } from '../../apps/server/src/app.js'
 
 let pass = 0
 let fail = 0

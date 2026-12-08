@@ -14,9 +14,9 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { rm, readFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
-import { cleanPdfToMarkdown, countCleanCache, writeCleanMarkdown } from '../packages/core/src/ingest/vision-clean.js'
-import { resolveRenderPython } from '../packages/core/src/ingest/vision-ocr.js'
-import { splitMarkdownPages } from '../packages/core/src/ingest/parse.js'
+import { cleanPdfToMarkdown, countCleanCache, writeCleanMarkdown } from '../../packages/core/src/ingest/vision-clean.js'
+import { resolveRenderPython } from '../../packages/core/src/ingest/vision-ocr.js'
+import { splitMarkdownPages } from '../../packages/core/src/ingest/parse.js'
 
 interface Args {
   file: string

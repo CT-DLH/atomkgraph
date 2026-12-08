@@ -16,7 +16,7 @@
 
 import { join } from 'node:path'
 import { readFileSync, writeFileSync } from 'node:fs'
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
 import {
   analyzeGraph,
   proposeOptimizations,
@@ -29,10 +29,10 @@ import {
   type OptimizeTier,
   type OptimizeProposal,
   type ScopeResolution,
-} from '../packages/core/src/ingest/kg-optimizer.js'
-import { RepairService } from '../packages/core/src/services/repair-service.js'
-import { proposeByLlm, LLM_OPTIMIZER_VERSION } from '../packages/core/src/ingest/kg-llm-optimize.js'
-import { refineLevel } from '../packages/core/src/ingest/kg-llm-refine.js'
+} from '../../packages/core/src/ingest/kg-optimizer.js'
+import { RepairService } from '../../packages/core/src/services/repair-service.js'
+import { proposeByLlm, LLM_OPTIMIZER_VERSION } from '../../packages/core/src/ingest/kg-llm-optimize.js'
+import { refineLevel } from '../../packages/core/src/ingest/kg-llm-refine.js'
 
 const argv = process.argv.slice(2)
 const flag = (n: string): boolean => argv.includes(`--${n}`)
@@ -52,6 +52,15 @@ const multi = (n: string): string[] => {
 const dbPath = opt('db') ?? join(process.cwd(), 'apps/server/data/atomkgraph.db')
 const mode = argv[0] ?? 'scan'
 const planPath = opt('plan') ?? 'scripts/output/optimize-plan.json'
+
+// `dedup` / `refine` 要调模型，而模型配置来自 `.env`。CLI 每次都是新进程，
+// 不主动读一遍就永远判「未配置」——这两个模式等于永远跑不起来
+// （实测：直接跑 dedup 报「需要可用的对话模型」）。scan/propose/apply 不受影响。
+try {
+  process.loadEnvFile(join(process.cwd(), '.env'))
+} catch {
+  // 没有 .env 就按现有环境变量跑（CI / 容器里用真环境变量）
+}
 
 const db = openDatabase(dbPath)
 // 显式标注类型（不是靠推断），否则 TS 的控制流分析不认「调用后不可达」，

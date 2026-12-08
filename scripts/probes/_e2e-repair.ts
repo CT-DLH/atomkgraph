@@ -5,8 +5,8 @@
 
 import { rmSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { openDatabase, RepairService, contentHash } from '../packages/core/src/index.js'
-import { RelationRepository } from '../packages/core/src/repositories/relation-repo.js'
+import { openDatabase, RepairService, contentHash } from '../../packages/core/src/index.js'
+import { RelationRepository } from '../../packages/core/src/repositories/relation-repo.js'
 
 const SRC = join(process.cwd(), 'apps/server/data/atomkgraph.db')
 const TMP = join(process.cwd(), 'scripts/output/_e2e-repair.db')

@@ -1,4 +1,4 @@
-import { openDatabase } from '../packages/core/src/db/connection.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
 const db = openDatabase('apps/server/data/atomkgraph.db')
 const g = (sql: string) => { try { return db.prepare(sql).all() } catch (e) { return [{ err: (e as Error).message }] } }
 console.log('schema_version:', g("select value from meta where key='schema_version'"))

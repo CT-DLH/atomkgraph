@@ -9,9 +9,9 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { parseFile } from '../packages/core/src/ingest/parse.js'
-import { assembleQuestions, layoutDocument, layoutToSegments } from '../packages/core/src/ingest/layout.js'
-import { attachFigures, extractFigures, summarizeFigures } from '../packages/core/src/ingest/figures.js'
+import { parseFile } from '../../packages/core/src/ingest/parse.js'
+import { assembleQuestions, layoutDocument, layoutToSegments } from '../../packages/core/src/ingest/layout.js'
+import { attachFigures, extractFigures, summarizeFigures } from '../../packages/core/src/ingest/figures.js'
 
 interface Args {
   file: string

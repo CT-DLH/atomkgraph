@@ -86,7 +86,7 @@ function runVizIngest(ids, { apply = false, judgeOnly = false, force = false } =
 function dbQuery(sql) {
   // 用 tsx 跑一小段，复用项目自己的连接配置（不额外引 better-sqlite3 路径）
   const script = `
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
 const db = openDatabase(${JSON.stringify(DB_PATH)})
 const rows = db.prepare(${JSON.stringify(sql)}).all()
 closeDatabase()

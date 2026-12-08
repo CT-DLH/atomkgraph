@@ -20,9 +20,9 @@ import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
-import { CLEAN_VERSION, normalizeCleanOutput } from '../packages/core/src/ingest/vision-clean.js'
-import { chatDetailed, loadVisionConfig, type ChatMessage } from '../packages/core/src/llm/client.js'
-import { withTransientRetry } from '../packages/core/src/llm/retry.js'
+import { CLEAN_VERSION, normalizeCleanOutput } from '../../packages/core/src/ingest/vision-clean.js'
+import { chatDetailed, loadVisionConfig, type ChatMessage } from '../../packages/core/src/llm/client.js'
+import { withTransientRetry } from '../../packages/core/src/llm/retry.js'
 
 /** 与 `CLEAN_SYSTEM_PROMPT` 规则等价的精简版：删解释、留硬约定。 */
 export const CONDENSED_SYSTEM_PROMPT = `你是教材版面清洗器。看页面图片，输出这一页的干净 Markdown，不要任何解释、JSON 或代码围栏。

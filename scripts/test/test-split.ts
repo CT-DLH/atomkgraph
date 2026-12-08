@@ -4,9 +4,9 @@
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { resolve, basename } from 'node:path'
-import { chat, loadConfig } from './lib/llm.js'
-import { SPLIT_SYSTEM_PROMPT, buildSplitUserPrompt } from './lib/split-prompt.js'
-import { contentHash } from '../packages/core/src/mastery.js'
+import { chat, loadConfig } from '../lib/llm.js'
+import { SPLIT_SYSTEM_PROMPT, buildSplitUserPrompt } from '../lib/split-prompt.js'
+import { contentHash } from '../../packages/core/src/mastery.js'
 
 interface SplitNode {
   title: string

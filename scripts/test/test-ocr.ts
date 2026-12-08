@@ -23,8 +23,8 @@ try {
   // 没有 .env 也能跑：§6 会按探测结果跳过或失败，§1–§5 用假侧车不依赖引擎
 }
 
-import { OcrError, ocrPdf, type OcrResult, type OcrRunner } from '../packages/core/src/ingest/ocr.js'
-import { parseFile, type ParseOptions } from '../packages/core/src/ingest/parse.js'
+import { OcrError, ocrPdf, type OcrResult, type OcrRunner } from '../../packages/core/src/ingest/ocr.js'
+import { parseFile, type ParseOptions } from '../../packages/core/src/ingest/parse.js'
 
 let pass = 0
 let fail = 0

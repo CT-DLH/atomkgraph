@@ -12,13 +12,13 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openDatabase, closeDatabase, type DB } from '../packages/core/src/db/connection.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
+import { openDatabase, closeDatabase, type DB } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
 import {
   KnowledgeMerger,
   type MergeInputNode,
   type MergePlan,
-} from '../packages/core/src/ingest/knowledge-merge.js'
+} from '../../packages/core/src/ingest/knowledge-merge.js'
 import {
   cosine,
   recallTopK,
@@ -27,12 +27,12 @@ import {
   semanticReconcile,
   buildSemanticPrompt,
   titlePrefixMatch,
-} from '../packages/core/src/ingest/semantic-match.js'
-import { indexedItems } from '../packages/core/src/ingest/indexed-json.js'
-import { alignTitles, applyAlign } from '../packages/core/src/ingest/align-titles.js'
-import { collectExistingNodes } from '../packages/core/src/ingest/unified.js'
-import type { ChatFn } from '../packages/core/src/ingest/extract.js'
-import { embedTexts } from '../packages/core/src/llm/embedding.js'
+} from '../../packages/core/src/ingest/semantic-match.js'
+import { indexedItems } from '../../packages/core/src/ingest/indexed-json.js'
+import { alignTitles, applyAlign } from '../../packages/core/src/ingest/align-titles.js'
+import { collectExistingNodes } from '../../packages/core/src/ingest/unified.js'
+import type { ChatFn } from '../../packages/core/src/ingest/extract.js'
+import { embedTexts } from '../../packages/core/src/llm/embedding.js'
 
 let pass = 0
 let fail = 0

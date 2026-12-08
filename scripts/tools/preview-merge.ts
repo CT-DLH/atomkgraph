@@ -9,9 +9,9 @@
 
 import { readFileSync, unlinkSync, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { openDatabase, closeDatabase, type DB } from '../packages/core/src/db/connection.js'
-import { applyUnifiedPlan, type UnifiedPlan } from '../packages/core/src/ingest/unified.js'
-import { mergeKey, type MergePlan } from '../packages/core/src/ingest/knowledge-merge.js'
+import { openDatabase, closeDatabase, type DB } from '../../packages/core/src/db/connection.js'
+import { applyUnifiedPlan, type UnifiedPlan } from '../../packages/core/src/ingest/unified.js'
+import { mergeKey, type MergePlan } from '../../packages/core/src/ingest/knowledge-merge.js'
 
 const args = process.argv.slice(2)
 const planPath = args.find((a) => !a.startsWith('--'))

@@ -1,6 +1,6 @@
 // 历史版本（knowledge_revision）端到端测试
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
 
 let pass = 0, fail = 0
 function assert(c: boolean, m: string) { if (c) { pass++; console.log('  ok', m) } else { fail++; console.log('  FAIL', m) } }

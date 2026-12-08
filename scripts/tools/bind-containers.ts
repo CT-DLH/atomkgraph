@@ -11,7 +11,7 @@
 // 孙节点不用动——它们的父是子节点的占位键，apply 时会解析成真实 id。
 
 import { readFileSync, writeFileSync } from 'node:fs'
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
 
 const [, , inPath, outPath] = process.argv
 if (!inPath || !outPath) {

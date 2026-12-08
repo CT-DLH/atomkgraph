@@ -11,10 +11,10 @@
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeRepository } from '../packages/core/src/repositories/knowledge-repo.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { KnowledgeMerger, type MergeInputNode } from '../packages/core/src/ingest/knowledge-merge.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeRepository } from '../../packages/core/src/repositories/knowledge-repo.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { KnowledgeMerger, type MergeInputNode } from '../../packages/core/src/ingest/knowledge-merge.js'
 
 const REAL = join(process.cwd(), 'apps/server/data/atomkgraph.db')
 const PARENT = 'kn_342c7beab45a4c39'

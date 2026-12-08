@@ -2,7 +2,7 @@
 // 用注入的 mock 拆解器，不依赖 LLM API key。
 // 运行：npx tsx scripts/test-draft-publish.ts
 
-import { openDatabase, DraftService, KnowledgeRepository, type SplitNode } from '../packages/core/src/index.js'
+import { openDatabase, DraftService, KnowledgeRepository, type SplitNode } from '../../packages/core/src/index.js'
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`断言失败: ${msg}`)

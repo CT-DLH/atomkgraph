@@ -20,16 +20,16 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { SCHEMA_VERSION } from '../packages/core/src/db/schema.js'
-import type { DB } from '../packages/core/src/db/connection.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { SCHEMA_VERSION } from '../../packages/core/src/db/schema.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
 import {
   gradeSubQuestions,
   KnowledgeService,
   QuizService,
   normalizeSubQuestions,
-} from '../packages/core/src/index.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
+} from '../../packages/core/src/index.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
 
 let ok = 0
 let bad = 0

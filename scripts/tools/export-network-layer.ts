@@ -1,5 +1,5 @@
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { PdfExportService } from '../packages/core/src/services/pdf-export-service.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { PdfExportService } from '../../packages/core/src/services/pdf-export-service.js'
 import { writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 

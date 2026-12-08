@@ -1,0 +1,10 @@
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+const db = openDatabase('apps/server/data/atomkgraph.db')
+const r = db.prepare('select knowledge_id,title,parent_id from knowledge where knowledge_id=?').get('kn_480d1f804e8e4f59')
+console.log('挂载点:', r)
+const kids = db.prepare('select k.knowledge_id,k.title,(select count(*) from knowledge c where c.parent_id=k.knowledge_id) cc from knowledge k where parent_id=?').all('kn_480d1f804e8e4f59')
+console.log(kids.map((k: any) => `${k.knowledge_id} ${k.title} cc=${k.cc}`).join('\n'))
+console.log('总节点', (db.prepare('select count(*) n from knowledge').get() as any).n)
+console.log('题目', (db.prepare('select count(*) n from question').get() as any).n)
+const dup = db.prepare("select knowledge_id,title from knowledge where title like '%应用层%'").all()
+console.log('含「应用层」:', dup.map((d: any) => d.knowledge_id + ' ' + d.title).join(' | '))

@@ -5,9 +5,9 @@
 //
 // 运行：npx tsx scripts/test-reconcile-update.ts
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { reconcileUpdates, RECONCILE_SYSTEM_PROMPT, RECONCILE_VERSION } from '../packages/core/src/ingest/reconcile-update.js'
-import type { MergeInputNode } from '../packages/core/src/ingest/knowledge-merge.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { reconcileUpdates, RECONCILE_SYSTEM_PROMPT, RECONCILE_VERSION } from '../../packages/core/src/ingest/reconcile-update.js'
+import type { MergeInputNode } from '../../packages/core/src/ingest/knowledge-merge.js'
 
 let passed = 0
 function assert(cond: unknown, msg: string): void {

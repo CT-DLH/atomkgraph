@@ -15,9 +15,9 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { closeDatabase, openDatabase } from '../packages/core/src/db/connection.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
-import type { UnifiedPlan } from '../packages/core/src/ingest/unified.js'
+import { closeDatabase, openDatabase } from '../../packages/core/src/db/connection.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
+import type { UnifiedPlan } from '../../packages/core/src/ingest/unified.js'
 
 interface Args {
   dbPath: string

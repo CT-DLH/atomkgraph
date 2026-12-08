@@ -3,9 +3,9 @@
 
 import { writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { sm2Update, deriveMastery, isDue, INITIAL_SM2 } from '../packages/core/src/sm2.js'
-import type { SM2State } from '../packages/core/src/sm2.js'
-import { aggregateMastery, inferFromParent } from '../packages/core/src/mastery.js'
+import { sm2Update, deriveMastery, isDue, INITIAL_SM2 } from '../../packages/core/src/sm2.js'
+import type { SM2State } from '../../packages/core/src/sm2.js'
+import { aggregateMastery, inferFromParent } from '../../packages/core/src/mastery.js'
 
 function assert(cond: boolean, msg: string) {
   if (!cond) throw new Error(`断言失败：${msg}`)

@@ -1,10 +1,10 @@
 // 模型轮换单测：失败换模型、记住成功者、空正文/非 JSON 也算失败、冷却与恢复。
 // 全部用注入的 invoke 替身，不打网络。
 
-import { createRotatingChat, resolveModelChain, DEFAULT_FALLBACK_MODELS, modelProfileOf, type InvokeFn, type RotateEvent } from '../packages/core/src/llm/rotate.js'
-import { chat } from '../packages/core/src/llm/client.js'
-import { extractSectionGuide, extractSectionKnowledge } from '../packages/core/src/ingest/extract-knowledge.js'
-import type { FlatSection } from '../packages/core/src/ingest/outline.js'
+import { createRotatingChat, resolveModelChain, DEFAULT_FALLBACK_MODELS, modelProfileOf, type InvokeFn, type RotateEvent } from '../../packages/core/src/llm/rotate.js'
+import { chat } from '../../packages/core/src/llm/client.js'
+import { extractSectionGuide, extractSectionKnowledge } from '../../packages/core/src/ingest/extract-knowledge.js'
+import type { FlatSection } from '../../packages/core/src/ingest/outline.js'
 
 let pass = 0
 let fail = 0

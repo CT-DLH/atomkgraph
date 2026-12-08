@@ -8,19 +8,19 @@
 //
 // 跑法：node node_modules/tsx/dist/cli.mjs scripts/test-question-order.ts
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
-import { linkQuestions, applyLinks } from '../packages/core/src/ingest/link.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
+import { linkQuestions, applyLinks } from '../../packages/core/src/ingest/link.js'
 import {
   compareQuestions,
   questionTier,
   questionOrderSql,
   TIER_RANK,
   type QuestionTier,
-} from '../packages/shared/src/question-order.js'
-import type { DB } from '../packages/core/src/db/connection.js'
-import type { ChatFn } from '../packages/core/src/ingest/extract.js'
+} from '../../packages/shared/src/question-order.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
+import type { ChatFn } from '../../packages/core/src/ingest/extract.js'
 
 let pass = 0
 let fail = 0
@@ -94,9 +94,29 @@ assert(qs.liveKnowledgeIds(qLinked.question_id).length === 1, '2-1 正常关联 
 assert(qs.findKnowledgeIds(qLinked.question_id).length === 1, '2-2 原始读法也返回 1 条')
 assert(qs.staleLinkCount(qLinked.question_id) === 0, '2-3 无失效关联')
 
-// 软删被关联的知识点：边**刻意保留**（可恢复），读路径必须过滤
-ks.remove(childA.knowledge_id)
-assert(qs.findKnowledgeIds(qLinked.question_id).length === 1, '2-4 软删后原始读法仍看到那条边（刻意保留）')
+// 软删被关联的知识点：边**刻意保留**（可恢复），读路径必须过滤。
+//
+// ⚠️ 这里必须用**裸 SQL**，不能走 `ks.remove()`：服务层自 R61 起会在软删前把
+// 「只挂本节点」的题改挂父节点（`planQuestionReassign` → `applyQuestionReassign`），
+// 于是根本不产生失效边。失效边是**历史脏数据/异常路径**的形态（父节点也没了、
+// 或旧版本直接改 deleted_at），R61 的读路径过滤针对的正是它。
+// 用服务层软删会造成 2-4~2-12 全红——那是测试与实现脱节，不是回归（2026-12-07 实测）。
+const softDeleteRaw = (id: string): void => {
+  db.prepare('UPDATE knowledge SET deleted_at = ? WHERE knowledge_id = ?').run(new Date().toISOString(), id)
+}
+
+// 先验证服务层的新语义：软删叶子时，只挂它的题改挂到父，而不是留死边。
+const qReassign = qs.create({ content: '奈奎斯特采样定理的适用条件', relate_knowledge_ids: [childB.knowledge_id] })
+ks.remove(childB.knowledge_id)
+assert(
+  qs.liveKnowledgeIds(qReassign.question_id).join() === parent.knowledge_id,
+  '2-0a 服务层软删叶子 → 题自动改挂父节点（不留失效边）',
+  qs.liveKnowledgeIds(qReassign.question_id),
+)
+assert(qs.staleLinkCount(qReassign.question_id) === 0, '2-0b 改挂后没有失效关联')
+
+softDeleteRaw(childA.knowledge_id)
+assert(qs.findKnowledgeIds(qLinked.question_id).length === 1, '2-4 裸软删后原始读法仍看到那条边（刻意保留）')
 assert(qs.liveKnowledgeIds(qLinked.question_id).length === 0, '2-5 活关联归 0（这是修复核心）')
 assert(qs.staleLinkCount(qLinked.question_id) === 1, '2-6 失效关联计数为 1')
 
@@ -123,14 +143,18 @@ assert(
   '2-11 恢复后 deepestKnowledgeId 正确指向它',
 )
 
-// 再次软删，准备挂载测试
-ks.remove(childA.knowledge_id)
+// 再次裸软删，准备挂载测试（同样不能走服务层，否则会被改挂到父）
+softDeleteRaw(childA.knowledge_id)
 assert(qs.liveKnowledgeIds(qLinked.question_id).length === 0, '2-12 再次软删后活关联归 0')
 
 // ===========================================================================
 // §3 挂载：失效边不再导致「永久跳过」
 // ===========================================================================
 console.log('\n[R61] §3 linkQuestions 对失效关联的题不再永久跳过')
+
+// 挂载要有一个**活**候选节点：上面 childA/childB 都被软删了，只剩父节点时
+// outline 里没有叶子可挂，模型给的 K2 会因「不存在」被丢弃（实测）。
+const childC = ks.create({ title: '香农定理（重新录入）', parent_id: parent.knowledge_id })
 
 // 假模型：固定给「香农定理」这个节点（树里的 K 编号由 buildKnowledgeOutline 生成，
 // 这里不依赖具体编号——只断言「有 picks」即可，编号正确性由 test-ingest 覆盖）。
@@ -157,7 +181,7 @@ assert(linkRes.decisions[0]!.picks.length > 0, '3-3 拿到了挂载建议', link
 // 而**有活关联**的题仍然要跳过（这是原本就正确的保护，不能被改坏）
 const writeBack = applyLinks(db, linkRes.decisions, () => qLinked.question_id, { source: 'ai' })
 assert(writeBack.links > 0, '3-4 挂载边写进库', writeBack.links)
-assert(qs.liveKnowledgeIds(qLinked.question_id).length > 0, '3-5 现在有活关联了')
+assert(qs.liveKnowledgeIds(qLinked.question_id).includes(childC.knowledge_id), '3-5 现在有活关联了（挂到重新录入的叶子）')
 
 const second = await linkQuestions(
   db,

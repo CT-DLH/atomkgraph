@@ -8,14 +8,14 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openDatabase, type DB } from '../packages/core/src/db/connection.js'
-import type { LLMConfig } from '../packages/core/src/llm/client.js'
-import { KnowledgeRepository } from '../packages/core/src/repositories/knowledge-repo.js'
-import { DraftRepository } from '../packages/core/src/repositories/draft-repo.js'
-import { DraftNodeRepository } from '../packages/core/src/repositories/draft-node-repo.js'
-import { ApplyBatchRepository } from '../packages/core/src/repositories/apply-batch-repo.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { DraftLocateService, mergeContent, splitByLength, type LocateHit } from '../packages/core/src/services/draft-locate-service.js'
+import { openDatabase, type DB } from '../../packages/core/src/db/connection.js'
+import type { LLMConfig } from '../../packages/core/src/llm/client.js'
+import { KnowledgeRepository } from '../../packages/core/src/repositories/knowledge-repo.js'
+import { DraftRepository } from '../../packages/core/src/repositories/draft-repo.js'
+import { DraftNodeRepository } from '../../packages/core/src/repositories/draft-node-repo.js'
+import { ApplyBatchRepository } from '../../packages/core/src/repositories/apply-batch-repo.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { DraftLocateService, mergeContent, splitByLength, type LocateHit } from '../../packages/core/src/services/draft-locate-service.js'
 
 let pass = 0
 let fail = 0
@@ -35,7 +35,7 @@ function eq<T>(name: string, actual: T, expected: T): void {
 const FAKE_CFG = { model: 'fake', apiKey: 'x', baseUrl: 'http://x' } as unknown as LLMConfig
 
 /** 假的 chat：按队列返回预设 JSON。 */
-function scriptedChat(replies: string[]): typeof import('../packages/core/src/llm/client.js').chatDetailed {
+function scriptedChat(replies: string[]): typeof import('../../packages/core/src/llm/client.js').chatDetailed {
   let i = 0
   return (async () => {
     const content = replies[Math.min(i++, replies.length - 1)] ?? '{}'

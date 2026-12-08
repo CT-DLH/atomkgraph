@@ -129,6 +129,26 @@ async function main(): Promise<void> {
   check('1-15 标题被打烂成一个汉字也认（5.4组-）', acrLabels.includes('5.4'), acrLabels)
   // 变异：knownParents 判据写成「有子节就无脑收」→ 小数行被当标题 → 红
   check('1-16 `5.5 GHz` 这种小数不当标题', !acrLabels.includes('5.5'), acrLabels)
+  // 真实数据（第6章）：`6.4.3SMTP 和 POP3` 汉字只有「和」一个、编号下又没有子节，
+  // 靠 cjkCount≥2 会整节并进上一节（6.4.2 从 1053 字涨到 2798）。判据是「纯大写缩写」。
+  // 变异：把 looksAcronym 去掉 → 1-16b 红；把「不含小写」去掉 → 1-16 红（GHz）。
+  const acr2 = [
+    '<!-- page 296 -->',
+    '第6章应用层',
+    '6.4电子邮件',
+    '6.4.1电子邮件系统的组成结构',
+    `${BODY}`,
+    '6.4.2电子邮件格式与MIME',
+    `${BODY}`,
+    '6.4.3SMTP 和 POP3',
+    `${BODY}`,
+    '6.4.4本节习题精选',
+    `${BODY}`,
+  ].join('\n')
+  const acr2Secs = flattenOutline(buildOutline(docOf(acr2)))
+  const acr2Labels = acr2Secs.map((s) => s.label)
+  check('1-16b 汉字只剩一个也认（6.4.3SMTP 和 POP3）', acr2Labels.includes('6.4.3'), acr2Labels)
+  eq('1-16c 该节标题是缩写形态', acr2Secs.find((s) => s.label === '6.4.3')?.title, 'SMTP 和 POP3')
 
   // 按章切出来的清洗产物（vision-clean）：文档开头就是章标题，紧跟其后是「考纲内容」这类
   // 短条目，不是 ≥25 字的正文。早先 findBodyStart 会一路滑到第一个正文小节、把章标题切掉，

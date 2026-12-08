@@ -21,8 +21,8 @@
 
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { chatDetailed, type LLMConfig } from '../packages/core/src/llm/client.js'
-import { QUESTION_EXTRACT_SYSTEM_PROMPT, buildQuestionExtractUserPrompt } from '../packages/core/src/llm/question-extract-prompt.js'
+import { chatDetailed, type LLMConfig } from '../../packages/core/src/llm/client.js'
+import { QUESTION_EXTRACT_SYSTEM_PROMPT, buildQuestionExtractUserPrompt } from '../../packages/core/src/llm/question-extract-prompt.js'
 
 process.loadEnvFile(join(process.cwd(), '.env'))
 const API_KEY = process.env.NVIDIA_API_KEY ?? ''

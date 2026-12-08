@@ -14,8 +14,8 @@
 //   5. 输出 PNG：平地绿（城市区）+ 山丘 + 河湖 + 知识点城市点
 
 import { readFileSync, writeFileSync } from 'node:fs'
-import { Simplex, fbm } from '../packages/graph-engine/src/terrain.js'
-import { computeTreeLayout, buildPartitionLevels } from '../packages/graph-engine/src/index.js'
+import { Simplex, fbm } from '../../packages/graph-engine/src/terrain.js'
+import { computeTreeLayout, buildPartitionLevels } from '../../packages/graph-engine/src/index.js'
 
 // ---------------------------------------------------- 数据
 const raw = JSON.parse(readFileSync('./scripts/_kns.json', 'utf8')) as Array<{

@@ -11,8 +11,8 @@ import {
   normalizeImageLinks,
   KNOWLEDGE_FIGURE_VERSION,
   type SectionFigure,
-} from '../packages/core/src/ingest/knowledge-figures.js'
-import type { SplitNode } from '../packages/core/src/services/import-service.js'
+} from '../../packages/core/src/ingest/knowledge-figures.js'
+import type { SplitNode } from '../../packages/core/src/services/import-service.js'
 
 let passed = 0
 function assert(cond: unknown, msg: string): void {

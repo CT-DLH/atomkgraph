@@ -8,21 +8,21 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openDatabase, type DB } from '../packages/core/src/db/connection.js'
-import type { LLMConfig } from '../packages/core/src/llm/client.js'
-import { KnowledgeRepository } from '../packages/core/src/repositories/knowledge-repo.js'
-import { DraftRepository } from '../packages/core/src/repositories/draft-repo.js'
-import { DraftNodeRepository } from '../packages/core/src/repositories/draft-node-repo.js'
-import { ApplyBatchRepository } from '../packages/core/src/repositories/apply-batch-repo.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { DraftLocateService } from '../packages/core/src/services/draft-locate-service.js'
+import { openDatabase, type DB } from '../../packages/core/src/db/connection.js'
+import type { LLMConfig } from '../../packages/core/src/llm/client.js'
+import { KnowledgeRepository } from '../../packages/core/src/repositories/knowledge-repo.js'
+import { DraftRepository } from '../../packages/core/src/repositories/draft-repo.js'
+import { DraftNodeRepository } from '../../packages/core/src/repositories/draft-node-repo.js'
+import { ApplyBatchRepository } from '../../packages/core/src/repositories/apply-batch-repo.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { DraftLocateService } from '../../packages/core/src/services/draft-locate-service.js'
 import {
   countOccurrences,
   findMentions,
   titleVariants,
   validatePatch,
   type MentionCandidate,
-} from '../packages/core/src/ingest/consistency.js'
+} from '../../packages/core/src/ingest/consistency.js'
 
 let pass = 0
 let fail = 0

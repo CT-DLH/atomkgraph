@@ -14,11 +14,11 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openDatabase } from '../packages/core/src/db/connection.js'
-import { SCHEMA_VERSION } from '../packages/core/src/db/schema.js'
-import type { DB } from '../packages/core/src/db/connection.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { VisualizeService, statusLabel, type VizChatFn } from '../packages/core/src/services/visualize-service.js'
+import { openDatabase } from '../../packages/core/src/db/connection.js'
+import { SCHEMA_VERSION } from '../../packages/core/src/db/schema.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { VisualizeService, statusLabel, type VizChatFn } from '../../packages/core/src/services/visualize-service.js'
 import {
   VIZ_JUDGE_SYSTEM_PROMPT,
   VIZ_GEN_SYSTEM_PROMPT,
@@ -26,10 +26,10 @@ import {
   parseVizArtifact,
   auditHtml,
   VizRejectError,
-} from '../packages/core/src/llm/visualize-prompt.js'
+} from '../../packages/core/src/llm/visualize-prompt.js'
 // 上限常量的事实源在 shared（写入层的归一与这里的审核必须同源，否则一边拦一边丢）
-import { MAX_VISUAL_HTML_BYTES } from '../packages/shared/src/index.js'
-import type { ChatResult } from '../packages/core/src/llm/client.js'
+import { MAX_VISUAL_HTML_BYTES } from '../../packages/shared/src/index.js'
+import type { ChatResult } from '../../packages/core/src/llm/client.js'
 
 let pass = 0
 let failed = 0

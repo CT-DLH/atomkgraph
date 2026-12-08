@@ -12,17 +12,17 @@
 import { copyFileSync, existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
-import { KnowledgeService } from '../packages/core/src/services/knowledge-service.js'
-import { QuizService } from '../packages/core/src/services/quiz-service.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
+import { KnowledgeService } from '../../packages/core/src/services/knowledge-service.js'
+import { QuizService } from '../../packages/core/src/services/quiz-service.js'
 import {
   parseVariantSource,
   backfillVariants,
   listVariantFamilies,
   dedupeFamilies,
-} from '../packages/core/src/services/variant-service.js'
-import type { DB } from '../packages/core/src/db/connection.js'
+} from '../../packages/core/src/services/variant-service.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
 
 let pass = 0
 let fail = 0

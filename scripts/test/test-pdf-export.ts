@@ -14,7 +14,7 @@ import {
   QuestionRepository,
   PdfExportService,
   ExportService,
-} from '../packages/core/src/index.js'
+} from '../../packages/core/src/index.js'
 
 let pass = 0
 let failed = 0

@@ -15,7 +15,7 @@ import {
   type Point,
   type Territory,
   type TreeLayout,
-} from '../packages/graph-engine/src/index.js'
+} from '../../packages/graph-engine/src/index.js'
 
 let pass = 0
 let fail = 0
@@ -410,7 +410,7 @@ console.log('\n[B] terrain.ts 有机领土')
   assert(organic, '[B7] 边界发生有机形变（斜边占比 > 30%，非轴对齐迷宫）')
 
   // [B8] 单层入口一致
-  const { computeTerrain } = await import('../packages/graph-engine/src/index.js')
+  const { computeTerrain } = await import('../../packages/graph-engine/src/index.js')
   const single = computeTerrain(displayNodes, levels[0]!.partitions, levels[0]!.of)
   const singleViaHierarchy = computeTerrainHierarchy(displayNodes, [
     { partitions: levels[0]!.partitions, of: levels[0]!.of },
@@ -456,7 +456,7 @@ console.log('\n[C] viewport.ts 分档揭示（尺寸驱动按块判定）')
     REVEAL_STEP_PX,
     REVEAL_FADE_PX,
     NODE_REVEAL_PX,
-  } = await import('../packages/graph-engine/src/index.js')
+  } = await import('../../packages/graph-engine/src/index.js')
 
   // [C1] 分裂门槛随深度递增（越细的划分需要越宽裕的空间才可读）
   {

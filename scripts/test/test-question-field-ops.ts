@@ -14,11 +14,11 @@
 // 纯内存 DB，不依赖 LLM / 向量索引 / HTTP。
 // 运行：npx tsx scripts/test-question-field-ops.ts
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
-import { FieldOpError } from '../packages/shared/src/field-ops.js'
-import type { DB } from '../packages/core/src/db/connection.js'
-import type { Question } from '../packages/shared/src/types.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
+import { FieldOpError } from '../../packages/shared/src/field-ops.js'
+import type { DB } from '../../packages/core/src/db/connection.js'
+import type { Question } from '../../packages/shared/src/types.js'
 
 let pass = 0
 let failed = 0

@@ -30,7 +30,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 
-import { buildVizSrcdoc, type VizTheme } from '../packages/shared/src/viz-theme.js'
+import { buildVizSrcdoc, type VizTheme } from '../../packages/shared/src/viz-theme.js'
 import {
   FIGURE_SCENE_VERSION,
   parseFigureScene,
@@ -39,10 +39,10 @@ import {
   sceneCanvas,
   scenePrompt,
   sceneTexts,
-} from '../packages/core/src/ingest/figure-scene.js'
-import { chatDetailed, loadVisionConfig, type ChatMessage, type LLMConfig } from '../packages/core/src/llm/client.js'
-import { withTransientRetry } from '../packages/core/src/llm/retry.js'
-import { findBrowser } from '../packages/core/src/services/browser.js'
+} from '../../packages/core/src/ingest/figure-scene.js'
+import { chatDetailed, loadVisionConfig, type ChatMessage, type LLMConfig } from '../../packages/core/src/llm/client.js'
+import { withTransientRetry } from '../../packages/core/src/llm/retry.js'
+import { findBrowser } from '../../packages/core/src/services/browser.js'
 
 /** 改提示词 / 输出约定就 +1：旧缓存必须作废（否则「改了规则却没生效」）。 */
 export const REDRAW_VERSION = 1

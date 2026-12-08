@@ -14,9 +14,9 @@
 
 import { join } from 'node:path'
 import { writeFileSync } from 'node:fs'
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeRepository } from '../packages/core/src/repositories/knowledge-repo.js'
-import { VisualizeService, statusLabel, type VisualizeResult } from '../packages/core/src/services/visualize-service.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeRepository } from '../../packages/core/src/repositories/knowledge-repo.js'
+import { VisualizeService, statusLabel, type VisualizeResult } from '../../packages/core/src/services/visualize-service.js'
 
 interface Args {
   dbPath: string

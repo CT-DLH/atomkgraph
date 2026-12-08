@@ -10,10 +10,10 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import type { ChatFn } from '../packages/core/src/ingest/extract.js'
-import { containersAtLevel, sanitizeDecisions, refineLevel } from '../packages/core/src/ingest/kg-llm-refine.js'
-import { resolveScope } from '../packages/core/src/ingest/kg-optimizer.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import type { ChatFn } from '../../packages/core/src/ingest/extract.js'
+import { containersAtLevel, sanitizeDecisions, refineLevel } from '../../packages/core/src/ingest/kg-llm-refine.js'
+import { resolveScope } from '../../packages/core/src/ingest/kg-optimizer.js'
 
 let passed = 0
 function assert(cond: unknown, msg: string): void {

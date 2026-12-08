@@ -11,8 +11,8 @@ import {
   clusterNodesByPartition,
   convexHull,
   gridSizeForZoom,
-} from '../packages/graph-engine/src/index.js'
-import type { GraphNode, ParentMap } from '../packages/graph-engine/src/index.js'
+} from '../../packages/graph-engine/src/index.js'
+import type { GraphNode, ParentMap } from '../../packages/graph-engine/src/index.js'
 
 let pass = 0
 let fail = 0

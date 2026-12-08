@@ -5,7 +5,7 @@
 // 列表缩进 / 表格对齐，才是最容易翻车的地方。
 //
 // 运行：npx tsx scripts/test-md-roundtrip.ts   （需 server:3939 在跑）
-import { markdownToDoc, docToMarkdown } from '../apps/web/src/components/editor/markdown.js'
+import { markdownToDoc, docToMarkdown } from '../../apps/web/src/components/editor/markdown.js'
 
 const API = process.env.AKG_API ?? 'http://127.0.0.1:3939'
 

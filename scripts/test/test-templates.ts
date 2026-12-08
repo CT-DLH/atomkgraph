@@ -1,5 +1,5 @@
 // 讲解模板单测：类型匹配 + 父节点综述 + 提示渲染
-import { pickTemplate, renderTemplateHint, TEMPLATES } from '../packages/core/src/llm/explain-templates.js'
+import { pickTemplate, renderTemplateHint, TEMPLATES } from '../../packages/core/src/llm/explain-templates.js'
 
 let pass = 0, fail = 0
 function assert(c: boolean, m: string) {

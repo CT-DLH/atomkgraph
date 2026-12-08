@@ -2,10 +2,10 @@
 // 用确定性 mock embedding（字符 bigram hashing + L2 归一化），共享词汇多则距离小。
 // 运行：npx tsx scripts/test-question-search.ts
 
-import { openDatabase, closeDatabase } from '../packages/core/src/db/connection.js'
-import { KnowledgeRepository } from '../packages/core/src/repositories/knowledge-repo.js'
-import { QuestionRepository } from '../packages/core/src/repositories/question-repo.js'
-import { QuestionSearchService } from '../packages/core/src/services/question-search-service.js'
+import { openDatabase, closeDatabase } from '../../packages/core/src/db/connection.js'
+import { KnowledgeRepository } from '../../packages/core/src/repositories/knowledge-repo.js'
+import { QuestionRepository } from '../../packages/core/src/repositories/question-repo.js'
+import { QuestionSearchService } from '../../packages/core/src/services/question-search-service.js'
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`断言失败: ${msg}`)

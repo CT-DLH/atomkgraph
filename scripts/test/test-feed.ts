@@ -2,8 +2,8 @@
 // 纯内存 DB，不依赖 LLM 与向量索引。
 // 运行：npx tsx scripts/test-feed.ts
 
-import { openDatabase, KnowledgeService, TagRepository, type SplitNode } from '../packages/core/src/index.js'
-import { ImportService } from '../packages/core/src/services/import-service.js'
+import { openDatabase, KnowledgeService, TagRepository, type SplitNode } from '../../packages/core/src/index.js'
+import { ImportService } from '../../packages/core/src/services/import-service.js'
 
 function assert(cond: unknown, msg: string): void {
   if (!cond) throw new Error(`断言失败: ${msg}`)
