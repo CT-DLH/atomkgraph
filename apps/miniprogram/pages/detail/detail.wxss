@@ -1,0 +1,102 @@
+/* 面包屑 */
+.crumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 0 8rpx 18rpx;
+  font-size: 25rpx;
+  color: #6b7280;
+}
+
+.crumb-item {
+  max-width: 260rpx;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.crumb-item.current {
+  color: #1f2328;
+  font-weight: 500;
+}
+
+.crumb-sep {
+  margin: 0 10rpx;
+  color: #d1d5db;
+}
+
+/* 正文块 */
+.meta {
+  margin-top: 16rpx;
+}
+
+.content {
+  margin-top: 24rpx;
+  /* rich-text 里的图片不超出屏宽 */
+  word-break: break-word;
+}
+
+.content image {
+  max-width: 100%;
+}
+
+/* 子知识点 */
+.child-hint {
+  font-size: 25rpx;
+  color: #9ca3af;
+  margin-top: 8rpx;
+}
+
+.children-title {
+  padding: 16rpx 28rpx 8rpx;
+  font-size: 24rpx;
+  font-weight: 600;
+  color: #6b7280;
+}
+
+.child-row {
+  display: flex;
+  align-items: center;
+  min-height: 84rpx;
+  padding: 0 28rpx;
+  border-top: 1rpx solid #f4f5f7;
+}
+
+.child-row:active {
+  background: #fafbfc;
+}
+
+.child-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 30rpx;
+  color: #1f2328;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.child-arrow {
+  font-size: 38rpx;
+  color: #d1d5db;
+  line-height: 1;
+}
+
+/* 做题入口 */
+.quiz-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.quiz-title {
+  font-size: 32rpx;
+  font-weight: 600;
+  color: #2563eb;
+}
+
+.quiz-arrow {
+  font-size: 44rpx;
+  color: #d1d5db;
+  line-height: 1;
+}

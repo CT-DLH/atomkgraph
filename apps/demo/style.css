@@ -1,0 +1,469 @@
+/* 手机优先：所有尺寸按 375px 宽设计，靠 rem/% 自适应。 */
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: #f7f8fa;
+  color: #1f2328;
+  font-size: 15px;
+  line-height: 1.6;
+  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  max-width: 640px; /* 桌面打开时也不至于拉成一行字 */
+  margin: 0 auto;
+  min-height: 100vh;
+  background: #f7f8fa;
+  position: relative;
+}
+
+/* ---- 顶部导航 ---- */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 48px;
+  padding: 0 14px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid #eef0f2;
+}
+
+.topbar-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 16px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.back-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  margin-left: -6px;
+  border: 0;
+  background: transparent;
+  font-size: 22px;
+  color: #1f2328;
+  cursor: pointer;
+  padding: 0;
+}
+
+/* ---- 页面容器 ---- */
+.page {
+  padding: 12px 12px 80px;
+}
+
+/* ---- 卡片 ---- */
+.card {
+  background: #fff;
+  border-radius: 12px;
+  padding: 16px;
+  margin-bottom: 12px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+}
+
+/* ---- 知识点树 ---- */
+.tree-row {
+  display: flex;
+  align-items: center;
+  min-height: 46px;
+  border-bottom: 1px solid #f4f5f7;
+}
+
+.tree-row:last-child {
+  border-bottom: 0;
+}
+
+.tree-arrow {
+  flex: 0 0 26px;
+  text-align: center;
+  color: #9ca3af;
+  font-size: 12px;
+  user-select: none;
+  cursor: pointer;
+  padding: 12px 0;
+}
+
+.tree-arrow.empty {
+  visibility: hidden;
+}
+
+.tree-main {
+  flex: 1;
+  min-width: 0;
+  padding: 11px 8px 11px 0;
+  cursor: pointer;
+}
+
+.tree-title {
+  font-size: 15px;
+  color: #1f2328;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-title.orphan {
+  color: #b45309;
+}
+
+.tree-meta {
+  font-size: 12px;
+  color: #9ca3af;
+  margin-top: 1px;
+}
+
+/* ---- 面包屑 ---- */
+.crumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px 10px;
+  font-size: 12.5px;
+  color: #6b7280;
+}
+
+.crumb-item {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.crumb-item.current {
+  color: #1f2328;
+  font-weight: 500;
+  cursor: default;
+}
+
+.crumb-sep {
+  color: #d1d5db;
+}
+
+/* ---- 正文 ---- */
+.article-title {
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.4;
+  margin: 0 0 10px;
+  color: #111;
+}
+
+.tag {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #eff6ff;
+  color: #2563eb;
+  font-size: 11.5px;
+  margin: 0 6px 4px 0;
+}
+
+.content {
+  margin-top: 14px;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+.content img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+
+/* 正文里的代码块可横向滚动，不撑破页面 */
+.content pre {
+  overflow-x: auto;
+}
+
+/* ---- 做题入口 ---- */
+.entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+}
+
+.entry-title {
+  font-size: 15.5px;
+  font-weight: 600;
+  color: #2563eb;
+}
+
+.entry-sub {
+  font-size: 12.5px;
+  color: #6b7280;
+  margin-top: 2px;
+}
+
+.entry-arrow {
+  font-size: 22px;
+  color: #d1d5db;
+  line-height: 1;
+}
+
+/* ---- 做题 ---- */
+.progress-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px 10px;
+  font-size: 12.5px;
+  color: #6b7280;
+}
+
+.progress-type {
+  color: #2563eb;
+  background: #eff6ff;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+}
+
+.stem {
+  font-size: 15.5px;
+  line-height: 1.7;
+  color: #111;
+}
+
+.option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border: 1.5px solid #e5e7eb;
+  border-radius: 10px;
+  margin-top: 10px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.option.picked {
+  border-color: #2563eb;
+  background: #eff6ff;
+}
+
+/* 正确选项：交卷后标绿 */
+.option.is-answer {
+  border-color: #16a34a;
+  background: #f0fdf4;
+}
+
+.option-key {
+  flex: 0 0 26px;
+  height: 26px;
+  line-height: 26px;
+  text-align: center;
+  border-radius: 50%;
+  background: #f3f4f6;
+  color: #4b5563;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.option.picked .option-key {
+  background: #2563eb;
+  color: #fff;
+}
+
+.option.is-answer .option-key {
+  background: #16a34a;
+  color: #fff;
+}
+
+.option-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 14.5px;
+  line-height: 1.6;
+  padding-top: 2px;
+}
+
+.answer-input {
+  width: 100%;
+  min-height: 100px;
+  margin-top: 12px;
+  padding: 12px;
+  border: 1.5px solid #e5e7eb;
+  border-radius: 10px;
+  font-size: 14.5px;
+  line-height: 1.6;
+  font-family: inherit;
+  background: #fafbfc;
+  resize: vertical;
+}
+
+.answer-input:focus {
+  outline: none;
+  border-color: #2563eb;
+  background: #fff;
+}
+
+/* ---- 判分 ---- */
+.result {
+  font-size: 16px;
+  font-weight: 600;
+  padding: 4px 0 8px;
+}
+
+.result.ok {
+  color: #16a34a;
+}
+
+.result.bad {
+  color: #dc2626;
+}
+
+.result.neutral {
+  color: #d97706;
+}
+
+.answer-line {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 13.5px;
+}
+
+.answer-label {
+  flex: 0 0 68px;
+  color: #6b7280;
+}
+
+.answer-value {
+  flex: 1;
+  color: #111;
+  font-weight: 600;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+.wrong-hint {
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: #b45309;
+}
+
+.section-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #6b7280;
+  margin-bottom: 6px;
+}
+
+.analysis {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #f1f2f4;
+}
+
+.analysis.pitfall {
+  border-top: 0;
+  margin-top: 10px;
+  padding: 12px;
+  background: #fffbeb;
+  border-radius: 10px;
+}
+
+/* ---- 按钮 ---- */
+.btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 46px;
+  margin-top: 14px;
+  border: 1.5px solid #e5e7eb;
+  border-radius: 10px;
+  background: #fff;
+  color: #1f2328;
+  font-size: 15.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.btn-primary {
+  background: #2563eb;
+  color: #fff;
+  border-color: #2563eb;
+}
+
+.btn:active {
+  opacity: 0.8;
+}
+
+.btn:disabled,
+.btn.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ---- 状态 ---- */
+.loading {
+  padding: 60px 20px;
+  text-align: center;
+  color: #9ca3af;
+  font-size: 13.5px;
+}
+
+.center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 50px 20px;
+  text-align: center;
+}
+
+.empty-title {
+  font-size: 15.5px;
+  color: #4b5563;
+  margin-bottom: 6px;
+}
+
+.empty-hint {
+  font-size: 13px;
+  color: #9ca3af;
+  line-height: 1.7;
+}
+
+.error-box {
+  background: #fef2f2;
+  border: 1.5px solid #fecaca;
+  border-radius: 10px;
+  padding: 14px;
+  color: #b91c1c;
+  font-size: 13.5px;
+  line-height: 1.7;
+}
+
+.error-title {
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.error-tip {
+  margin-top: 8px;
+  color: #7f1d1d;
+  font-size: 12.5px;
+}

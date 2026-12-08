@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      Material 亮色主题。用 NoActionBar 之外的系统 ActionBar 承载菜单
+      （设置服务器地址 / 刷新），比自绘标题栏少一堆兼容性坑。
+    -->
+    <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFFFFFFF</item>
+        <item name="android:statusBarColor">#FFFFFFFF</item>
+        <item name="android:navigationBarColor">#FFFFFFFF</item>
+        <item name="android:colorAccent">#FF2563EB</item>
+    </style>
+</resources>

@@ -1,0 +1,51 @@
+/* 树行：整行可点，箭头单独可点（catchtap 阻止冒泡） */
+.row {
+  display: flex;
+  align-items: center;
+  min-height: 88rpx;
+  padding-right: 24rpx;
+  border-bottom: 1rpx solid #f1f2f4;
+}
+
+.row:last-child {
+  border-bottom: 0;
+}
+
+.arrow {
+  width: 44rpx;
+  flex: 0 0 44rpx;
+  text-align: center;
+  color: #9ca3af;
+  font-size: 24rpx;
+}
+
+.arrow.placeholder {
+  /* 叶子节点占位，保证标题左对齐一致 */
+  visibility: hidden;
+}
+
+.row-main {
+  flex: 1;
+  min-width: 0;
+  padding: 18rpx 0;
+}
+
+.row-title {
+  font-size: 31rpx;
+  color: #1f2328;
+  line-height: 1.45;
+  /* 长标题单行省略，避免撑破布局 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-title.orphan {
+  color: #b45309;
+}
+
+.row-meta {
+  font-size: 23rpx;
+  color: #9ca3af;
+  margin-top: 4rpx;
+}

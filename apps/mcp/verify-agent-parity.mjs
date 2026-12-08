@@ -54,7 +54,7 @@ function sortKeys(v) {
 }
 const stable = (v) => JSON.stringify(sortKeys(v))
 
-/** 对外工具面：12 个 action 派发工具，顺序固定。 */
+/** 对外工具面：13 个 action 派发工具，顺序固定（2026-12 新增 akg_ingest 合并录入工具）。 */
 const EXPECTED = [
   'akg_health',
   'akg_knowledge',
@@ -67,6 +67,7 @@ const EXPECTED = [
   'akg_relation',
   'akg_draft',
   'akg_comment',
+  'akg_ingest',
   'akg_misc',
 ]
 /** 会写库的工具（前端据此在工具卡上标「写操作」）。 */
@@ -95,12 +96,12 @@ const mcpNames = mcpTools.map((t) => t.name)
 
 check(
   coreNames.join(',') === EXPECTED.join(','),
-  '[1a] ChatService 暴露的 12 个工具名与预期一致',
+  `[1a] ChatService 暴露的 ${EXPECTED.length} 个工具名与预期一致`,
   coreNames.join(', '),
 )
 check(
   mcpNames.join(',') === EXPECTED.join(','),
-  '[1b] MCP 暴露的 12 个工具名与预期一致',
+  `[1b] MCP 暴露的 ${EXPECTED.length} 个工具名与预期一致`,
   mcpNames.join(', '),
 )
 check(
@@ -178,15 +179,15 @@ check(
   }
   check(bad.length === 0, '[5a] 11 个合并工具的 action enum 齐备且未知 action 报错清晰', bad.join('; ') || '无异常')
 
-  // 63 个旧工具 = akg_health 直接暴露 + 62 个 action（目录构建时 findLegacy 已校验映射存在，
+  // 66 个旧工具 = akg_health 直接暴露 + 65 个 action（目录构建时 findLegacy 已校验映射存在，
   // 映射写错会在 createToolCatalog 阶段直接抛错，这里再核一遍数量对得上）。
   // 注意：enum 里是**动作名**（create / tree / …），不是旧工具名——所以数「动作总数」，
   // 不是数去重后的个数。
   const totalActions = merged.reduce((n, t) => n + (t.inputSchema?.properties?.action?.enum?.length ?? 0), 0)
-  check(LEGACY_TOOLS.length === 63, '[5b] 旧工具面共 63 个（规格自检用）', `实际 ${LEGACY_TOOLS.length}`)
+  check(LEGACY_TOOLS.length === 66, '[5b] 旧工具面共 66 个（规格自检用）', `实际 ${LEGACY_TOOLS.length}`)
   check(
-    totalActions === 62 && referenced.size >= 11,
-    '[5c] 62 个 action 恰好覆盖 akg_health 之外的旧工具',
+    totalActions === 65 && referenced.size >= 11,
+    `[5c] ${totalActions} 个 action 恰好覆盖 akg_health 之外的旧工具`,
     `动作总数 ${totalActions}（去重后动作名 ${referenced.size} 个）`,
   )
 }

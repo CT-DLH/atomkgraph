@@ -1,0 +1,103 @@
+<view class="page">
+  <view wx:if="{{error}}" class="error-box">
+    <view style="font-weight:600;margin-bottom:12rpx;">加载失败</view>
+    <view>{{error}}</view>
+    <view class="btn" style="margin-top:24rpx;" bindtap="retry">重试</view>
+  </view>
+
+  <view wx:elif="{{loading}}" class="loading">抽题中…</view>
+
+  <!-- 该知识点没有题目 -->
+  <view wx:elif="{{total === 0}}" class="card center">
+    <view class="empty-title">这个知识点还没有题目</view>
+    <view class="empty-hint">可以返回阅读正文，或到子知识点里找题。</view>
+  </view>
+
+  <block wx:else>
+    <!-- 进度 -->
+    <view class="progress-bar">
+      <view class="progress-text">第 {{index + 1}} / {{total}} 题</view>
+      <view class="progress-type">{{current.typeLabel}}</view>
+    </view>
+
+    <!-- 题干 -->
+    <view class="card">
+      <view class="stem">
+        <rich-text nodes="{{current.contentNodes}}" />
+      </view>
+
+      <!-- 选择题 + 判断题：选项的选中态/正确态都是 JS 预计算好的布尔值 -->
+      <view wx:if="{{isChoice}}" class="options">
+        <view
+          wx:for="{{options}}"
+          wx:key="key"
+          class="option {{item.picked ? 'picked' : ''}} {{item.isAnswer ? 'is-answer' : ''}}"
+          data-key="{{item.key}}"
+          bindtap="pickOption"
+        >
+          <view class="option-key">{{item.label}}</view>
+          <view class="option-text">
+            <rich-text wx:if="{{item.textNodes}}" nodes="{{item.textNodes}}" />
+            <text wx:else>{{item.text}}</text>
+          </view>
+        </view>
+      </view>
+
+      <!-- 简答/计算 -->
+      <view wx:else class="text-area-wrap">
+        <textarea
+          class="text-area"
+          value="{{textAnswer}}"
+          placeholder="在这里作答（可直接写算式）"
+          placeholder-class="ph"
+          bindinput="onTextInput"
+          disabled="{{submitted}}"
+          maxlength="-1"
+          auto-height
+        />
+      </view>
+    </view>
+
+    <!-- 判分结果 -->
+    <view wx:if="{{submitted}}" class="card">
+      <view class="result {{isCorrect ? 'ok' : (result.correct === null ? 'neutral' : 'bad')}}">
+        {{resultText}}
+      </view>
+
+      <view wx:if="{{result.expected}}" class="answer-line">
+        <text class="answer-label">正确答案</text>
+        <text class="answer-value">{{result.expected}}</text>
+      </view>
+      <view wx:if="{{!isCorrect && result.got}}" class="answer-line">
+        <text class="answer-label">你的作答</text>
+        <text class="answer-value">{{result.got}}</text>
+      </view>
+      <view wx:if="{{addedToWrongSet}}" class="wrong-hint">已加入错题集，之后可重点复习</view>
+
+      <!-- 解析 -->
+      <view wx:if="{{current.analysisNodes.length > 0}}" class="analysis">
+        <view class="section-title">解析</view>
+        <rich-text nodes="{{current.analysisNodes}}" />
+      </view>
+
+      <!-- 易错点 -->
+      <view wx:if="{{current.pitfallNodes.length > 0}}" class="analysis pitfall">
+        <view class="section-title">易错点</view>
+        <rich-text nodes="{{current.pitfallNodes}}" />
+      </view>
+    </view>
+
+    <!-- 底部操作 -->
+    <view class="actions">
+      <view
+        wx:if="{{!submitted}}"
+        class="btn btn-primary {{canSubmit ? '' : 'disabled'}}"
+        bindtap="submit"
+      >{{submitting ? '批改中…' : '提交'}}</view>
+
+      <view wx:else class="btn btn-primary" bindtap="next">
+        {{index + 1 >= total ? '完成本轮' : '下一题'}}
+      </view>
+    </view>
+  </block>
+</view>

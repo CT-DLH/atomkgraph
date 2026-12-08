@@ -1,0 +1,13 @@
+{
+  "name": "atomkgraph-miniprogram",
+  "version": "1.0.0",
+  "description": "AtomKGraph 微信小程序：知识点阅读与做题",
+  "private": true,
+  "scripts": {
+    "lint": "echo \"小程序由微信开发者工具直接打开 apps/miniprogram 目录即可，无需构建\""
+  },
+  "dependencies": {
+    "@rojer/katex-mini": "^1.3.4",
+    "katex": "^0.18.7"
+  }
+}

@@ -1,0 +1,71 @@
+<view class="page">
+  <view wx:if="{{error}}" class="error-box">
+    <view style="font-weight:600;margin-bottom:12rpx;">加载失败</view>
+    <view>{{error}}</view>
+    <view class="btn" style="margin-top:24rpx;" bindtap="retry">重试</view>
+  </view>
+
+  <view wx:elif="{{loading}}" class="loading">加载中…</view>
+
+  <block wx:else>
+    <!-- 面包屑：显示所在分支，可点上级跳转 -->
+    <view wx:if="{{breadcrumb.length > 1}}" class="crumb">
+      <block wx:for="{{breadcrumb}}" wx:key="index">
+        <text
+          class="crumb-item {{index === breadcrumb.length - 1 ? 'current' : ''}}"
+          data-index="{{index}}"
+          bindtap="openCrumb"
+        >{{item}}</text>
+        <text wx:if="{{index < breadcrumb.length - 1}}" class="crumb-sep">›</text>
+      </block>
+    </view>
+
+    <view class="card">
+      <view class="title">{{title}}</view>
+
+      <view class="meta" wx:if="{{typeLabel || tags.length}}">
+        <text wx:if="{{typeLabel}}" class="tag">{{typeLabel}}</text>
+        <text wx:for="{{tags}}" wx:key="*this" class="tag">{{item}}</text>
+      </view>
+
+      <!-- 子知识点：只显示数量的话，用户想往下看只能返回树里翻，实际走不通 -->
+      <view wx:if="{{children.length > 0}}" class="child-hint">
+        含 {{children.length}} 个子知识点
+      </view>
+
+      <!-- 正文：由 utils/markdown.js 转成带内联样式的节点树 -->
+      <view wx:if="{{nodes.length > 0}}" class="content">
+        <rich-text nodes="{{nodes}}" />
+      </view>
+      <view wx:else class="empty-hint" style="margin-top:20rpx;">
+        这个知识点还没有正文内容。
+      </view>
+    </view>
+
+    <!-- 子知识点列表（可点进去） -->
+    <view wx:if="{{children.length > 0}}" class="card" style="padding:8rpx 0;">
+      <view class="children-title">子知识点（{{children.length}}）</view>
+      <view
+        wx:for="{{children}}"
+        wx:key="id"
+        class="child-row"
+        data-id="{{item.id}}"
+        bindtap="openChild"
+      >
+        <view class="child-name">{{item.title}}</view>
+        <view class="child-arrow">›</view>
+      </view>
+    </view>
+
+    <!-- 做题入口 -->
+    <view class="card quiz-entry" bindtap="goQuiz">
+      <view>
+        <view class="quiz-title">做练习</view>
+        <view class="subtitle" style="margin-top:4rpx;">
+          {{questionCount > 0 ? '本知识点有 ' + questionCount + ' 道题' : '本知识点暂无题目，可继续阅读子知识点'}}
+        </view>
+      </view>
+      <view class="quiz-arrow">›</view>
+    </view>
+  </block>
+</view>

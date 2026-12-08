@@ -1,0 +1,55 @@
+<view class="page">
+  <!-- 后端不可达：把原因和解决办法直接写清楚，而不是只转圈 -->
+  <view wx:if="{{error}}" class="error-box">
+    <view style="font-weight:600;margin-bottom:12rpx;">连不上后端</view>
+    <view>{{error}}</view>
+    <view style="margin-top:16rpx;color:#7f1d1d;">
+      请确认：① 电脑上后端已启动（pnpm dev:server）② 小程序 config.js 里的地址正确
+      ③ 手机与电脑在同一 Wi-Fi（真机调试时要把 127.0.0.1 换成电脑的局域网 IP）
+    </view>
+    <view class="btn" style="margin-top:24rpx;" bindtap="retry">重试</view>
+  </view>
+
+  <view wx:elif="{{loading}}" class="loading">加载中…</view>
+
+  <block wx:else>
+    <view class="card" style="display:flex;align-items:center;justify-content:space-between;">
+      <view>
+        <view class="title">知识点</view>
+        <view class="subtitle" style="margin-top:6rpx;">共 {{total}} 个 · 点标题展开</view>
+      </view>
+      <view class="tag">阅读</view>
+    </view>
+
+    <view wx:if="{{rows.length === 0}}" class="card center">
+      <view class="empty-title">还没有知识点</view>
+      <view class="empty-hint">到网页端「创作」页录入内容后，这里就会出现。</view>
+    </view>
+
+    <view wx:else class="card" style="padding:12rpx 0;">
+      <view
+        wx:for="{{rows}}"
+        wx:key="id"
+        class="row"
+        style="padding-left:{{item.padLeft}}rpx;"
+        data-id="{{item.id}}"
+      >
+        <!-- 折叠箭头：只有有子节点时才能点 -->
+        <view
+          class="arrow"
+          wx:if="{{item.hasKids}}"
+          data-id="{{item.id}}"
+          catchtap="toggle"
+        >{{item.collapsed ? '▸' : '▾'}}</view>
+        <view wx:else class="arrow placeholder"></view>
+
+        <view class="row-main" data-id="{{item.id}}" bindtap="open">
+          <view class="row-title {{item.isOrphan ? 'orphan' : ''}}">{{item.title}}</view>
+          <view wx:if="{{item.hasKids && item.collapsed}}" class="row-meta">
+            {{item.childCount}} 个子节点
+          </view>
+        </view>
+      </view>
+    </view>
+  </block>
+</view>
