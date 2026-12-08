@@ -312,13 +312,7 @@ export function runBatchOps(
           if (!op.knowledge_id) throw new Error('delete 缺 knowledge_id')
           const kid = op.knowledge_id as string
           const r = knowledge.remove(kid)
-          if (!r.ok) {
-            // 挂题被拦不能报「不存在」，否则用户以为是 id 错了
-            if ((r.blocked_by_questions ?? 0) > 0) {
-              throw new Error(r.error ?? `该知识点挂载了 ${r.blocked_by_questions} 道题目，需先移动题目后才能删除`)
-            }
-            throw new Error(`知识点不存在: ${kid}`)
-          }
+          if (!r.ok) throw new Error(`知识点不存在: ${kid}`)
           hooks.cleanup?.(kid)
           results.push({
             ...base,
@@ -327,6 +321,7 @@ export function runBatchOps(
             data: {
               reparented_children: r.reparented_children,
               affected_relations: r.affected_relations.length,
+              question_reassign: r.question_reassign,
             },
           })
           return

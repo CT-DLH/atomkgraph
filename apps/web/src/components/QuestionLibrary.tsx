@@ -29,12 +29,29 @@ import { QuestionCard } from './QuestionPanel.js'
 import { Button } from './ui/button.js'
 import { Input } from './ui/input.js'
 import { cn } from '../lib/utils.js'
+import { MASTERY_FLAG_LABELS } from '@atomkgraph/shared'
+import type { MasteryFlag } from '@atomkgraph/shared'
 
 /** 层级标签（与后端 `TIER_LABEL` 同口径，前端只在徽标上用）。 */
 const TIER_LABEL: Record<string, string> = {
   basic: '基础',
   comprehensive: '综合',
   unlinked: '未关联',
+}
+
+/**
+ * 排序名（折叠摘要条用）。
+ * 与 `<select>` 里的选项一一对应 —— 两处分开写会漂：
+ * 摘要显示「先易后难」而下拉实际是「基础题优先」时，用户会以为排序没生效。
+ * 默认项 priority 不显示在摘要里（它是基线，不用强调）。
+ */
+const SORT_LABEL: Record<string, string> = {
+  priority: '基础题优先',
+  coverage_desc: '综合题优先',
+  difficulty_desc: '先易后难',
+  difficulty_asc: '先难后易',
+  paper_order: '卷面顺序',
+  recent: '最近录入',
 }
 
 const TIER_STYLE: Record<string, string> = {
@@ -77,10 +94,56 @@ export function QuestionLibrary({
   const [tiers, setTiers] = useState<string[]>([])
   const [types, setTypes] = useState<string[]>([])
   const [bands, setBands] = useState<string[]>([])
+  const [masteryFilter, setMasteryFilter] = useState<MasteryFlag | undefined>(undefined)
   const [paperId, setPaperId] = useState<string | undefined>(undefined)
   const [onlyStale, setOnlyStale] = useState(false)
   const [keyword, setKeyword] = useState('')
   const [sort, setSort] = useState<QuestionViewParams['sort']>('priority')
+
+  /**
+   * 顶部面板（Tab + 范围 + 排序 + 筛选条）是否收起。
+   *
+   * 手机上这块占近半屏（实测约 380px / 915px），题目几乎看不到 ——
+   * 而它的使用频率是「进来调一次，然后一直往下刷」，所以默认在窄屏收起。
+   *
+   * 判据用 `matchMedia` 而不是 CSS `display:none`：折叠是**行为**，
+   * 需要在 JS 里知道当前是展开还是收起，才能决定「摘要条上显示什么」。
+   * 桌面端保持展开（那里有足够空间，且用户常边调边看）。
+   */
+  const [panelOpen, setPanelOpen] = useState(() => {
+    try {
+      return !window.matchMedia('(max-width: 767px)').matches
+    } catch {
+      return true
+    }
+  })
+
+  /**
+   * 已生效的筛选条件摘要（折叠时显示在一条窄条上）。
+   *
+   * 为什么必须有：折叠后如果只剩「筛选」两个字，用户看到的是
+   * 「范围内 1326 题 → 只剩 120 道」，却不知道是被什么筛掉的，
+   * 会怀疑数据丢了一部分。把条件摆出来才不会误判。
+   *
+   * 注意「含子孙」只在**关掉**时才进摘要：它的默认值是 true，
+   * 属于基线行为而不是用户设的条件。无条件把它写进摘要，会让
+   * 「清空筛选」后摘要依然非空，看起来像没清干净。
+   */
+  const activeFilters = useMemo(() => {
+    const out: string[] = []
+    if (!includeSubtree) out.push('不含子孙')
+    if (singleDomain) out.push('单一领域')
+    if (tiers.length) out.push(`层级 ${tiers.length}`)
+    if (types.length) out.push(`题型 ${types.length}`)
+    if (bands.length) out.push(`难度 ${bands.length}`)
+    if (masteryFilter) out.push(`手动标记：${MASTERY_FLAG_LABELS[masteryFilter]}`)
+    if (onlyStale) out.push('关联失效')
+    if (keyword.trim()) out.push(`关键词「${keyword.trim()}」`)
+    // noUncheckedIndexedAccess：索引结果可能是 undefined，显式判空
+    const so = sort ? SORT_LABEL[sort] : undefined
+    if (so && sort !== 'priority') out.push(so)
+    return out
+  }, [includeSubtree, singleDomain, tiers, types, bands, masteryFilter, onlyStale, keyword, sort])
 
   const [items, setItems] = useState<QuestionRow[]>([])
   const [total, setTotal] = useState(0)
@@ -110,6 +173,27 @@ export function QuestionLibrary({
   >([])
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
+
+  /**
+   * 已作答题目 id 集合（一次拉全库，标在卡片上区分「做过 / 没做过」）。
+   *
+   * 刻意做成**一次批量请求**而不是每张卡片自己查历史：题库一页 50 题，
+   * 逐题查就是 50 个请求（详情页预览还想复用，会变成 N+1）。后端走一条
+   * `SELECT DISTINCT question_id` 覆盖索引，前端 `new Set` 命中是 O(1)。
+   * 离线时由 `reqWithOffline` 从缓存回退，断网也能看到之前的作答标记。
+   */
+  const [attemptedIds, setAttemptedIds] = useState<Set<string>>(() => new Set())
+  const loadAttempted = useCallback(async () => {
+    try {
+      const ids = await api.attemptedQuestionIds()
+      setAttemptedIds(new Set(ids))
+    } catch {
+      /* 标记是增强信息，拉不到就全部显示未作答 */
+    }
+  }, [])
+  useEffect(() => {
+    void loadAttempted()
+  }, [loadAttempted])
 
   /**
    * R61-P5：多选归卷（散题 → 某卷）。
@@ -160,13 +244,14 @@ export function QuestionLibrary({
       ...(types.length ? { types } : {}),
       ...(bands.length ? { bands } : {}),
       ...(paperId !== undefined ? { paperId } : {}),
+      ...(masteryFilter !== undefined ? { masteryFlag: masteryFilter } : {}),
       ...(onlyStale ? { staleOnly: true } : {}),
       ...(keyword.trim() ? { q: keyword.trim() } : {}),
       sort,
       limit: PAGE_SIZE,
       withFacets: true,
     }),
-    [scope, includeSubtree, singleDomain, tiers, types, bands, paperId, onlyStale, keyword, sort],
+    [scope, includeSubtree, singleDomain, tiers, types, bands, paperId, masteryFilter, onlyStale, keyword, sort],
   )
 
   const load = useCallback(
@@ -192,6 +277,26 @@ export function QuestionLibrary({
       }
     },
     [params],
+  )
+
+  /**
+   * 手动标记题目的掌握度（不熟练 / 不会 / 取消）。
+   *
+   * ⚠️ 必须声明在 `load` **之后**：依赖数组在渲染时立即求值，
+   * 写在 `load` 之前会触发 TDZ（`Cannot access 'load' before initialization`），
+   * 整个题库视图白屏。
+   */
+  const markMastery = useCallback(
+    async (questionId: string, flag: MasteryFlag | '') => {
+      try {
+        await api.updateQuestion(questionId, { mastery_flag: flag as MasteryFlag | '' })
+        void load()
+        void loadAttempted()
+      } catch (e) {
+        setErr((e as Error).message)
+      }
+    },
+    [load, loadAttempted],
   )
 
   // 任一筛选变化 → 重新从第一页拉
@@ -243,6 +348,7 @@ export function QuestionLibrary({
     setTiers([])
     setTypes([])
     setBands([])
+    setMasteryFilter(undefined)
     setPaperId(undefined)
     setOnlyStale(false)
     setKeyword('')
@@ -349,7 +455,8 @@ export function QuestionLibrary({
               × 全部
             </button>
           )}
-          {/* Tab 切换：两种切法 */}
+          {/* Tab 切换：两种切法。折叠时也保留 —— 它是「切法」不是「筛选」，
+              且空间只占一行，收起来会让用户以为只有按卷一种看法。 */}
           <div className="flex rounded-md border border-input p-0.5">
             {(
               [
@@ -375,113 +482,111 @@ export function QuestionLibrary({
             范围内 {scopeTotal} 题
             {total !== scopeTotal ? ` · 筛出 ${total}` : ''}
           </span>
-          {/* 两个视图开关（原先在左栏里；左栏没了，它们跟「范围」无关，是切法） */}
-          <label
-            className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground"
-            title="实测题都挂在叶子节点上，父节点直接挂 0 题"
+
+          {/* 折叠开关：手机上是「省半屏」，桌面上是「专心刷题」。
+              放在标题行（永远可见），不放进被折叠的区域里 ——
+              否则收起后用户找不到展开入口，等于把自己锁死。 */}
+          <button
+            type="button"
+            className="akg-panel-toggle ml-auto flex items-center gap-1 rounded-md border border-input px-2 py-1 text-xs text-muted-foreground hover:text-foreground"
+            onClick={() => setPanelOpen((v) => !v)}
+            aria-expanded={panelOpen}
+            title={panelOpen ? '收起筛选面板，给题目让出空间' : '展开筛选面板'}
           >
-            <input
-              type="checkbox"
-              className="h-3.5 w-3.5 accent-primary"
-              checked={includeSubtree}
-              onChange={(e) => setIncludeSubtree(e.target.checked)}
-            />
-            含子孙
-          </label>
-          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
-            <input
-              type="checkbox"
-              className="h-3.5 w-3.5 accent-primary"
-              checked={singleDomain}
-              onChange={(e) => setSingleDomain(e.target.checked)}
-            />
-            只看单一领域
-          </label>
-          <div className="ml-auto flex items-center gap-2">
-            <select
-              className="h-7 rounded-md border border-input bg-transparent px-2 text-xs"
-              value={sort}
-              onChange={(e) => setSort(e.target.value as QuestionViewParams['sort'])}
-              title="默认「基础题优先 → 综合题按关联知识点数升序 → 未关联」"
+            <span>{panelOpen ? '收起筛选' : '筛选'}</span>
+            <span className="text-[10px]">{panelOpen ? '▲' : '▼'}</span>
+          </button>
+        </div>
+
+        {/* 折叠时显示已生效的条件：不摆出来，用户看到题变少却不知为何 */}
+        {!panelOpen && activeFilters.length > 0 && (
+          <div className="akg-filter-summary flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+            <span>筛选：</span>
+            {activeFilters.map((f) => (
+              <span key={f} className="rounded border border-input px-1.5 py-0.5">
+                {f}
+              </span>
+            ))}
+            <button
+              type="button"
+              className="text-primary hover:underline"
+              onClick={resetFilters}
+              title="清空全部筛选条件"
             >
-              <option value="priority">基础题优先</option>
-              <option value="coverage_desc">综合题优先</option>
-              <option value="difficulty_desc">先易后难</option>
-              <option value="difficulty_asc">先难后易</option>
-              <option value="paper_order">卷面顺序</option>
-              <option value="recent">最近录入</option>
-            </select>
-            <Button variant="ghost" size="sm" className="h-7 px-2" onClick={() => void load()} disabled={busy}>
-              {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-            </Button>
+              清空
+            </button>
+          </div>
+        )}
+
+        {/* ---- 可折叠区：范围开关 / 排序 / 详细筛选条 ---- */}
+        <div className={cn('akg-filter-panel flex flex-col gap-2', !panelOpen && 'hidden')}>
+          <div className="flex flex-wrap items-center gap-2">
+            {/* 两个视图开关（原先在左栏里；左栏没了，它们跟「范围」无关，是切法） */}
+            <label
+              className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground"
+              title="实测题都挂在叶子节点上，父节点直接挂 0 题"
+            >
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 accent-primary"
+                checked={includeSubtree}
+                onChange={(e) => setIncludeSubtree(e.target.checked)}
+              />
+              含子孙
+            </label>
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 accent-primary"
+                checked={singleDomain}
+                onChange={(e) => setSingleDomain(e.target.checked)}
+              />
+              只看单一领域
+            </label>
+            <div className="ml-auto flex items-center gap-2">
+              <select
+                className="h-7 rounded-md border border-input bg-transparent px-2 text-xs"
+                value={sort}
+                onChange={(e) => setSort(e.target.value as QuestionViewParams['sort'])}
+                title="默认「基础题优先 → 综合题按关联知识点数升序 → 未关联」"
+              >
+                <option value="priority">基础题优先</option>
+                <option value="coverage_desc">综合题优先</option>
+                <option value="difficulty_desc">先易后难</option>
+                <option value="difficulty_asc">先难后易</option>
+                <option value="paper_order">卷面顺序</option>
+                <option value="recent">最近录入</option>
+              </select>
+              <Button variant="ghost" size="sm" className="h-7 px-2" onClick={() => void load()} disabled={busy}>
+                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+              </Button>
+            </div>
           </div>
         </div>
 
-        {/* 「未关联」提示条：它不是一个知识点节点，塞进树里是错的，
-            但那 18 道题必须有入口（实测 12 道零关联 + 6 道只有失效关联），
-            所以做成列表顶部一条可点的横条，且**永远显示**（0 题时也要能验证「真的清干净了」）。 */}
-        {scope !== 'unassigned' && (
-          <button
-            type="button"
-            onClick={() => setUnlinkedOnly(true)}
-            className="flex items-center gap-1.5 self-start rounded-md border border-destructive/40 px-2 py-1 text-xs text-destructive hover:bg-destructive/10"
-            title="没有任何活关联的题：无法按知识点训练，也无法记掌握度"
-          >
-            <AlertTriangle className="h-3.5 w-3.5" />
-            未关联
-            <span className="font-medium">{unlinkedCount}</span>
-            题
-          </button>
-        )}
-
-        {/* 筛选条：facet 计数在「除自己之外」的条件下算，所以勾了基础题、
-            综合题的计数仍在（否则用户以为综合题一道都没有） */}
-        <div className="flex flex-wrap items-center gap-2 rounded-md border border-input p-2">
-          <FacetGroup
-            label="层级"
-            items={facets?.tiers ?? []}
-            selected={tiers}
-            onToggle={(k) => toggleIn(tiers, setTiers, k)}
-          />
-          <FacetGroup
-            label="题型"
-            items={facets?.types ?? []}
-            selected={types}
-            onToggle={(k) => toggleIn(types, setTypes, k)}
-          />
-          <FacetGroup
-            label="难度"
-            items={facets?.bands ?? []}
-            selected={bands}
-            onToggle={(k) => toggleIn(bands, setBands, k)}
-          />
-          <div className="flex items-center gap-1.5">
-            <Search className="h-3.5 w-3.5 text-muted-foreground" />
-            <Input
-              className="h-7 w-40 text-xs"
-              placeholder="题干/概述关键词"
-              value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
-            />
-          </div>
-          <label className="flex cursor-pointer items-center gap-1 text-xs text-muted-foreground">
-            <input
-              type="checkbox"
-              className="h-3.5 w-3.5 accent-primary"
-              checked={onlyStale}
-              onChange={(e) => setOnlyStale(e.target.checked)}
-            />
-            关联已失效
-          </label>
-          <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={resetFilters}>
-            清空筛选
-          </Button>
-          {/* R61-P5 多选归卷：把散题归进卷的**唯一前端入口**。
-              不给这个入口，「卷只在录入时设置」就意味着存量题永远进不了卷。 */}
+        {/* 两个「常驻但不能省」的入口并排放一行：
+              ① 未关联提示条 —— 那 18 道题必须有入口（12 道零关联 + 6 道只有失效关联），
+                 且这是个异常提示，收起来等于把 6% 的题藏了；
+              ② 多选归卷 —— 存量散题归进卷的唯一入口，收起来等于功能消失。
+            窄屏上它们各占一行太浪费（合计 50px），并排后省一半。 */}
+        <div className="akg-questions-actions">
+          {scope !== 'unassigned' && (
+            <button
+              type="button"
+              onClick={() => setUnlinkedOnly(true)}
+              className="flex items-center gap-1.5 rounded-md border border-destructive/40 px-2 py-1 text-xs text-destructive hover:bg-destructive/10"
+              title="没有任何活关联的题：无法按知识点训练，也无法记掌握度"
+            >
+              <AlertTriangle className="h-3.5 w-3.5" />
+              未关联
+              <span className="font-medium">{unlinkedCount}</span>
+              题
+            </button>
+          )}
           <Button
             variant={selectMode ? 'default' : 'outline'}
             size="sm"
-            className="ml-auto h-6 px-2 text-xs"
+            className="h-6 px-2 text-xs"
             onClick={() => {
               setSelectMode((v) => !v)
               setSelected(new Set())
@@ -490,6 +595,83 @@ export function QuestionLibrary({
           >
             {selectMode ? `取消多选（${selected.size}）` : '多选归卷'}
           </Button>
+        </div>
+
+        {/* 筛选条：facet 计数在「除自己之外」的条件下算，所以勾了基础题、
+            综合题的计数仍在（否则用户以为综合题一道都没有） */}
+        <div className={cn('akg-filter-panel flex-col gap-2', !panelOpen ? 'hidden' : 'flex')}>
+          <div className="flex flex-wrap items-center gap-2 rounded-md border border-input p-2">
+            <FacetGroup
+              label="层级"
+              items={facets?.tiers ?? []}
+              selected={tiers}
+              onToggle={(k) => toggleIn(tiers, setTiers, k)}
+            />
+            <FacetGroup
+              label="题型"
+              items={facets?.types ?? []}
+              selected={types}
+              onToggle={(k) => toggleIn(types, setTypes, k)}
+            />
+            <FacetGroup
+              label="难度"
+              items={facets?.bands ?? []}
+              selected={bands}
+              onToggle={(k) => toggleIn(bands, setBands, k)}
+            />
+            {/* 手动掌握度标记筛选（单选）：不熟练 / 不会 */}
+            <div className="flex items-center gap-1">
+              <span className="text-[11px] text-muted-foreground">手动标记</span>
+              {[
+                { value: 'unfamiliar', label: '不熟练' },
+                { value: 'weak', label: '不会' },
+              ].map((m) => (
+                <button
+                  key={m.value}
+                  type="button"
+                  onClick={() => setMasteryFilter(masteryFilter === m.value ? undefined : m.value)}
+                  className={cn(
+                    'rounded-full border px-2 py-0.5 text-[10px]',
+                    masteryFilter === m.value
+                      ? 'border-primary bg-primary/10 text-primary'
+                      : 'border-input text-muted-foreground hover:bg-accent',
+                  )}
+                >
+                  {m.label}
+                </button>
+              ))}
+              {masteryFilter && (
+                <button
+                  type="button"
+                  onClick={() => setMasteryFilter(undefined)}
+                  className="text-[10px] text-primary hover:underline"
+                >
+                  × 清除
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Search className="h-3.5 w-3.5 text-muted-foreground" />
+              <Input
+                className="h-7 w-40 text-xs"
+                placeholder="题干/概述关键词"
+                value={keyword}
+                onChange={(e) => setKeyword(e.target.value)}
+              />
+            </div>
+            <label className="flex cursor-pointer items-center gap-1 text-xs text-muted-foreground">
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5 accent-primary"
+                checked={onlyStale}
+                onChange={(e) => setOnlyStale(e.target.checked)}
+              />
+              关联已失效
+            </label>
+            <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={resetFilters}>
+              清空筛选
+            </Button>
+          </div>
         </div>
 
         {/* 多选模式的操作条 */}
@@ -587,6 +769,8 @@ export function QuestionLibrary({
                         selectMode={selectMode}
                         selected={selected.has(r.question_id)}
                         onToggle={toggleSelect}
+                        attempted={attemptedIds.has(r.question_id)}
+                        onAnswered={() => void loadAttempted()}
                       />
                     ))}
                   </section>
@@ -623,6 +807,8 @@ export function QuestionLibrary({
                         selectMode={selectMode}
                         selected={selected.has(r.question_id)}
                         onToggle={toggleSelect}
+                        attempted={attemptedIds.has(r.question_id)}
+                        onAnswered={() => void loadAttempted()}
                       />
                     ))}
                   </section>
@@ -701,15 +887,25 @@ function Row({
   selectMode,
   selected,
   onToggle,
+  attempted,
+  onAnswered,
 }: {
   row: QuestionRow
   onJump?: (id: string) => void
   selectMode?: boolean
   selected?: boolean
   onToggle?: (id: string) => void
+  /** 该题库里是否已有作答记录。 */
+  attempted?: boolean
+  /** 用户答完题后回调，让题库刷新已作答集合（卡片会立刻变色）。 */
+  onAnswered?: () => void
 }) {
   return (
-    <div className="relative">
+    <div
+      className="relative"
+      data-question-row={row.question_id}
+      data-answered={attempted ? '1' : undefined}
+    >
       {selectMode && (
         <label
           className="absolute left-1 top-2 z-10 flex cursor-pointer items-center gap-1 rounded bg-background/90 px-1 py-0.5 text-[10px]"
@@ -725,6 +921,27 @@ function Row({
         </label>
       )}
       <div className="pointer-events-none absolute right-1 top-1 z-10 flex gap-1">
+        {attempted && (
+          <span
+            className="rounded border border-emerald-500/50 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+            title="这道题已作答过（题库中已标色）"
+          >
+            已作答
+          </span>
+        )}
+        {row.mastery_flag && (
+          <span
+            className={cn(
+              'rounded border px-1.5 py-0.5 text-[10px] font-medium',
+              row.mastery_flag === 'weak'
+                ? 'border-rose-500/50 bg-rose-50/60 text-rose-700 dark:text-rose-300'
+                : 'border-amber-500/50 bg-amber-50/60 text-amber-700 dark:text-amber-300',
+            )}
+            title={`手动标记：${MASTERY_FLAG_LABELS[row.mastery_flag as MasteryFlag]}`}
+          >
+            {MASTERY_FLAG_LABELS[row.mastery_flag as MasteryFlag]}
+          </span>
+        )}
         <span className={cn('rounded border px-1.5 py-0.5 text-[10px]', TIER_STYLE[row.tier])}>
           {TIER_LABEL[row.tier]}
           {row.tier === 'comprehensive' ? `(${row.live_links}点)` : ''}
@@ -743,8 +960,22 @@ function Row({
           </span>
         )}
       </div>
-      <div className={cn(selectMode && 'pl-6', selected && 'ring-1 ring-primary/40 rounded-lg')}>
-        <QuestionCard q={row} onChanged={() => undefined} onJump={onJump} />
+      <div
+        className={cn(
+          'rounded-lg',
+          attempted && 'akg-answered',
+          selectMode && 'pl-6',
+          selected && 'ring-1 ring-primary/40',
+        )}
+        data-answered={attempted ? '1' : undefined}
+      >
+        <QuestionCard
+          q={row}
+          onChanged={() => undefined}
+          onJump={onJump}
+          onAnswered={onAnswered}
+          onMarkMastery={(flag) => void markMastery(row.question_id, flag)}
+        />
       </div>
     </div>
   )

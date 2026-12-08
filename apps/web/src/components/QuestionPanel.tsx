@@ -21,7 +21,8 @@
 // 没有实质改动就不发 PATCH（每次写都会留一条修订记录，别为「点进去又点出来」留痕）。
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import type { QuestionAnalysis, SubQuestion } from '@atomkgraph/shared'
+import type { QuestionAnalysis, SubQuestion, MasteryFlag } from '@atomkgraph/shared'
+import { MASTERY_FLAG_LABELS } from '@atomkgraph/shared'
 import {
   gradableTotalScore,
   isGradableSub,
@@ -66,6 +67,8 @@ interface Q {
   source_detail: string
   /** R23：该题关联的知识点 ID（概念题 1 个、综合题多个）——「关联知识点」图的数据源。 */
   relate_knowledge_ids: string[]
+  /** v25 手动掌握度标记：空串 = 未标记 */
+  mastery_flag?: string
 }
 
 /** R20：一次作答记录。 */
@@ -535,11 +538,23 @@ export function QuestionCard({
   q,
   onChanged,
   onJump,
+  onAnswered,
+  onMarkMastery,
 }: {
   q: Q
   onChanged: () => void
   /** R23：点「关联知识点」图上的节点 → 跳转该知识点详情。 */
   onJump?: (id: string) => void
+  /**
+   * 提交作答成功后的回调。题库列表用它刷新「已作答」集合，让卡片即时变色；
+   * 详情页不传，行为不变。
+   */
+  onAnswered?: () => void
+  /**
+   * 手动标记掌握度的回调。题库列表传它，点卡片上的标记按钮可循环
+   * 「未标记 → 不熟练 → 不会 → 未标记」；详情页不传，不显示标记按钮。
+   */
+  onMarkMastery?: (flag: MasteryFlag | '') => void
 }) {
   const [open, setOpen] = useState(false)
   const [answer, setAnswer] = useState('')
@@ -850,6 +865,8 @@ export function QuestionCard({
       setGraded(true)
       setAttemptNo(r.attempt_no ?? 0)
       void loadAttempts()
+      // 题库列表据此把这张卡片立刻标成「已作答」，不必等整页刷新
+      onAnswered?.()
     } catch (e) {
       setResult('批改失败：' + (e as Error).message)
     }
@@ -898,6 +915,23 @@ export function QuestionCard({
             >
               {q.source_detail}
             </span>
+          )}
+          {q.mastery_flag !== undefined && onMarkMastery && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-6 px-2 text-[10px] shrink-0"
+              onClick={() => {
+                const next =
+                  q.mastery_flag === '' ? 'unfamiliar' : q.mastery_flag === 'unfamiliar' ? 'weak' : ''
+                void onMarkMastery(next)
+              }}
+              title="循环标记：未标记 → 不熟练 → 不会 → 未标记"
+            >
+              {q.mastery_flag
+                ? MASTERY_FLAG_LABELS[q.mastery_flag as MasteryFlag]
+                : '未标记'}
+            </Button>
           )}
           <span
             className="flex-1 truncate text-xs text-muted-foreground"

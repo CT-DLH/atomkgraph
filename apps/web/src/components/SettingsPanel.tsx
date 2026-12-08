@@ -16,6 +16,7 @@ import {
   type PublicChatProfile,
 } from '../api.js'
 import { Button } from './ui/button.js'
+import { OfflineSettings } from './OfflineSettings.js'
 import { cn } from '../lib/utils.js'
 import type { Theme } from '../theme.js'
 import type { Lang } from '../i18n.js'
@@ -770,6 +771,8 @@ export function SettingsPanel({ theme, setTheme, lang, setLang }: SettingsPanelP
           可用动作：{Object.entries(ACTIONS).map(([k, v]) => `${k}=${v}`).join('，')}
         </p>
       </section>
+
+      <OfflineSettings />
     </div>
   )
 }

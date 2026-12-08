@@ -6,6 +6,8 @@ import { Bell } from 'lucide-react'
 import { api } from '../api.js'
 import { Button } from './ui/button.js'
 import { Badge } from './ui/badge.js'
+import { cn } from '../lib/utils.js'
+import { MASTERY_FLAG_LABELS } from '@atomkgraph/shared'
 
 interface DueItem {
   queue_id: string
@@ -14,9 +16,22 @@ interface DueItem {
   priority: number
 }
 
-export function ReviewPanel({ onJump }: { onJump?: (knowledgeId: string) => void }) {
+interface FlaggedQuestion {
+  question_id: string
+  content: string
+  mastery_flag: string
+}
+
+export function ReviewPanel({
+  onJump,
+  onJumpQuestion,
+}: {
+  onJump?: (knowledgeId: string) => void
+  onJumpQuestion?: () => void
+}) {
   const [items, setItems] = useState<DueItem[]>([])
   const [titles, setTitles] = useState<Record<string, string>>({})
+  const [flagged, setFlagged] = useState<FlaggedQuestion[]>([])
   const [loading, setLoading] = useState(true)
 
   const load = async () => {
@@ -35,6 +50,9 @@ export function ReviewPanel({ onJump }: { onJump?: (knowledgeId: string) => void
         }
       }
       setTitles(map)
+      // 已手动标记掌握度的题目（方便后续定位复习）
+      const flags = await api.masteryFlags()
+      setFlagged(flags)
     } catch {
       /* 后端未启动 */
     } finally {
@@ -81,6 +99,56 @@ export function ReviewPanel({ onJump }: { onJump?: (knowledgeId: string) => void
           ))}
         </div>
       )}
+
+      {/* 手动标记掌握度的题目（方便后续定位复习） */}
+      <div className="flex flex-col gap-2 pt-2 border-t border-input">
+        <div className="flex items-center gap-2">
+          <h3 className="text-sm font-semibold">手动标记（{flagged.length}）</h3>
+          {flagged.length > 0 && onJumpQuestion && (
+            <Button size="sm" variant="outline" className="h-7 shrink-0" onClick={() => void onJumpQuestion()}>
+              去题库
+            </Button>
+          )}
+        </div>
+        {loading ? (
+          <div className="text-sm text-muted-foreground">加载中…</div>
+        ) : flagged.length === 0 ? (
+          <div className="text-sm text-muted-foreground">暂无手动标记的题目 🎉</div>
+        ) : (
+          <div className="flex flex-col gap-1">
+            {flagged.map((f) => (
+              <div
+                key={f.question_id}
+                className={cn(
+                  'flex items-center gap-2 rounded-md border border-input px-3 py-2',
+                  f.mastery_flag === 'weak'
+                    ? 'border-rose-500/50 bg-rose-50/60'
+                    : 'border-amber-500/50 bg-amber-50/60',
+                )}
+              >
+                <span
+                  className="min-w-0 flex-1 cursor-pointer truncate text-sm hover:text-primary hover:underline"
+                  onClick={() => void onJumpQuestion?.()}
+                  title={f.content}
+                >
+                  {f.content}
+                </span>
+                <Badge
+                  variant="secondary"
+                  className={cn(
+                    'shrink-0 text-[10px]',
+                    f.mastery_flag === 'weak'
+                      ? 'bg-rose-500/20 text-rose-700 border-rose-500/40'
+                      : 'bg-amber-500/20 text-amber-700 border-amber-500/40',
+                  )}
+                >
+                  {MASTERY_FLAG_LABELS[f.mastery_flag as keyof typeof MASTERY_FLAG_LABELS]}
+                </Badge>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   )
 }

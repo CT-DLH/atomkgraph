@@ -69,10 +69,14 @@ import {
   type ExportOptions,
   type DB,
   DiagramService,
+  IngestService,
+  summarize,
+  incompletePlanReason,
+  type UnifiedPlan,
 } from '@atomkgraph/core'
 import { runBatchOps, type BatchItemResult, type BatchOp } from './batch.js'
 import { buildGraphData, buildGraphWithTags, graphStats, computeMainline, mainlineToChain, shortestPath } from '@atomkgraph/graph-engine'
-import type { KnowledgeType, DiagramLang, QuestionSort, QuestionTier } from '@atomkgraph/shared'
+import type { KnowledgeType, DiagramLang, QuestionSort, QuestionTier, MasteryFlag } from '@atomkgraph/shared'
 import { DIAGRAM_LANGS, FieldOpError, isQuestionSort, QUESTION_SORTS } from '@atomkgraph/shared'
 import type { QuestionScope, DifficultyBand, SplitSegmentInput } from '@atomkgraph/core'
 // R50：侧边对话的工具目录与 MCP **同源**。这里只注入传输层（app.inject），
@@ -684,20 +688,13 @@ export function registerRoutes(
     const q = (req.query ?? {}) as { migrate_relations_to?: string; dry_run?: string }
     const dryRun = q.dry_run === 'true' || q.dry_run === '1'
 
-    // 只读守卫前置：节点还挂着题目时直接拒绝。
-    // 必须放在 migrate_relations_to 之前——否则关系已经迁走了，删除才被拒绝，
-    // 留下「关系没了、节点还在」的半截状态。
+    // 只读预检：节点不存在直接 404。挂题不再是删除阻碍——删除时会自动处置题目关联。
+    // 预检放在 migrate_relations_to 之前，纯粹是为了先确认节点存在，
+    // 免得对不存在的节点做半截关系迁移。
     const guard = knowledge.remove(id, { dryRun: true })
     if (!guard.ok) return reply.code(404).send({ error: '知识点不存在或已删除' })
     const linked = guard.blocked_by_questions ?? 0
-    if (linked > 0 && !dryRun) {
-      return reply.code(409).send({
-        error: guard.error ?? `该知识点挂载了 ${linked} 道题目，需先移动题目后才能删除`,
-        blocked_by_questions: linked,
-        knowledge_id: id,
-        hint: '请先把该知识点上的题目移动到其他知识点（或删除这些题目），再删除本节点。',
-      })
-    }
+    const reassignment = guard.question_reassign
 
     let migrated: { moved: number; dropped: number } | null = null
     if (q.migrate_relations_to) {
@@ -710,18 +707,15 @@ export function registerRoutes(
       migrated = { moved: m.moved ?? 0, dropped: m.dropped ?? 0 }
     }
     const r = knowledge.remove(id, { dryRun })
-    if (!r.ok) {
-      if ((r.blocked_by_questions ?? 0) > 0) {
-        return reply.code(409).send({
-          error: r.error,
-          blocked_by_questions: r.blocked_by_questions,
-          knowledge_id: id,
-        })
-      }
-      return reply.code(404).send({ error: '知识点不存在或已删除' })
-    }
+    if (!r.ok) return reply.code(404).send({ error: '知识点不存在或已删除' })
     if (dryRun) {
       const affected = r.affected_relations.length
+      const qr = r.question_reassign
+      const questionHint = qr
+        ? `将处置 ${qr.total} 道挂载题目：` +
+          `${qr.relinked.length} 道改挂父节点、${qr.unlinked.length} 道变未关联、` +
+          `${qr.edge_removed.length} 道只删本节点关联。`
+        : ''
       return {
         ok: true,
         dry_run: true,
@@ -729,15 +723,14 @@ export function registerRoutes(
         reparented_children: r.reparented_children,
         affected_relations: r.affected_relations,
         blocked_by_questions: linked,
-        deletable: linked === 0,
+        question_reassign: qr,
+        deletable: true,
         hint:
           `【预检】不会真的删除。将上提 ${r.reparented_children.length} 个子节点、` +
-          `失效 ${affected} 条关系。` +
-          (linked > 0
-            ? `⚠️ 该节点还挂载了 ${linked} 道题目，当前**不可删除**——需先把题目移到别的知识点。`
-            : affected > 0
-              ? '确认无误后去掉 dry_run 重发；想连关系一起接管就带 ?migrate_relations_to=<新id>。'
-              : '确认无误后去掉 dry_run 重发即可。'),
+          `失效 ${affected} 条关系。${questionHint}` +
+          (affected > 0
+            ? '确认无误后去掉 dry_run 重发；想连关系一起接管就带 ?migrate_relations_to=<新id>。'
+            : '确认无误后去掉 dry_run 重发即可。'),
       }
     }
     // 知识点已删除：其向量索引是纯缓存，直接移除即可；评论随目标清理
@@ -750,6 +743,7 @@ export function registerRoutes(
       reparented_children: r.reparented_children,
       affected_relations: r.affected_relations,
       migrated_relations: migrated,
+      question_reassign: r.question_reassign,
       // 死边提示：直接告诉调用方下一步该干什么，而不是让它自己猜
       hint:
         affected > 0 && !migrated
@@ -1241,6 +1235,122 @@ export function registerRoutes(
    * 为什么卷要在这一步建而不是更早：卷面顺序取决于**实际落库的题**——
    * 预览阶段用户可能勾掉几道题，那时定顺序会留空洞。
    */
+  /**
+   * 统一录入编排（知识点 + 题目）——IngestService 的 HTTP 入口。
+   *
+   * 与上面的 `/api/ingest/apply` 区别：那个端点接收**已经抽好的题目数组**做落库；
+   * 这里接收材料（token/file/plan），走「解析 → 视觉 → 计划 → 落库 → 挂题」全链路。
+   * 两条路互不替代，别合并——合并会让「只补几道题」也重新抽一遍知识点。
+   *
+   * POST /api/ingest/prepare  只读出计划，一行不写库
+   * POST /api/ingest/commit   从 prepared 的计划落库（由调用方显式触发）
+   */
+  app.post('/api/ingest/prepare', async (req, reply) => {
+    const body = req.body as {
+      parent_id?: string
+      token?: string
+      file?: string
+      plan?: unknown
+      source_name?: string
+      chapter?: string
+      sections?: string[]
+      limit?: number
+      dry_run?: boolean
+      options?: Record<string, unknown>
+    }
+    if (!body || !body.parent_id) {
+      return reply.code(400).send({ error: 'parent_id 必填' })
+    }
+    const hasSource = body.token || body.file || body.plan
+    if (!hasSource) {
+      return reply.code(400).send({ error: 'token / file / plan 三选一' })
+    }
+    const src = body.plan
+      ? ({ kind: 'plan' as const, plan: body.plan as UnifiedPlan })
+      : body.token
+        ? ({ kind: 'token' as const, token: body.token, file: body.file })
+        : ({ kind: 'file' as const, file: body.file! })
+    const o = body.options ?? {}
+    const bool = (k: string, d: boolean): boolean => (typeof o[k] === 'boolean' ? (o[k] as boolean) : d)
+    const svc = new IngestService({ db })
+    try {
+      const prepared = await svc.prepare({
+        source: src,
+        parentId: body.parent_id,
+        ...(body.source_name ? { sourceName: body.source_name } : {}),
+        ...(body.chapter ? { chapter: body.chapter } : {}),
+        ...(body.sections ? { sections: body.sections } : {}),
+        ...(body.limit ? { limitSections: body.limit } : {}),
+        containerGuides: bool('container_guides', true),
+        shape: bool('shape', true),
+        align: bool('align', true),
+        semantic: bool('semantic', true),
+        reconcile: bool('reconcile', true),
+        fullCoverage: bool('full_coverage', true),
+        vision: bool('vision', true),
+        checkpointDir: bool('extract_cache', true) ? undefined : null,
+      })
+      return {
+        plan: prepared.plan,
+        source_hash: prepared.sourceHash,
+        incomplete_reason: prepared.incompleteReason,
+        elapsed_ms: prepared.elapsedMs,
+        summary: summarize(prepared),
+      }
+    } catch (e) {
+      return reply.code(502).send({ error: (e as Error).message })
+    }
+  })
+
+  app.post('/api/ingest/commit', async (req, reply) => {
+    const body = req.body as {
+      plan?: unknown
+      source_hash?: string
+      allow_partial?: boolean
+      link?: boolean
+      paper?: { title?: string; kind?: 'exam' | 'collection'; source_file?: string } | false
+    }
+    if (!body || !body.plan) {
+      return reply.code(400).send({ error: 'plan 必填（来自 /api/ingest/prepare）' })
+    }
+    const plan = body.plan as UnifiedPlan
+    const svc = new IngestService({ db })
+    try {
+      const r = await svc.commit(
+        {
+          plan,
+          doc: null,
+          sourceHash: body.source_hash,
+          incompleteReason: incompletePlanReason(plan),
+          elapsedMs: 0,
+        },
+        {
+          allowPartial: body.allow_partial === true,
+          link: body.link !== false,
+          ...(body.paper === false
+            ? { paper: false as const }
+            : body.paper
+              ? {
+                  paper: {
+                    title: body.paper.title ?? '导入材料',
+                    kind: body.paper.kind ?? 'exam',
+                    sourceFile: body.paper.source_file ?? '',
+                    confirmed: true,
+                  },
+                }
+              : {}),
+        },
+      )
+      return {
+        apply: r.apply,
+        link: r.link,
+        elapsed_ms: r.elapsedMs,
+      }
+    } catch (e) {
+      return reply.code(502).send({ error: (e as Error).message })
+    }
+  })
+
   app.post('/api/ingest/apply', async (req, reply) => {
     const body = req.body as {
       questions?: unknown[]
@@ -1763,6 +1873,8 @@ export function registerRoutes(
       has_summary?: string
       stale_only?: string
       single_domain?: string
+      /** v25：手动掌握度标记筛选 */
+      mastery_flag?: string
       q?: string
       sort?: string
       cursor?: string
@@ -1812,6 +1924,7 @@ export function registerRoutes(
       'has_summary',
       'stale_only',
       'single_domain',
+      'mastery_flag',
       'q',
       'sort',
       'cursor',
@@ -1930,6 +2043,7 @@ export function registerRoutes(
       needsReview: bool(q.needs_review),
       hasSubs: bool(q.has_subs),
       hasSummary: bool(q.has_summary),
+      masteryFlag: (q.mastery_flag ?? undefined) as MasteryFlag | undefined,
       staleOnly: bool(q.stale_only),
       q: q.q || undefined,
       sort,
@@ -2520,6 +2634,15 @@ export function registerRoutes(
     if (!r) return reply.code(404).send({ error: '题目不存在' })
     return r
   })
+
+  /**
+   * 全部**已作答**题目 id（题库列表一次标记用，避免逐题查 attempts）。
+   * 返回裸数组，前端 `new Set()` 直接建索引。
+   */
+  app.get('/api/quiz/attempted-questions', async () => quiz.attemptedQuestionIds())
+
+  /** 全部已手动标记掌握度的题目（方便后续定位复习）。 */
+  app.get('/api/quiz/mastery-flags', async () => quiz.masteryFlags())
 
   /** 错题集（按最近错误时间倒序）。 */
   app.get('/api/quiz/wrong-set', async () => quiz.wrongSet())

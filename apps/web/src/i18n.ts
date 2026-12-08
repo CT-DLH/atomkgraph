@@ -51,9 +51,7 @@ const MESSAGES: Record<Lang, Record<string, string>> = {
     'delete.childrenTitle': '以下 {n} 个子节点将上提到它的父节点：',
     'delete.childrenRoot': '以下 {n} 个子节点将变为顶层节点：',
     'delete.relationsHint': '失效的关系仍指向已删节点，之后可在「关联关系」面板里重挂。',
-    'delete.blocked': '该节点挂载了 {n} 道题目，无法删除。',
-    'delete.blockedHint': '请先把这些题目移动到其他知识点（或删除题目），再删除该节点。',
-    'delete.confirmDisabled': '不可删除',
+    'delete.questionReassign': '该节点挂载了 {n} 道题目，删除时会自动处置：{relinked} 道改挂父节点、{unlinked} 道变为未关联、{edgeRemoved} 道只移除本节点关联。',
     'delete.confirm': '确认删除',
     'delete.deleting': '删除中…',
     'delete.cancel': '取消',
@@ -109,10 +107,8 @@ const MESSAGES: Record<Lang, Record<string, string>> = {
     'delete.childrenRoot': 'These {n} child node(s) will become top-level nodes:',
     'delete.relationsHint':
       'Invalidated relations still point at the deleted node; you can re-attach them later in the Relations panel.',
-    'delete.blocked': 'This node has {n} linked question(s) and cannot be deleted.',
-    'delete.blockedHint':
-      'Move these questions to another knowledge node (or delete the questions) before deleting this node.',
-    'delete.confirmDisabled': 'Cannot delete',
+    'delete.questionReassign':
+      'This node has {n} linked question(s). Deleting auto-reassigns them: {relinked} moved to the parent, {unlinked} become unlinked, {edgeRemoved} only lose this node.',
     'delete.confirm': 'Delete',
     'delete.deleting': 'Deleting…',
     'delete.cancel': 'Cancel',

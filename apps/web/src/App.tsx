@@ -32,11 +32,13 @@ import { DiscoverPanel } from './components/DiscoverPanel.js'
 import { CommentPanel } from './components/CommentPanel.js'
 import { ChatPanel } from './components/ChatPanel.js'
 import { SettingsPanel } from './components/SettingsPanel.js'
+import { OfflineBanner } from './components/OfflineBanner.js'
 import { applyTheme, getInitialTheme, type Theme } from './theme.js'
 import { getLang, setLang, translate, type Lang } from './i18n.js'
 import type { Knowledge, KnowledgeVisual, Tag } from '@atomkgraph/shared'
 import { cn } from './lib/utils.js'
 import { DIFFICULTY_HINT, difficultyLabel } from './lib/difficulty.js'
+import { NARROW_QUERY, useMediaQuery } from './lib/use-media-query.js'
 
 /**
  * 滚动并聚焦正文编辑器。
@@ -201,6 +203,18 @@ export function App() {
   const [collapsed, setCollapsed] = useState<boolean>(() => getInitialCollapsed())
   // R50 右侧对话栏：默认展开（用户可在栏内折叠）。
   const [chatCollapsed, setChatCollapsed] = useState<boolean>(() => loadUi().chatCollapsed ?? false)
+  /**
+   * 窄屏（手机）下左侧导航是浮层：默认收起，点「☰」拉出。
+   *
+   * 为什么不放进 UiState 持久化：浮层是**当下这一刻**的临时状态，
+   * 记住「上次是开着」会让下次进页面直接盖住正文。桌面端永远用不到它。
+   */
+  const [mobileNavOpen, setMobileNavOpen] = useState(false)
+  const isNarrow = useMediaQuery(NARROW_QUERY)
+  // 从窄屏切回宽屏时清掉浮层状态，否则侧栏回到常驻布局后仍带着「打开中」的类
+  useEffect(() => {
+    if (!isNarrow) setMobileNavOpen(false)
+  }, [isNarrow])
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => getInitialWidth())
   const [allTags, setAllTags] = useState<Tag[]>([])
   const [graph, setGraph] = useState<Awaited<ReturnType<typeof api.graph>> | null>(null)
@@ -606,15 +620,46 @@ export function App() {
   const delChildCount = delChildren.length
   const delRelationCount = delImpact ? delImpact.affected_relations.length : 0
   const delBusy = del?.phase === 'deleting'
-  // 挂载了题目 → 当前不可删除，确认按钮必须禁用，避免用户点完才发现失败。
-  const delBlocked = delImpact ? (delImpact.blocked_by_questions ?? 0) > 0 : false
-  const delBlockedCount = delImpact?.blocked_by_questions ?? 0
+  // 挂题不再是删除阻碍：删除时自动处置。预检回填方案供弹窗展示影响面。
+  const delQuestionReassign = delImpact?.question_reassign
+  const delQuestionTotal = delQuestionReassign?.total ?? 0
 
   return (
-    <div className="app">
+    <div className={cn('app', mobileNavOpen && 'app-sidebar-open')}>
+      {/* 窄屏专属：拉出侧栏的浮起按钮 + 点击关闭的遮罩。
+          桌面端（isNarrow=false）不渲染，不留任何痕迹。 */}
+      {isNarrow && (
+        <>
+          <div
+            className="app-sidebar-backdrop"
+            onClick={() => setMobileNavOpen(false)}
+            aria-hidden="true"
+          />
+          <button
+            type="button"
+            className="akg-mobile-nav-btn"
+            aria-label="打开知识树"
+            aria-expanded={mobileNavOpen}
+            onClick={() => setMobileNavOpen((v) => !v)}
+          >
+            ☰
+          </button>
+        </>
+      )}
+
+      {/* 离线提示：只在连不上后端时出现。
+          缓存一旦生效，界面看起来和在线时一模一样 —— 必须显式标注
+          「这是几小时前的数据」，否则用户会把旧内容当新内容。
+          onSync 走 reload：重连成功后把树/进度/标签整批刷一遍。 */}
+      <OfflineBanner onSync={() => void reload()} />
+
       <Sidebar
         mode={mode}
-        setMode={setMode}
+        setMode={(m) => {
+          setMode(m)
+          // 窄屏：选了视图就把浮层收起来，让用户直接看到内容
+          setMobileNavOpen(false)
+        }}
         tree={tree}
         selected={selected}
         expandPath={expandPath}
@@ -622,6 +667,8 @@ export function App() {
           setExpandPath([])
           setShowHistory(false)
           setReadMode('read')
+          // 窄屏：点完条目就收起浮层，否则正文被盖着，用户还得再点一次 ☰
+          setMobileNavOpen(false)
           // 侧栏树是导航瘦身版，节点里没有 content。直接 setSelected(树对象)
           // 会让正文编辑器的失焦判据（`md === selected.content`）落空，
           // 一次失焦就把 '' 存进库覆盖真实正文——所以这里必须走 detail。
@@ -701,6 +748,7 @@ export function App() {
                 setMode('tree')
               })
             }}
+            onJumpQuestion={() => setMode('questions')}
           />
         </main>
       ) : mode === 'dashboard' ? (
@@ -1018,13 +1066,17 @@ export function App() {
               {delRelationCount > 0 && (
                 <div className="text-[var(--fg-muted)]">{t('delete.relationsHint')}</div>
               )}
-              {delBlocked && (
+              {delQuestionTotal > 0 && delQuestionReassign && (
                 <div
-                  className="mt-2 rounded border border-[var(--destructive)] bg-[var(--danger-soft, rgba(220,38,38,0.1))] p-2 text-xs text-[var(--destructive)]"
-                  data-testid="delete-blocked"
+                  className="mt-2 rounded border border-[var(--border)] bg-[var(--muted-soft, rgba(0,0,0,0.04))] p-2 text-xs"
+                  data-testid="delete-question-reassign"
                 >
-                  {t('delete.blocked', { n: String(delBlockedCount) })}
-                  <div className="mt-1">{t('delete.blockedHint')}</div>
+                  {t('delete.questionReassign', {
+                    n: String(delQuestionTotal),
+                    relinked: String(delQuestionReassign.relinked.length),
+                    unlinked: String(delQuestionReassign.unlinked.length),
+                    edgeRemoved: String(delQuestionReassign.edge_removed.length),
+                  })}
                 </div>
               )}
               <div className="text-xs text-[var(--fg-dim)]">{t('delete.confirmHint')}</div>
@@ -1038,9 +1090,9 @@ export function App() {
                 className="border-[var(--destructive)] bg-[var(--destructive)] text-white hover:brightness-110"
                 data-testid="delete-confirm"
                 onClick={() => void confirmDelete()}
-                disabled={delBusy || delBlocked}
+                disabled={delBusy}
               >
-                {delBlocked ? t('delete.confirmDisabled') : delBusy ? t('delete.deleting') : t('delete.confirm')}
+                {delBusy ? t('delete.deleting') : t('delete.confirm')}
               </button>
             </div>
           </div>

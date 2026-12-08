@@ -144,6 +144,467 @@
 }
 .app { display: flex; height: 100vh; }
 
+/* ---- 移动端适配（窄屏：手机 / WebView 套壳） ----
+   桌面端是「侧栏 + 正文」并排，左侧导航默认 256px（w-64），右侧助手栏默认
+   380px，两者加起来在 412px 的手机上直接把文档撑到两倍多宽——用户只能
+   左右拖拽才能看全内容。
+
+   窄屏下：
+     · 左侧导航改成**覆盖式浮层**（固定定位 + 滑入动画），正文占满宽度；
+     · 右侧助手栏（ChatPanel 也是 <aside>）直接隐藏，它的固定宽度
+       无论如何都放不下，留在布局里只会把正文挤没；
+     · 「☰」按钮由 App.tsx 渲染（React 侧根据同一个断点决定是否显示），
+       所以移出屏幕的侧栏永远有入口可以拉回来——只靠 CSS 会把人锁死。
+
+   这套规则对桌面浏览器窗口缩窄同样有效，不只是 APK 场景。 */
+@media (max-width: 767px) {
+  .app {
+    position: relative;
+    /* 内容区不允许再横向扩展，溢出交给正文自身滚动 */
+    overflow: hidden;
+  }
+
+  /* 左侧导航栏：只有**第一个** aside 当浮层。
+     ChatPanel 也是 <aside>（第二个兄弟），必须按位置区分，
+     否则把右侧助手也一起变成浮层，两片浮层互相遮挡。 */
+  .app > aside:first-of-type {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    /* 撑满高度，内容超出时自身滚动 */
+    height: 100%;
+    width: min(280px, 82vw) !important;
+    z-index: 55;
+    box-shadow: 2px 0 16px rgba(0, 0, 0, 0.18);
+    /* 初始隐藏在屏幕外，由 .app-sidebar-open 打开 */
+    transform: translateX(-100%);
+    transition: transform 0.22s ease;
+    will-change: transform;
+  }
+
+  /* 右侧助手栏在窄屏上不参与布局（含其折叠态窄条） */
+  .app > aside:not(:first-of-type) {
+    display: none;
+  }
+
+  /* 打开态：滑入可见位置。
+     注意：不要用 display 切换，否则动画无法播放，而且会丢失布局尺寸。 */
+  .app.app-sidebar-open > aside:first-of-type {
+    transform: translateX(0);
+  }
+
+  /* 正文区占满整个视口宽度（不再被侧栏挤掉一部分）。
+     上内边距留出「☰」按钮的高度，否则正文首行会被浮起的按钮压住。
+
+     必须用 `>` 直接子选择器：题库视图内部**还有一个 <main>**
+     （QuestionLibrary 的题列表容器），后代选择器会把 60px 上边距
+     和 14px 左右内边距也加到它身上，凭空多出一层缩进。 */
+  .app > main {
+    width: 100%;
+    min-width: 0;
+    padding: 60px 14px 16px !important;
+    overflow-x: auto;
+  }
+
+  /* 题库内层的 main 自成一栏，不能再吃上面的内边距 */
+  .questions-main > div > main {
+    padding: 0 !important;
+  }
+
+  /* 遮罩：点击关闭侧栏，而不是让用户被锁在浮层里 */
+  .app-sidebar-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    background: rgba(0, 0, 0, 0.35);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.22s ease;
+  }
+  .app.app-sidebar-open .app-sidebar-backdrop {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  /* 正文里的宽表格 / 公式在窄屏上自身横向滚动，不撑破文档 */
+  .markdown pre, .markdown table, .markdown .katex-display {
+    overflow-x: auto;
+  }
+  /* 图谱 canvas：本身横向可拖，不要让它撑破布局 */
+  .graph-canvas { max-width: 100%; }
+
+  /* 详情页的元信息行：桌面端是「一行排开、gap 16px」。
+     窄屏下 6 项挤在 384px 里，每项都被压到比文字还窄，中文就会在
+     词中间折行（「类型：」竖成两行、「阅读：3 次」拆成两行）。
+     允许换行 + 禁止项内折行，才是窄屏该有的样子。 */
+  .meta {
+    flex-wrap: wrap;
+    gap: 6px 14px;
+  }
+  .meta > span { white-space: nowrap; }
+
+  /* 标题 + 操作按钮（历史版本 / 自测模式 / 删除）同理需要换行 */
+  .detail-header { flex-wrap: wrap; }
+
+  /* ---- 题库视图（QuestionLibrary）----
+     桌面端它是「范围树 + 题列表」两栏并排。窄屏上两栏放不下，必须竖排。
+
+     这里真正的问题不是「看起来挤」，而是**布局宽度被内容撑破**：
+     题目折叠行里题型号 / 难度 / N问N分 / 来源 / 学生提问 / 删除
+     全是 shrink-0 排在一行，max-content 宽度能到 900px 以上。
+     而 `.questions-main` 是 display:flex，其子元素的 `min-width` 默认是
+     `auto` —— 于是子元素不肯收缩，整块内容撑到 900px 宽，被
+     `.app { overflow: hidden }` 一切，右半截就消失了。实测 909px vs 412px。
+
+     修法两层：
+       1. 容器链上逐级放开收缩（min-width: 0），让它们能被压到视口宽；
+       2. 行内的标签允许换行，而不是硬挤在一行里。 */
+  /* 上边距只留 ☰ 按钮实际压到的高度：桌面版留 60px 是为了不压正文首行，
+     但题库首行是工具条（文字靠右、左侧本就留白），48px 足够。
+     底边距给 0 —— 「为离线横幅预留」应该加在内部滚动容器上，
+     加在外层会白吃掉列表的可视高度（实测多丢 16px）。
+
+     特异性说明：`.app > main` 那条规则带 `!important`，而这里是同级的
+     `.app > main.questions-main`（多一个类 = 更高特异性），
+     否则会被前者盖掉 —— 之前就吃了这个亏：改了没生效，实测仍是 60px。 */
+  .app > main.questions-main {
+    padding: 48px 8px 0 !important;
+    /* flex 方向保持 row：窄屏下题库只有一栏（范围在侧栏里），不需要竖排 */
+    display: flex;
+  }
+  .questions-main > div {
+    /* 关键：不设这条，flex 子元素按 max-content 撑宽 */
+    min-width: 0;
+    flex: 1 1 auto;
+    width: 100%;
+    padding: 0 !important;
+    gap: 0;
+  }
+  .questions-main > div > main {
+    min-width: 0;
+    width: 100%;
+    padding: 0 !important;
+  }
+
+  /* 题目列表容器与它们的分组区域同样要能收缩 */
+  .questions-main .min-h-0.flex-1.overflow-y-auto { min-width: 0; }
+
+  /* 题目折叠行：把「题型号 / 难度 / N问N分 / 来源」这排标签改为可换行。
+     桌面端它们排一行很清晰，窄屏上排不下就只能折行。
+     父级是 flex + overflow-hidden，所以要放开 flex-wrap。
+
+     注意这里的选择器链：卡片结构是
+       div[data-question-card]
+         > div            ← 折叠行（flex items-center gap-2 p-2）
+             > span       ← 左侧信息区（flex flex-1 overflow-hidden）
+             > button     ← 学生提问 / 删除
+     窄屏要让「左侧信息区」独占一行、按钮另起一行，否则左侧会被
+     两个按钮压成一条窄缝，题型号和难度竖着排。 */
+  .questions-main [data-question-card] > div:first-child {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+  .questions-main [data-question-card] > div:first-child > span:first-child {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    row-gap: 4px;
+    overflow: visible;
+  }
+  /* 标题在窄屏允许折行，比截断成省略号更有用 */
+  .questions-main [data-question-headline] {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    line-height: 1.45;
+    /* 占满一行：桌面标题与左侧标签挤一行，窄屏上单独一行更好读 */
+    flex: 1 1 100%;
+  }
+  /* 展开箭头（▸ / ▾）原本紧跟在标题后面，标题占满整行后它会被挤到
+     下一行、孤零零显示成一个「.」。让它固定在信息区右上角。 */
+  .questions-main [data-question-card] > div:first-child > span:first-child > span:last-child {
+    flex: none;
+    position: absolute;
+    right: 6px;
+    top: 4px;
+  }
+  .questions-main [data-question-card] > div:first-child > span:first-child {
+    position: relative;
+    /* 给右上角的箭头留出空间，避免压住标题首行 */
+    padding-right: 16px;
+  }
+  /* 来源标签的桌面宽度上限（180px）在窄屏太宽，缩小它 */
+  .questions-main [data-source-detail] { max-width: 140px; }
+
+  /* 卡片右上角那组**绝对定位**的徽标（基础/综合、跨学科、关联失效）。
+
+     位置：它在 `div.relative` 外层容器的 `absolute right-1 top-1 z-10` 里，
+     也就是卡片（[data-question-card]）的**兄弟层**，不是卡片内部。
+     ⚠ 之前的写法 `[data-question-card] > div > div.pointer-events-none.absolute`
+     是错的 —— 永远匹配不到，于是窄屏上徽标仍然绝对定位、
+     直接盖住了折叠行右侧的「删除」按钮（高清截图才看出来，
+     1x 截图里被误认成按钮文字竖排）。
+
+     ⚠ 之前的写法 `[data-question-card] > div > div.pointer-events-none.absolute`
+     是错的 —— 永远匹配不到，于是窄屏上徽标仍然绝对定位、
+     直接盖住了折叠行右侧的「删除」按钮（高清截图才看出来，
+     1x 截图里被误认成按钮文字竖排）。
+
+     最终方案：徽标绝对定位在最右上角（垂直零占用），
+     并通过折叠行的 `padding-right` 给它留出位置 —— 按钮排在内容区内，
+     右边缘落在 padding 内侧，自然与徽标错开、互不遮挡。
+
+     ⚠ 坑：padding-right 不能和 `padding: 6px 8px` 简写并存于同一元素，
+     简写会把 longhand 覆盖掉（实测就是这么又重叠了一次）。
+     所以下面那条折叠行规则里直接写成四值简写，不再单独声明 padding-right。 */
+  .questions-main .relative > div.pointer-events-none.absolute {
+    position: absolute;
+    top: 4px;
+    right: 6px;
+    justify-content: flex-end;
+    max-width: calc(100% - 12px);
+    flex-wrap: wrap;
+    z-index: 5;
+    pointer-events: none;
+  }
+
+  /* 顶部工具行里的排序下拉 + 刷新按钮：桌面靠 ml-auto 推到右边，
+     窄屏上推不动就让它整行左对齐，避免它把整行撑宽 */
+  .questions-main .ml-auto { margin-left: 0; }
+
+  /* 筛选条里的关键词输入框（w-40 = 160px）在窄屏占满一行更好用 */
+  .questions-main input[placeholder*='关键词'] { width: 100%; min-width: 0; }
+  .questions-main .flex.items-center.gap-1\.5 > .h-7.w-40 { flex: 1 1 100%; }
+
+  /* 分组标题（sticky）与底部加载更多：允许换行，别撑破 */
+  .questions-main .sticky { flex-wrap: wrap; }
+
+  /* 展开后的正文与选项：出处段落不能被横向截断 */
+  .questions-main [data-question-card] { min-width: 0; }
+
+  /* 触控友好：48px 是 iOS/Material 的推荐下限，但题库里按钮密集，
+     全部提到 48px 会把卡片撑得很长。
+     折中取 32px —— 明显高于原来 24px 的「✨AI 生成」这类次级按钮，
+     又不会让一屏只剩两道题（实测选项按钮本身已是整行 44px 高，够用）。 */
+  .questions-main [data-question-card] button,
+  .questions-main [data-question-card] select {
+    min-height: 32px;
+  }
+  /* 折叠行里的「学生提问 / 删除」原本 h-7(28px)，提到 32px 更好点 */
+  .questions-main [data-question-card] > div:first-child > button {
+    min-height: 32px;
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  /* 筛选条里的小按钮 / 下拉同样按触控尺寸处理 */
+  .questions-main select,
+  .questions-main input[type='checkbox'] {
+    min-height: 28px;
+  }
+  .questions-main input[type='checkbox'] {
+    min-width: 20px;
+    min-height: 20px;
+  }
+
+  /* ---- 题库视图：把纵向空间尽量让给题目 ----
+     实测（412×915）折叠后首张题卡仍在 206px，其中：
+       60px  ☰ 按钮预留的空白内边距
+       30px  标题行
+       26px  「未关联」提示条
+       24px  「多选归卷」按钮
+       46px  底部为离线横幅预留
+     除标题行外都是可以压缩的固定开销。
+
+     注意：`.questions-main` 的内边距已在上面的题库段统一设好
+     （48px 8px 0），这里**不要**再写第二条同选择器规则 ——
+     之前就是在两个地方各写一次，后者被前者覆盖，改了没生效。 */
+
+  /* ① 「未关联」提示条 + 「多选归卷」按钮并排一行，而不是各占一行。
+     它们一个是有异常待处理、一个是低频操作入口，都只需一行高度。 */
+  .questions-main .akg-questions-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* ② 底部不给离线横幅预留固定空间 —— 横幅只在离线时出现，
+     在线时白留 46px 是纯浪费。改为给内部滚动容器一点余量即可，
+     横幅出现时它会浮在内容上方（position: fixed），本来也不占流。 */
+  .questions-main .min-h-0.flex-1.overflow-y-auto {
+    padding-bottom: 8px;
+  }
+
+  /* ③ 分组标题（散题池 / 卷名）在窄屏瘦身：字号与内边距收紧 */
+  .questions-main .sticky {
+    padding-top: 2px;
+    padding-bottom: 2px;
+    margin-bottom: 2px;
+  }
+
+  /* ⑤ 题目卡片之间更紧凑一点（mb-2 = 8px，窄屏 6px 足够区分） */
+  .questions-main [data-question-card] { margin-bottom: 6px; }
+
+  /* ⑥ 卡片内部再瘦身：把「学生提问 / 删除」提到标签行右侧。
+     桌面端它们单独占一行（信息区下方），窄屏上这 28px 太贵 ——
+     一屏少看一道题。改为整行 flex：信息区在左、两个按钮在右。 */
+  .questions-main [data-question-card] > div:first-child {
+    padding: 6px 8px;
+    gap: 4px 6px;
+    align-items: flex-start;
+    /* 不换行：信息区 + 两个按钮挤在同一行 */
+    flex-wrap: nowrap;
+  }
+  /* 信息区占满剩余宽度，内部再换行（型号/难度/来源/题干） */
+  .questions-main [data-question-card] > div:first-child > span:first-child {
+    flex: 1 1 auto;
+    min-width: 0;
+    row-gap: 2px;
+    line-height: 1.35;
+  }
+  /* 「学生提问 / 删除」缩到最小但仍满足触控（32px 高已在上面设过） */
+  .questions-main [data-question-card] > div:first-child > button {
+    flex: none;
+    padding-left: 5px;
+    padding-right: 5px;
+    font-size: 11px;
+    /* 关键：不设 nowrap 会被挤成竖排（「删/除」两行），
+       因为右侧可用空间只剩按钮自身的 max-content 宽。 */
+    white-space: nowrap;
+    /* min-width 兜底：flex 收缩时也不会被压到文字以下 */
+    min-width: max-content;
+  }
+  /* 难度 / 来源这类次要标签字号再小一档，把横向空间让给题干 */
+  .questions-main [data-question-card] > div:first-child > span:first-child > span {
+    font-size: 11px;
+  }
+  /* 题干占满整行（不受右侧按钮影响，因为按钮在信息区之外） */
+  .questions-main [data-question-headline] {
+    flex: 1 1 100%;
+  }
+
+  /* ---- 顶部筛选面板折叠（窄屏）----
+     折叠本身由 React 状态控制（QuestionLibrary 的 panelOpen），
+     CSS 只负责把它在窄屏上的视觉密度调紧一些。
+
+     为什么不在 CSS 里做折叠：折叠是**行为**，代码需要知道当前状态
+     才能决定「摘要条显示哪些条件」。纯 CSS（display:none / :checked）
+     拿不到这个信息，只能靠 aria 或兄弟选择器硬凑，反而更脆。 */
+  .akg-panel-toggle {
+    min-height: 30px;
+    padding: 4px 10px;
+    flex: none;
+  }
+  /* 折叠摘要条：条件较多时横向滚动，不再占两三行 */
+  .akg-filter-summary {
+    padding: 2px 0;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+  }
+  .akg-filter-summary > span:not(:first-child) {
+    white-space: nowrap;
+    flex: none;
+  }
+
+  /* 左上角浮起的「☰」按钮（App.tsx 渲染，只在窄屏出现） */
+  .akg-mobile-nav-btn {
+    position: fixed;
+    top: 10px;
+    left: 10px;
+    z-index: 60;
+    width: 42px;
+    height: 42px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    font-size: 20px;
+    line-height: 1;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--background);
+    color: var(--foreground);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  /* 侧栏展开时把按钮挪到右侧：它原本固定在左上角，会压住侧栏标题
+     （实测把「AtomKGraph」裁成了「Graph」）。挪到右边缘后既不遮挡侧栏，
+     也仍然浮在遮罩之上（z-index 60 > 遮罩 50），点它即可再次收起。 */
+  .app.app-sidebar-open .akg-mobile-nav-btn {
+    left: auto;
+    right: 10px;
+  }
+
+  /* 离线横幅是 position: fixed 的浮层，**不占布局空间**，
+     所以不需要给 .app 预留 padding-bottom —— 之前那段
+     `.app { padding-bottom: 46px }` 是无条件多留 46px 空白
+     （在线时横幅根本不出现，等于纯浪费）。
+
+     只有横幅真的出现时才需要让底部内容避开它：用 :has() 精确判断，
+     在线时一个像素都不多留。 */
+  .app:has(.akg-offline-banner) { padding-bottom: 46px; }
+  .akg-offline-banner {
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    /* 桌面用 left:50% + translateX 居中；窄屏改成 left/right 拉伸，
+       必须清掉位移，否则会整体左偏一半宽度 */
+    transform: none;
+    font-size: 11px;
+    gap: 6px;
+  }
+  .akg-offline-banner .akg-offline-retry { padding: 2px 8px; }
+}
+
+/* 离线状态条（App.tsx 渲染，只在连不上后端时出现）。
+   固定底部而不是插进 .app 的 flex 流：.app 是 display:flex，
+   插一个块级子元素会被当成并列的一栏，把侧栏和正文挤变形。
+   z-index 低于 ☰ 按钮和遮罩，展开侧栏时被盖住是预期行为。 */
+.akg-offline-banner {
+  position: fixed;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 24px);
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.3;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+}
+
+/* 小圆点：用颜色区分「离线」，比纯文字更快被注意到 */
+.akg-offline-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #d97706;
+}
+
+.akg-offline-banner .akg-offline-retry {
+  flex: none;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.akg-offline-banner .akg-offline-retry:disabled { opacity: 0.6; cursor: default; }
+
 /* 侧边栏已迁至 Sidebar.tsx（shadcn/ui + Tailwind）；旧 .sidebar/.sidebar-header/.theme-toggle 已移除 */
 
 .create-row { display: flex; gap: 8px; margin-bottom: 8px; }
@@ -294,6 +755,24 @@
 /* R61 题库视图：组件自带左右两栏（范围树 + 题列表），去掉 .detail 的内边距，
    并让它占满高度（内部两栏各自滚动，页面本身不滚）。 */
 .questions-main { padding: 0; display: flex; min-height: 0; }
+
+/* ---- 题库：已作答题目换色（区分做过 / 没做过） ----
+   标记挂在题库行的最外层 [data-question-row][data-answered='1'] 上，
+   只染「卡片容器」这一层，不动 QuestionCard 自身的 border/bg——
+   那张卡片在详情页也用，改它会让详情页的题也变色（越界）。
+   左侧 3px 竖条 + 淡绿底：一眼能扫出做过的题，又不盖住文字。 */
+[data-question-row][data-answered='1'] .akg-answered {
+  background: color-mix(in srgb, var(--ok) 8%, var(--card));
+  border-left: 3px solid var(--ok);
+  padding-left: 9px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 18%, transparent);
+}
+[data-question-row][data-answered='1'] .akg-answered [data-question-card] {
+  background: transparent; /* 让淡绿底透上来，卡片自身别再盖一层白 */
+}
+[data-question-row][data-answered='1'] .akg-answered:hover {
+  background: color-mix(in srgb, var(--ok) 14%, var(--card));
+}
 .graph-view { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .graph-toolbar {
   display: flex;

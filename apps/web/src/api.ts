@@ -1,5 +1,12 @@
 // 前端 API 客户端（薄封装，开发时经 Vite 代理到 server）
 
+import {
+  cacheableGet,
+  getCached,
+  getCachedByDerivation,
+  noteRequestResult,
+  putCached,
+} from './lib/offline.js'
 import type {
   Knowledge,
   KnowledgeNavNode,
@@ -14,6 +21,7 @@ import type {
   Relation,
   RelationType,
   ReviewStatus,
+  MasteryFlag,
   ReferenceSearchResult,
   KnowledgeVisual,
   Question,
@@ -49,11 +57,16 @@ export interface RemoveKnowledgeResult {
   reparented_children: string[]
   affected_relations: Relation[]
   migrated_relations?: { moved: number; dropped: number } | null
-  /**
-   * 挂载的存活题目数。>0 时该节点当前**不可删除**，需先移动题目。
-   * 预检（dry-run）时回填供 UI 提示，不拦截预检。
-   */
+  /** 挂载的存活题目数（删除前快照，不再是删除阻碍）。 */
   blocked_by_questions?: number
+  /** 删除时题目关联的自动处置方案。 */
+  question_reassign?: {
+    knowledge_id: string
+    relinked: Array<{ question_id: string; to_knowledge_id: string }>
+    unlinked: string[]
+    edge_removed: string[]
+    total: number
+  }
   /** 后端给调用方（尤其 AI）的下一步提示，中文原文；UI 不直接展示（另有 i18n 文案）。 */
   hint?: string
 }
@@ -87,6 +100,8 @@ export interface QuestionRow extends Question {
   domains: Array<{ id: string; title: string }>
   paper: { paper_id: string; title: string; kind: string; year: number | null } | null
   paper_part: { part_id: string; title: string; sort_order: number } | null
+  /** v25 手动掌握度标记：空串 = 未标记 */
+  mastery_flag: string
 }
 
 export interface FacetItem {
@@ -102,6 +117,8 @@ export interface QuestionFacets {
   bands: FacetItem[]
   papers: FacetItem[]
   completeness: FacetItem[]
+  /** v25：手动掌握度标记的分布计数 */
+  mastery?: FacetItem[]
 }
 
 export interface QuestionViewResult {
@@ -149,6 +166,8 @@ export interface QuestionViewParams {
   hasSubs?: boolean
   hasSummary?: boolean
   staleOnly?: boolean
+  /** v25：手动掌握度标记筛选：'unfamiliar'=不熟练 / 'weak'=不会；不传 = 不限 */
+  masteryFlag?: MasteryFlag
   q?: string
   sort?: QuestionSort
   limit?: number
@@ -185,6 +204,7 @@ export function buildViewQuery(p: QuestionViewParams): string {
   if (p.hasSubs !== undefined) qs.set('has_subs', p.hasSubs ? '1' : '0')
   if (p.hasSummary !== undefined) qs.set('has_summary', p.hasSummary ? '1' : '0')
   if (p.staleOnly) qs.set('stale_only', '1')
+  if (p.masteryFlag) qs.set('mastery_flag', p.masteryFlag)
   if (p.q) qs.set('q', p.q)
   // sort 是「视图信号」：无论筛选怎样都带上，保证后端走视图路径
   qs.set('sort', p.sort ?? 'priority')
@@ -214,21 +234,77 @@ export async function uploadImage(file: File): Promise<{ ok: boolean; url: strin
   return (await res.json()) as { ok: boolean; url: string }
 }
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, init)
+/**
+ * 离线回退包装：网络成功 → 写缓存并返回；网络失败 → 读缓存并返回。
+ *
+ * 为什么改在这里（而不是每个 api.xxx 各自处理）：
+ * req 是**所有** GET 的唯一入口，一处改动就能覆盖整个前端，
+ * 调用方（App / QuestionLibrary / 各 Panel）完全无需感知离线这回事。
+ *
+ * 区分两种失败：
+ *   · 网络层失败（fetch 抛异常 / 后端没起）→ 可以回退到缓存
+ *   · 业务错误（4xx/5xx，后端明确回复了）→ **不回退**，如实报错
+ *     把「服务器说 404」当成「离线」会掩盖真问题。
+ */
+async function reqWithOffline<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = init?.method ?? 'GET'
+  const cacheable = cacheableGet(path, method)
+
+  let res: Response
+  try {
+    res = await fetch(path, init)
+  } catch (e) {
+    // 连接被拒 / 断网 / 超时：这才是「后端不在」
+    noteRequestResult(false)
+    if (cacheable) {
+      // 先查精确键（同一个 URL 之前请求过）
+      const cached = await getCached(path)
+      if (cached != null) {
+        try {
+          return JSON.parse(cached) as T
+        } catch {
+          /* 缓存坏了就当没有，继续尝试合成 */
+        }
+      }
+      // 再尝试用全量集合现场合成。
+      // 这一步是关键：点开知识点走 /api/knowledge/<id>，而全量同步存的是
+      // /api/knowledge —— 键不同，只查精确键会让离线时每个知识点都打不开。
+      try {
+        const derived = await getCachedByDerivation(path)
+        if (derived != null) return JSON.parse(derived) as T
+      } catch {
+        /* 合成失败就当没有 */
+      }
+    }
+    const err = new Error(
+      `连接不上后端（${(e as Error).message}）。${
+        cacheable ? '该数据也没有本地缓存。' : ''
+      }请确认电脑上的服务已启动。`,
+    )
+    throw err
+  }
+
+  noteRequestResult(true)
+
   if (!res.ok) {
     const body = await res.text()
     let msg = `HTTP ${res.status}`
     let detail: { error?: string; code?: string; blocked_by_questions?: number; hint?: string } | undefined
     try {
+      // JSON.parse 的返回类型是 any，但内容是后端给的 JSON——运行时确实可能是
+      // null（`"null"` 也是合法 JSON），所以这里必须显式排除 null，
+      // 否则 `parsed.error` 会在运行时炸在 null 上（noUncheckedIndexedAccess 下
+      // TS 也把 undefined 算进类型里，tsc 直接报 TS18048）。
       const parsed = JSON.parse(body) as typeof detail
-      detail = parsed
-      msg = parsed.error ?? msg
+      if (parsed) {
+        detail = parsed
+        msg = parsed.error ?? msg
+      }
     } catch {
       /* 保持默认消息 */
     }
     // 结构化错误：保留后端给的 code / blocked_by_questions / hint，
-    // 让调用方（如删除知识点）能据此给出「先移动题目」这类针对性引导。
+    // 让调用方能据此给出针对性引导。
     const err = new Error(msg) as Error & {
       httpStatus?: number
       detail?: NonNullable<typeof detail>
@@ -237,7 +313,21 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     err.detail = detail
     throw err
   }
-  return (await res.json()) as T
+
+  // 成功：先解析，再顺手写缓存（写缓存不 await，不拖慢首屏）
+  const text = await res.text()
+  let data: T
+  try {
+    data = JSON.parse(text) as T
+  } catch {
+    throw new Error(`后端返回的不是合法 JSON（${path}）`)
+  }
+  if (cacheable) void putCached(path, text)
+  return data
+}
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  return reqWithOffline<T>(path, init)
 }
 
 const json = (method: string, body: unknown): RequestInit => ({
@@ -476,6 +566,13 @@ export const api = {
         stale_links: number
       }>
     }>('/api/questions/relink', json('POST', payload)),
+  /**
+   * 全部已作答题目 id（题库列表一次标记「已作答」，避免逐题查历史）。
+   * 后端返回裸字符串数组。
+   */
+  attemptedQuestionIds: () => req<string[]>('/api/quiz/attempted-questions'),
+  /** 全部已手动标记掌握度的题目（方便后续定位复习）。 */
+  masteryFlags: () => req<Array<{ question_id: string; content: string; mastery_flag: string }>>('/api/quiz/mastery-flags'),
   /** R20：某题的作答历史（时间倒序）。 */
   questionAttempts: (id: string, limit = 20) =>
     req<{
@@ -545,8 +642,25 @@ export const api = {
     },
   ) => req<Knowledge>(`/api/knowledge/${encodeURIComponent(id)}`, json('PATCH', patch)),
   moveKnowledge: (id: string, body: { before_id?: string; after_id?: string; parent_id?: string | null }) => req<{ ok: boolean; error?: string; code?: string }>(`/api/knowledge/${encodeURIComponent(id)}/move`, json('POST', body)),
-  updateQuestion: (id: string, patch: { content?: string; options?: string[]; answer?: string; analysis?: string; summary?: string; analyses?: QuestionAnalysis[]; sub_questions?: SubQuestion[]; full_score?: number; difficulty?: number; diagnosis_hint?: string; pitfall?: string; source_detail?: string }) =>
-    req<unknown>(`/api/questions/${encodeURIComponent(id)}`, json('PATCH', patch)),
+  updateQuestion: (
+    id: string,
+    patch: {
+      content?: string
+      options?: string[]
+      answer?: string
+      analysis?: string
+      summary?: string
+      analyses?: QuestionAnalysis[]
+      sub_questions?: SubQuestion[]
+      full_score?: number
+      difficulty?: number
+      diagnosis_hint?: string
+      pitfall?: string
+      source_detail?: string
+      /** v25：手动掌握度标记。传 'unfamiliar' / 'weak' 标记，传 '' 取消。 */
+      mastery_flag?: MasteryFlag
+    },
+  ) => req<unknown>(`/api/questions/${encodeURIComponent(id)}`, json('PATCH', patch)),
   /** R19：为单题生成 AI 一句话考点概述（需后端配 LLM，未配则抛错）。 */
   generateQuestionSummary: (id: string) =>
     req<{ question_id: string; ok: boolean; summary?: string; error?: string }>(

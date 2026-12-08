@@ -6,6 +6,7 @@ import { openDatabase, closeDatabase, type DB } from '@atomkgraph/core'
 import { registerRoutes, type RoutesHandle } from './routes.js'
 import { registerAssets } from './assets.js'
 import { registerWeb } from './web.js'
+import { registerDemo } from './demo.js'
 
 export interface CreateAppOptions {
   dbPath: string
@@ -34,6 +35,11 @@ export function createApp(opts: CreateAppOptions): AppHandle {
   const assetsDir = opts.assetsDir ?? join(dirname(opts.dbPath), 'assets')
   const routes = registerRoutes(app, db, { assetsDir })
   registerAssets(app, { assetsDir })
+  // 手机端 demo（/demo）：同源托管，零 CORS。目录不存在时内部会静默跳过。
+  // 必须在 registerWeb 之前注册：web.ts 的 setNotFoundHandler 会兜底所有 GET，
+  // 但 /demo/* 是精确注册的静态路由，find-my-way 里静态优先于通配符，顺序其实不影响；
+  // 这里放在前面只是让「demo 可用」先于「SPA 兜底」被建立。
+  registerDemo(app)
   // 单端口部署：接口与页面同源，前端 /api/* 相对路径无需任何代理配置。
   if (opts.webDist) registerWeb(app, { distDir: opts.webDist })
   return {
